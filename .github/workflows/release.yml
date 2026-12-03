@@ -14,6 +14,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup w64devkit
         shell: pwsh
@@ -34,8 +36,14 @@ jobs:
         run: |
           $exeSha = (Get-FileHash "CN-WoW Patcher.exe" -Algorithm SHA256).Hash
           $tag = $env:GITHUB_REF_NAME
+          $prev = git describe --tags --abbrev=0 "$tag^" 2>$null
+          if (-not $prev) { $prev = git rev-list --max-parents=0 HEAD }
+          $changelog = git log --pretty=format:"- %s" "$prev..$tag"
           Compress-Archive -Path "CN-WoW Patcher.exe","README.md" -DestinationPath "CNWoW_Patcher-$tag.zip"
           echo "exe_sha=$exeSha" >> $env:GITHUB_OUTPUT
+          echo "changelog<<EOF" >> $env:GITHUB_OUTPUT
+          $changelog >> $env:GITHUB_OUTPUT
+          echo "EOF" >> $env:GITHUB_OUTPUT
         id: checksums
 
       - name: Create Release
@@ -44,6 +52,9 @@ jobs:
           name: CN-WoW Patcher ${{ github.ref_name }}
           body: |
             **CN-WoW Patcher.exe**  SHA256: `${{ steps.checksums.outputs.exe_sha }}`
+
+            ## 更新
+            ${{ steps.checksums.outputs.changelog }}
           generate_release_notes: true
           files: |
             CNWoW_Patcher-*.zip
