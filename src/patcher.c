@@ -39,7 +39,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.8"
+#define APP_VER  L"v1.8.1"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -47,7 +47,7 @@
 #define IDC_START_BTN  1003
 #define IDC_STATUS_DOT 1004
 #define IDC_STATUS_LBL 1005
-#define IDC_CHAOS      1006
+// #define IDC_CHAOS      1006  // 混乱模式已移除
 #define IDC_HINT_LBL   1007
 #define IDC_TOP_LBL    1008
 
@@ -286,7 +286,9 @@ static void PatchAll(void) {
     int n = FindProcesses(IsWowName, pids, 16);
     if (n == 0) { g_gameRunning = FALSE; g_targetCount = 0; g_doneN = 0; return; }
     g_gameRunning = TRUE;
-    BOOL chaos = (SendMessageW(g_chkChaos, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    // 混乱模式已移除：12.1.7 固定当前版本界面
+    BOOL chaos = FALSE;
+    // BOOL chaos = (SendMessageW(g_chkChaos, BM_GETCHECK, 0, 0) == BST_CHECKED);
     int w = 0;
     for (int i = 0; i < g_targetCount; i++) {
         BOOL alive = FALSE;
@@ -309,15 +311,17 @@ static void PatchAll(void) {
             if (g_targetCount < MAX_PROC) {
                 g_targets[g_targetCount].pid = pids[i];
                 g_targets[g_targetCount].startTime = st;
-                g_targets[g_targetCount].target = chaos ? (rand() % 12) : 11;
-                g_targets[g_targetCount].wasChaos = chaos;
+                // g_targets[g_targetCount].target = chaos ? (rand() % 12) : 11;  // 混乱模式已移除
+                g_targets[g_targetCount].target = 11;
+                g_targets[g_targetCount].wasChaos = FALSE;
                 g_targets[g_targetCount].settleUntil = GetTickCount64() + PATCH_SETTLE_MS;
                 g_targetCount++;
             }
         } else if (g_targets[j].startTime != st) {
             g_targets[j].startTime = st;
-            g_targets[j].target = chaos ? (rand() % 12) : 11;
-            g_targets[j].wasChaos = chaos;
+            // g_targets[j].target = chaos ? (rand() % 12) : 11;  // 混乱模式已移除
+            g_targets[j].target = 11;
+            g_targets[j].wasChaos = FALSE;
             g_targets[j].settleUntil = GetTickCount64() + PATCH_SETTLE_MS;
             for (int d = 0; d < g_doneN; d++) if (g_done[d] == pids[i]) { g_done[d] = g_done[--g_doneN]; break; }
         }
@@ -325,12 +329,15 @@ static void PatchAll(void) {
     int lastVal = 11, jp = 0;
     for (int i = 0; i < g_targetCount; i++) {
         BOOL need = FALSE;
+        // 混乱模式切换已移除
+        /*
         if (g_targets[i].wasChaos != chaos) {
             g_targets[i].target = chaos ? (rand() % 12) : 11;
             g_targets[i].wasChaos = chaos;
             g_targets[i].settleUntil = GetTickCount64() + PATCH_SETTLE_MS;
             need = TRUE;
         }
+        */
         BOOL done = FALSE;
         for (int d = 0; d < g_doneN; d++) if (g_done[d] == g_targets[i].pid) { done = TRUE; break; }
         BOOL settled = GetTickCount64() >= g_targets[i].settleUntil;
@@ -342,16 +349,18 @@ static void PatchAll(void) {
                 if (!done && g_doneN < MAX_PROC) g_done[g_doneN++] = g_targets[i].pid;
             }
         }
-        if (g_targets[i].target == 6) jp = 1;
-        else if (g_targets[i].target == 2) jp = 2;
-        else if (g_targets[i].target == 1) jp = 3;
+        // 混乱模式抽奖已移除
+        // if (g_targets[i].target == 6) jp = 1;
+        // else if (g_targets[i].target == 2) jp = 2;
+        // else if (g_targets[i].target == 1) jp = 3;
         lastVal = g_targets[i].target;
     }
     g_lastValue = lastVal;
-    g_jackpot = jp;
-    if (jp == 1) LogMsg(L"你中奖了！扎昆守护着你！");
-    if (jp == 2) LogMsg(L"龙飞走了，堡垒化了…");
-    if (jp == 3) LogMsg(L"光源远征了…");
+    g_jackpot = 0;
+    // 混乱模式抽奖已移除
+    // if (jp == 1) LogMsg(L"你中奖了！扎昆守护着你！");
+    // if (jp == 2) LogMsg(L"龙飞走了，堡垒化了…");
+    // if (jp == 3) LogMsg(L"光源远征了…");
     PostMessageW(g_hwnd, WM_PATCH_DONE, 0, 0);
 }
 static void TrayShow(void) { Shell_NotifyIconW(NIM_ADD, &g_nid); }
@@ -366,10 +375,10 @@ static LRESULT WINAPI OnCtlColor(HWND hwnd, HDC hdc, HWND child, int) {
         else SetTextColor(hdc, COL_TEXT);
         return (LRESULT)g_brBG;
     }
-    if (id == IDC_CHAOS) {
-        SetTextColor(hdc, COL_TEXT);
-        return (LRESULT)g_brBG;
-    }
+    // if (id == IDC_CHAOS) {
+    //     SetTextColor(hdc, COL_TEXT);
+    //     return (LRESULT)g_brBG;
+    // }
     return DefWindowProcW(hwnd, WM_CTLCOLORBTN, (WPARAM)hdc, (LPARAM)child);
 }
 static COLORREF g_bnetColor = COL_GRAY, g_statusColor = COL_GRAY;
@@ -464,21 +473,11 @@ static void UpdateUI(void) {
         g_hintColor = COL_ORANGE;
     }
     if (g_gameRunning) {
-        if (g_jackpot == 1) {
-            SetTextIfChanged(g_lblStatus, L"你中奖了，扎昆守护着你！(版本 → 7.0)");
-            SetDot(g_dotStatus, &g_statusColor, COL_GOLD);
-        } else if (g_jackpot == 2) {
-            SetTextIfChanged(g_lblStatus, L"龙飞走了，堡垒化了…(版本 → 3.0)");
-            SetDot(g_dotStatus, &g_statusColor, COL_GOLD);
-        } else if (g_jackpot == 3) {
-            SetTextIfChanged(g_lblStatus, L"光源远征了…(版本 → 2.0)");
-            SetDot(g_dotStatus, &g_statusColor, COL_GOLD);
-        } else {
-            wchar_t buf[64];
-            swprintf(buf, 64, L"已生效 · 载入界面版本 → %d.0", g_lastValue + 1);
-            SetTextIfChanged(g_lblStatus, buf);
-            SetDot(g_dotStatus, &g_statusColor, COL_GREEN);
-        }
+        // 混乱模式抽奖已移除，固定显示当前版本
+        wchar_t buf[64];
+        swprintf(buf, 64, L"已生效 · 载入界面版本 → %d.0", g_lastValue + 1);
+        SetTextIfChanged(g_lblStatus, buf);
+        SetDot(g_dotStatus, &g_statusColor, COL_GREEN);
     } else {
         SetTextIfChanged(g_lblStatus, L"等待游戏启动…");
         SetDot(g_dotStatus, &g_statusColor, COL_GRAY);
@@ -674,6 +673,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(g_lblStatus, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
 
 
+        // 混乱模式选项已移除
+        /*
         {
             HDC hdc = GetDC(g_btnStart);
             HFONT old = (HFONT)SelectObject(hdc, g_fontUI);
@@ -688,8 +689,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         SendMessageW(g_chkChaos, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
-        Subclass(g_btnStart);
         Subclass(g_chkChaos);
+        */
+        Subclass(g_btnStart);
 
 
         g_lblHint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
@@ -877,7 +879,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         BOOL (WINAPI *sda)(void*) = (BOOL(WINAPI*)(void*))(void*)GetProcAddress(u32, "SetProcessDpiAwarenessContext");
         if (sda) sda((void*)-4);
     }
-    srand((unsigned)time(NULL) ^ GetCurrentProcessId());
+    // srand((unsigned)time(NULL) ^ GetCurrentProcessId());  // 混乱模式已移除
 
     WNDCLASSW wc = {0};
     wc.lpfnWndProc = MainWndProc;

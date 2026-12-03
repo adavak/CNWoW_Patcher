@@ -61,7 +61,7 @@ GRAY = "#5c6470"
 GOLD = "#ffd700"
 FONT = "Microsoft YaHei UI"
 _FONT_PATH = os.path.join(os.environ["WINDIR"], "Fonts", "segoeuib.ttf")
-APP_VER = "v1.8"
+APP_VER = "v1.8.1"
 APP_AUTHOR = "Adavak"
 PREFIX = b"\x64\x62\x96"
 KEY_SEQ = ("up", "up", "down", "down", "left", "right", "left", "right", "b", "a")
@@ -248,7 +248,8 @@ class App:
         self.log_data = []
         self.key_buf = []
         self.word_buf = []
-        self.last_chaos = False
+        # 混乱模式已移除
+        # self.last_chaos = False
         self.patched_pids = set()
         self.patch_deadline = {}
         self.proc_start = {}
@@ -285,13 +286,14 @@ class App:
         tk.Label(root, textvariable=self.status_var, font=(FONT, -21),
                  bg=BG, fg=TEXT, anchor="w").place(x=60, y=201, width=600, height=30)
 
-        self.chaos_var = tk.BooleanVar(value=False)
-        chaos_cb = tk.Checkbutton(root, text="混乱模式", variable=self.chaos_var,
-                                  bg=BG, fg=TEXT, activebackground=BG, activeforeground=ACCENT_H,
-                                  selectcolor=PANEL, font=(FONT, -21), cursor="hand2")
-        chaos_cb.update_idletasks()
-        cw = chaos_cb.winfo_reqwidth()
-        chaos_cb.place(x=660 - cw, y=292, width=cw, height=33)
+        # 混乱模式选项已移除
+        # self.chaos_var = tk.BooleanVar(value=False)
+        # chaos_cb = tk.Checkbutton(root, text="混乱模式", variable=self.chaos_var,
+        #                           bg=BG, fg=TEXT, activebackground=BG, activeforeground=ACCENT_H,
+        #                           selectcolor=PANEL, font=(FONT, -21), cursor="hand2")
+        # chaos_cb.update_idletasks()
+        # cw = chaos_cb.winfo_reqwidth()
+        # chaos_cb.place(x=660 - cw, y=292, width=cw, height=33)
 
         self.hint_lbl = tk.Label(root, text="", font=(FONT, -21), bg=BG, fg=GOLD, anchor="w")
         self.hint_lbl.place(x=30, y=296, width=496, height=26)
@@ -431,15 +433,9 @@ class App:
                 self.hint_lbl.config(text="⚠ 战网未运行，仅可查看登录界面", fg=ORANGE)
 
         if self.game_running:
-            if self.jackpot == 1:
-                status, color = "你中奖了，扎昆守护着你！(版本 → 7.0)", GOLD
-            elif self.jackpot == 2:
-                status, color = "龙飞走了，堡垒化了…(版本 → 3.0)", GOLD
-            elif self.jackpot == 3:
-                status, color = "光源远征了…(版本 → 2.0)", GOLD
-            else:
-                status = "已生效 · 载入界面版本 → %d.0" % (self.last_value + 1)
-                color = GREEN
+            # 混乱模式抽奖已移除，固定显示当前版本
+            status = "已生效 · 载入界面版本 → %d.0" % (self.last_value + 1)
+            color = GREEN
         else:
             status, color = "等待游戏启动…", GRAY
         if status != self.last_status:
@@ -464,19 +460,20 @@ class App:
                     self.targets.pop(pid, None)
                     self.patch_deadline.pop(pid, None)
                 self.proc_start[pid] = st
-            chaos = self.chaos_var.get()
-            if chaos != self.last_chaos:
-                self.last_chaos = chaos
-                self.targets = {}
-                self.patched_pids = set()
-                self.patch_deadline = {}
-            if chaos:
-                for pid in pids:
-                    if pid not in self.targets:
-                        self.targets[pid] = random.randint(0, 11)
-                self.targets = {p: t for p, t in self.targets.items() if p in pids}
-            else:
-                self.targets = {p: 11 for p in pids}
+            # 混乱模式已移除：固定当前版本界面
+            # chaos = self.chaos_var.get()
+            # if chaos != self.last_chaos:
+            #     self.last_chaos = chaos
+            #     self.targets = {}
+            #     self.patched_pids = set()
+            #     self.patch_deadline = {}
+            # if chaos:
+            #     for pid in pids:
+            #         if pid not in self.targets:
+            #             self.targets[pid] = random.randint(0, 11)
+            #     self.targets = {p: t for p, t in self.targets.items() if p in pids}
+            # else:
+            self.targets = {p: 11 for p in pids}
             now = time.time()
             for pid in pids:
                 if pid not in self.patch_deadline:
@@ -490,21 +487,22 @@ class App:
                             self.append_log("pid %d: 已修改 %d 处 → 值 %d" % (pid, cnt, val))
                             self.patched_pids.add(pid)
                     self.last_value = res[-1][2]
-                    jp = 0
-                    for pid, cnt, val in res:
-                        if val == 6:
-                            jp = 1
-                        elif val == 2:
-                            jp = 2
-                        elif val == 1:
-                            jp = 3
-                    self.jackpot = jp
-                    if jp == 1:
-                        self.append_log("你中奖了！扎昆守护着你！")
-                    elif jp == 2:
-                        self.append_log("龙飞走了，堡垒化了…")
-                    elif jp == 3:
-                        self.append_log("光源远征了…")
+                    # 混乱模式抽奖已移除
+                    # jp = 0
+                    # for pid, cnt, val in res:
+                    #     if val == 6:
+                    #         jp = 1
+                    #     elif val == 2:
+                    #         jp = 2
+                    #     elif val == 1:
+                    #         jp = 3
+                    self.jackpot = 0
+                    # if jp == 1:
+                    #     self.append_log("你中奖了！扎昆守护着你！")
+                    # elif jp == 2:
+                    #     self.append_log("龙飞走了，堡垒化了…")
+                    # elif jp == 3:
+                    #     self.append_log("光源远征了…")
             self.last_pids = pids
         else:
             if self.last_pids:
