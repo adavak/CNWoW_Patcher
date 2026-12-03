@@ -6,6 +6,7 @@
 
 ## 更新日志
 
+- **v1.9.0**：12.1.7 改为直接修改 `ClientDisplayExpansion`（6 → 11），不再改 Locale 行 ID；恢复混乱模式
 - **v1.8.1**：移除混乱模式；12.1.7 固定当前版本界面
 - **v1.8**：适配 12.1.7 Locale 行（ID 6→1，中文界面 + 当前版本登录美术）
 - **v1.7**：适配 12.1.5 Locale 表多份拷贝（15 秒 settle 扫描）
@@ -14,7 +15,7 @@
 
 - **载入界面修复**：内存修改 Locale 记录，默认当前版本界面（12.0 至暗之夜）
   - ≤12.1.5：位打包，byte3 = 0x40 + 值×2
-  - 12.1.7+：把 zhCN 行的 ID 从 6 改为 1，走 DB2 common_data 的默认 ClientDisplayExpansion 11；WowLocale 4 和 zhCN 字体不变
+  - 12.1.7+：直接修改 DB2 common_data（含运行时解析表）里的 `ClientDisplayExpansion` 6 → 11；行 ID 6、WowLocale 4 和 zhCN 字体全部保持原样
 - **战网检测**：未运行仅提示（可启动但只能看登录界面）
 - **游戏路径自动侦测**：运行中进程 → 注册表（卸载表 InstallLocation / Blizzard 键）
 - **托盘**：关闭窗口隐藏到右下角，右键菜单彻底退出
@@ -24,7 +25,9 @@
 
 ### C 版（推荐）
 
-双击 `CN-WoW Patcher.exe`（无需安装任何运行时），点「进入游戏」或自行通过战网启动游戏，状态区变绿「已生效」即可。
+双击 `CN-WoW Patcher.exe` 启动（无需安装任何运行时）。启动后无需再操作，保持程序运行即可（关闭窗口会隐藏到托盘）。
+
+之后直接从战网启动游戏，或点程序里的「进入游戏」，两种方式效果一致；状态区变绿并显示「已生效」即可。
 
 注意：支持多开，每个进程独立处理；若多开或重开后未生效，请反馈。
 
@@ -42,7 +45,7 @@ pip install pystray pillow pywin32
 pythonw "CN-WoW Patcher.pyw"
 ```
 
-功能与 C 版一致：WMI 事件驱动侦测游戏启动（非管理员自动回退轮询），自动启用 DPI 感知，界面布局与 C 版对齐。
+功能与 C 版一致：启动后无需操作，从战网或程序按钮启动效果一致。
 
 ## 编译
 
@@ -58,13 +61,14 @@ gcc -O2 -s -municode -finput-charset=UTF-8 -o "CN-WoW Patcher.exe" src/patcher.c
 
 - `src/patcher.c` — C 源码（Win32 GUI，约 700 行）
 - `CN-WoW Patcher.exe` — 编译产物（不在仓库，由 GitHub Actions 自动构建，从 Releases 下载）
-- `CN-WoW Patcher.pyw` — Python/tkinter 版本（参考，需要 Python 3 + pystray + pillow + pywin32；WMI 事件驱动侦测游戏启动，非管理员自动回退轮询）
+- `CN-WoW Patcher.pyw` — Python/tkinter 版本（参考，需要 Python 3 + pystray + pillow + pywin32）
 
 ## 技术要点
 
 - ≤12.1.5：Locale 表 WDC5 记录前缀 `64 62 96` + byte4==0x01 为 zhCN 记录；ClientDisplayExpansion 位打包在 byte3，值映射 byte3 = 0x40 + 值×2（0x4C=6 Legion，0x56=11 当前版本）
-- 12.1.7+：Locale 行变为 8 字节（4 字节 `Name_lang` + 32 位打包 `ID | WowLocale<<6 | FontFileDataID<<10`）。zhCN 行 `00 00 00 00 06 99 98 25`（ID 6、WowLocale 4、字体 615974）。ClientDisplayExpansion 改由 DB2 common_data 稀疏表按行 ID 覆盖：ID 6 → 6（军团），ID 1 无覆盖 → 默认 11。把 ID 改成 1（值 `0x25989901`），保留 WowLocale 4 和字体 615974，即可中文界面 + 当前版本登录美术
-- 12.1.7 内存版只能改行 ID：ClientDisplayExpansion 的 common_data 在 patch 可介入前已被客户端消费；不修改 locale.db2/CASC
-- 混乱模式已移除：工具固定走默认 11，不提供随机值
+- 12.1.7+：Locale 行变为 8 字节（4 字节 `Name_lang` + 32 位打包 `ID | WowLocale<<6 | FontFileDataID<<10`）。zhCN 行 `00 00 00 00 06 99 98 25`（ID 6、WowLocale 4、字体 615974）。ClientDisplayExpansion 改由 DB2 common_data 稀疏表按行 ID 覆盖：ID 6 → 6（军团），无覆盖的行用默认 11
+- 12.1.7 的正确修法：直接改 common_data 里的值，**不动行 ID**。客户端会把 common_data 解析成运行时 map；只改原始 common_data 副本不够，必须同时匹配运行时 map 中的 key 6 项（值是展开版本；后跟 `0xFFFFFFFE` 哨兵，附近有 Locale 的 `(6,5)`、`(8,4)` 配置项），在登录界面选图前把值改成目标版本。v1.9 同时补原始副本和解析表
+- v1.8 曾把行 ID 6 改成 1 绕过 common_data；行 ID 是 Locale 记录标识，改成另一条语言行可能影响依赖它的逻辑，v1.9 已放弃该做法
+- 混乱模式：12.1.7 直接写运行时 map；切换后需重开游戏或重进登录界面才会刷新美术
 - 代码段被 Warden 反作弊保护，只能改数据段（堆区可写）
 - 首屏（启动瞬间）读取在 patch 可介入窗口之外，热启动可能仍是 6

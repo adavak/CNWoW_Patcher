@@ -61,9 +61,14 @@ GRAY = "#5c6470"
 GOLD = "#ffd700"
 FONT = "Microsoft YaHei UI"
 _FONT_PATH = os.path.join(os.environ["WINDIR"], "Fonts", "segoeuib.ttf")
-APP_VER = "v1.8.1"
+APP_VER = "v1.9.0"
 APP_AUTHOR = "Adavak"
 PREFIX = b"\x64\x62\x96"
+RAW_CDE = b"\x06\x00\x00\x00\x06\x00\x00\x00\x09\x00\x00\x00\x01\x00\x00\x00\x10\x00\x00\x00\x01\x00\x00\x00"
+PAIR_6 = b"\x06\x00\x00\x00"
+PAIR_65 = b"\x06\x00\x00\x00\x05\x00\x00\x00"
+PAIR_84 = b"\x08\x00\x00\x00\x04\x00\x00\x00"
+SENTINEL = b"\xFE\xFF\xFF\xFF"
 KEY_SEQ = ("up", "up", "down", "down", "left", "right", "left", "right", "b", "a")
 WORD_WANT = "whosyourdaddy"
 
@@ -174,7 +179,7 @@ def scan_region(h, base, size, target):
     off = 0
     while off < size:
         chunk = min(4 * 1024 * 1024, size - off)
-        read_len = min(chunk + 8, size - off)
+        read_len = min(chunk + 0x220, size - off)
         buf = ctypes.create_string_buffer(read_len)
         br = ctypes.c_size_t(0)
         ok = k32.ReadProcessMemory(h, ctypes.c_void_p(base + off), buf, read_len, ctypes.byref(br))
@@ -193,22 +198,47 @@ def scan_region(h, base, size, target):
                         if k32.WriteProcessMemory(h, ctypes.c_void_p(tgt), ctypes.byref(val), 1, ctypes.byref(bw)):
                             patched += 1
                 idx = i + 1
-            # 12.1.7+: 8-byte Locale row = 4-byte Name_lang + packed
-            # ID | WowLocale<<6 | FontFileDataID<<10. Change the zhCN row ID 6
-            # to 1; the DB2 common_data map has no override for ID 1, so the
-            # client uses the default ClientDisplayExpansion 11 (current login
-            # art). WowLocale 4 and font 615974 keep zhCN text/font.
+            # 12.1.7+: the zhCN Locale row is 8 bytes = 4-byte Name_lang +
+            # packed ID | WowLocale<<6 | FontFileDataID<<10. ClientDisplayExpansion
+            # lives in the DB2 common_data map. Patch the raw common_data copy
+            # first, then the parsed runtime map; the row ID and WowLocale stay
+            # untouched. Match the key (6) and Locale tail, not the value, so
+            # chaos mode can rewrite an arbitrary expansion value.
+            tail = RAW_CDE[8:]
             idx = 0
             while True:
-                i = data.find(b"\x00\x00\x00\x00\x06\x99\x98\x25", idx)
+                i = data.find(tail, idx)
                 if i < 0 or i >= chunk:
                     break
                 idx = i + 1
-                if i + 8 > len(data):
+                if i < 8 or data[i - 8:i - 4] != PAIR_6:
                     continue
-                val = ctypes.c_uint32(0x25989901)  # ID 1, WowLocale 4, FontFileDataID 615974
+                if i + len(tail) > len(data):
+                    continue
+                val = ctypes.c_uint32(target)
                 bw = ctypes.c_size_t(0)
-                if k32.WriteProcessMemory(h, ctypes.c_void_p(base + off + i + 4), ctypes.byref(val), 4, ctypes.byref(bw)):
+                if k32.WriteProcessMemory(h, ctypes.c_void_p(base + off + i - 4), ctypes.byref(val), 4, ctypes.byref(bw)):
+                    patched += 1
+            # Parsed common_data map entry for record 6: key 6 followed by the
+            # 0xFFFFFFFE sentinel, with the Locale Cfg pairs (6,5) and (8,4)
+            # nearby. Patch only the value.
+            idx = 0
+            while True:
+                i = data.find(SENTINEL, idx)
+                if i < 0 or i >= chunk:
+                    break
+                idx = i + 1
+                if i < 8:
+                    continue
+                j = i - 8
+                if data[j:j + 4] != PAIR_6:
+                    continue
+                win = data[max(0, j - 0x100):min(len(data), j + 0x100)]
+                if PAIR_65 not in win or PAIR_84 not in win:
+                    continue
+                val = ctypes.c_uint32(target)
+                bw = ctypes.c_size_t(0)
+                if k32.WriteProcessMemory(h, ctypes.c_void_p(base + off + j + 4), ctypes.byref(val), 4, ctypes.byref(bw)):
                     patched += 1
         off += chunk
     return patched
@@ -242,14 +272,13 @@ class App:
         self.game_running = False
         self.last_pids = set()
         self.last_value = 11
-        self.jackpot = 0
         self.targets = {}
+        self.pending_targets = {}
+        self.mode_history = []
         self.log_open = False
         self.log_data = []
         self.key_buf = []
         self.word_buf = []
-        # 混乱模式已移除
-        # self.last_chaos = False
         self.patched_pids = set()
         self.patch_deadline = {}
         self.proc_start = {}
@@ -286,14 +315,17 @@ class App:
         tk.Label(root, textvariable=self.status_var, font=(FONT, -21),
                  bg=BG, fg=TEXT, anchor="w").place(x=60, y=201, width=600, height=30)
 
-        # 混乱模式选项已移除
-        # self.chaos_var = tk.BooleanVar(value=False)
-        # chaos_cb = tk.Checkbutton(root, text="混乱模式", variable=self.chaos_var,
-        #                           bg=BG, fg=TEXT, activebackground=BG, activeforeground=ACCENT_H,
-        #                           selectcolor=PANEL, font=(FONT, -21), cursor="hand2")
-        # chaos_cb.update_idletasks()
-        # cw = chaos_cb.winfo_reqwidth()
-        # chaos_cb.place(x=660 - cw, y=292, width=cw, height=33)
+        self.chaos_fixed = 0
+        self.chaos_var = tk.BooleanVar(value=False)
+        self.chaos_cb = tk.Checkbutton(root, text="混乱模式", variable=self.chaos_var,
+                                       command=self.on_chaos_toggle,
+                                       bg=BG, fg=TEXT, activebackground=BG, activeforeground=ACCENT_H,
+                                       selectcolor=PANEL, font=(FONT, -21), cursor="hand2")
+        self.chaos_cb.bind("<Button-3>", self.show_chaos_menu)
+        self.chaos_cb.update_idletasks()
+        cw = self.chaos_cb.winfo_reqwidth()
+        self.chaos_cb.place(x=660 - cw, y=292, width=cw, height=33)
+        self.record_mode()
 
         self.hint_lbl = tk.Label(root, text="", font=(FONT, -21), bg=BG, fg=GOLD, anchor="w")
         self.hint_lbl.place(x=30, y=296, width=496, height=26)
@@ -350,7 +382,9 @@ class App:
             messagebox.showwarning("错误", "找不到游戏，请先启动一次游戏。\n（未检测到运行中的 Wow.exe，注册表也无安装记录）")
             return
         try:
-            subprocess.Popen([path, "-launcherlogin", "-uid", "wow"], cwd=os.path.dirname(path))
+            target = self.target_for_mode()
+            proc = subprocess.Popen([path, "-launcherlogin", "-uid", "wow"], cwd=os.path.dirname(path))
+            self.pending_targets[proc.pid] = (target, time.time())
             self.append_log("通过战网方式启动游戏: %s" % path)
         except Exception as e:
             messagebox.showerror("错误", "启动失败: " + str(e))
@@ -419,6 +453,52 @@ class App:
             self.log_text.see("end")
             self.log_text.config(state="disabled")
 
+    def record_mode(self):
+        t = time.time_ns() // 100 + 116444736000000000
+        self.mode_history.append((t, self.chaos_var.get(), self.chaos_fixed))
+        if len(self.mode_history) > 64:
+            self.mode_history.pop(0)
+
+    def target_for_mode_state(self, chaos, fixed):
+        if not chaos:
+            return 11
+        if fixed:
+            return fixed - 1
+        return random.randint(0, 11)
+
+    def target_for_mode(self):
+        return self.target_for_mode_state(self.chaos_var.get(), self.chaos_fixed)
+
+    def update_chaos_label(self):
+        if self.chaos_var.get() and self.chaos_fixed:
+            self.chaos_cb.config(text="%d.0" % self.chaos_fixed)
+        else:
+            self.chaos_cb.config(text="混乱模式")
+
+    def on_chaos_toggle(self):
+        self.update_chaos_label()
+        self.record_mode()
+
+    def apply_chaos_selection(self, version):
+        self.chaos_fixed = version
+        self.chaos_var.set(True)
+        self.update_chaos_label()
+        self.record_mode()
+
+    def show_chaos_menu(self, event):
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="混乱模式",
+                         command=lambda: self.apply_chaos_selection(0))
+        menu.add_separator()
+        for n in range(1, 13):
+            menu.add_command(label="%d.0" % n,
+                             command=lambda n=n: self.apply_chaos_selection(n))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+            menu.destroy()
+
     def refresh_ui(self):
         bnet = battle_net_running()
         if bnet != self.last_bnet:
@@ -433,8 +513,10 @@ class App:
                 self.hint_lbl.config(text="⚠ 战网未运行，仅可查看登录界面", fg=ORANGE)
 
         if self.game_running:
-            # 混乱模式抽奖已移除，固定显示当前版本
-            status = "已生效 · 载入界面版本 → %d.0" % (self.last_value + 1)
+            if not self.chaos_var.get():
+                status = "已生效 · 载入界面版本 → %d.0" % (self.last_value + 1)
+            else:
+                status = "已生效 · 混乱模式 → %d.0" % (self.last_value + 1)
             color = GREEN
         else:
             status, color = "等待游戏启动…", GRAY
@@ -460,20 +542,23 @@ class App:
                     self.targets.pop(pid, None)
                     self.patch_deadline.pop(pid, None)
                 self.proc_start[pid] = st
-            # 混乱模式已移除：固定当前版本界面
-            # chaos = self.chaos_var.get()
-            # if chaos != self.last_chaos:
-            #     self.last_chaos = chaos
-            #     self.targets = {}
-            #     self.patched_pids = set()
-            #     self.patch_deadline = {}
-            # if chaos:
-            #     for pid in pids:
-            #         if pid not in self.targets:
-            #             self.targets[pid] = random.randint(0, 11)
-            #     self.targets = {p: t for p, t in self.targets.items() if p in pids}
-            # else:
-            self.targets = {p: 11 for p in pids}
+            now = time.time()
+            self.pending_targets = {p: (t, ts) for p, (t, ts) in self.pending_targets.items() if now - ts < 60}
+            for pid in pids:
+                if pid not in self.targets:
+                    if pid in self.pending_targets:
+                        self.targets[pid] = self.pending_targets.pop(pid)[0]
+                    else:
+                        st = self.proc_start.get(pid, 0)
+                        target = None
+                        for t, ch, fx in reversed(self.mode_history):
+                            if t <= st:
+                                target = self.target_for_mode_state(ch, fx)
+                                break
+                        if target is None:
+                            target = self.target_for_mode()
+                        self.targets[pid] = target
+            self.targets = {p: t for p, t in self.targets.items() if p in pids}
             now = time.time()
             for pid in pids:
                 if pid not in self.patch_deadline:
@@ -487,22 +572,20 @@ class App:
                             self.append_log("pid %d: 已修改 %d 处 → 值 %d" % (pid, cnt, val))
                             self.patched_pids.add(pid)
                     self.last_value = res[-1][2]
-                    # 混乱模式抽奖已移除
-                    # jp = 0
-                    # for pid, cnt, val in res:
-                    #     if val == 6:
-                    #         jp = 1
-                    #     elif val == 2:
-                    #         jp = 2
-                    #     elif val == 1:
-                    #         jp = 3
-                    self.jackpot = 0
-                    # if jp == 1:
-                    #     self.append_log("你中奖了！扎昆守护着你！")
-                    # elif jp == 2:
-                    #     self.append_log("龙飞走了，堡垒化了…")
-                    # elif jp == 3:
-                    #     self.append_log("光源远征了…")
+                    jackpot = 0
+                    for pid, cnt, val in res:
+                        if val == 6:
+                            jackpot = 1
+                        elif val == 2:
+                            jackpot = 2
+                        elif val == 1:
+                            jackpot = 3
+                    if jackpot == 1:
+                        self.append_log("你中奖了！扎昆守护着你！")
+                    elif jackpot == 2:
+                        self.append_log("龙飞走了，堡垒化了…")
+                    elif jackpot == 3:
+                        self.append_log("光源远征了…")
             self.last_pids = pids
         else:
             if self.last_pids:
@@ -512,7 +595,6 @@ class App:
             self.patched_pids = set()
             self.patch_deadline = {}
             self.proc_start = {}
-            self.jackpot = 0
 
     def _wmi_watcher(self):
         try:

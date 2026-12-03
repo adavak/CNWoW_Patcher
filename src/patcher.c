@@ -39,7 +39,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.8.1"
+#define APP_VER  L"v1.9.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -47,9 +47,10 @@
 #define IDC_START_BTN  1003
 #define IDC_STATUS_DOT 1004
 #define IDC_STATUS_LBL 1005
-// #define IDC_CHAOS      1006  // 混乱模式已移除
+#define IDC_CHAOS      1006
 #define IDC_HINT_LBL   1007
 #define IDC_TOP_LBL    1008
+#define IDM_CHAOS_RANDOM 2000
 
 #define WM_TRAYICON  (WM_APP + 1)
 #define WM_PATCH_DONE (WM_APP + 2)
@@ -63,7 +64,6 @@ static NOTIFYICONDATAW g_nid;
 static volatile BOOL g_gameRunning = FALSE;
 static volatile int g_lastValue = 11;
 static COLORREF g_hintColor = COL_ORANGE;
-static volatile int g_jackpot = 0;
 static volatile BOOL g_logOpen = FALSE;
 static CRITICAL_SECTION g_logCS;
 static wchar_t g_logBuf[64][160];
@@ -71,12 +71,70 @@ static int g_logCount = 0;
 static int g_logHead = 0;
 static int g_logStart = 0;
 static BOOL g_thrRunning = TRUE;
+static volatile BOOL g_chaosOn = FALSE;
+static volatile int g_chaosFixed = 0;       // 0 = random, 1..12 = fixed version
+static CRITICAL_SECTION g_patchCS;
+static struct { ULONGLONG time; int fixed; BOOL chaos; } g_history[64];
+static int g_historyN = 0;
+
+static void RecordMode(void) {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    ULONGLONG t = ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    EnterCriticalSection(&g_patchCS);
+    if (g_historyN >= 64) {
+        memmove(g_history, g_history + 1, sizeof(g_history[0]) * 63);
+        g_historyN = 63;
+    }
+    g_history[g_historyN].time = t;
+    g_history[g_historyN].fixed = g_chaosFixed;
+    g_history[g_historyN].chaos = g_chaosOn;
+    g_historyN++;
+    LeaveCriticalSection(&g_patchCS);
+}
+
+static BOOL ChaosChecked(void) {
+    return g_chaosOn;
+}
+static int TargetForMode(void) {
+    if (!ChaosChecked()) return 11;
+    if (g_chaosFixed >= 1 && g_chaosFixed <= 12) return g_chaosFixed - 1;
+    return rand() % 12;
+}
+static int TargetForProcess(ULONGLONG startTime) {
+    for (int i = g_historyN - 1; i >= 0; i--) {
+        if (g_history[i].time <= startTime) {
+            if (!g_history[i].chaos) return 11;
+            if (g_history[i].fixed >= 1 && g_history[i].fixed <= 12) return g_history[i].fixed - 1;
+            return rand() % 12;
+        }
+    }
+    return TargetForMode();
+}
 
 static const unsigned char PREFIX[3] = { 0x64, 0x62, 0x96 };
+// 12.1.7 Locale common_data signatures.
+static const unsigned char RAW_CDE[24] = {
+    0x06,0,0,0, 0x06,0,0,0, 0x09,0,0,0, 0x01,0,0,0,
+    0x10,0,0,0, 0x01,0,0,0
+};
+static const unsigned char PAIR_65[8] = { 0x06,0,0,0, 0x05,0,0,0 };
+static const unsigned char PAIR_84[8] = { 0x08,0,0,0, 0x04,0,0,0 };
+static const unsigned char SENTINEL[4] = { 0xFE,0xFF,0xFF,0xFF };
+
+static int ContainsBytes(const unsigned char *hay, SIZE_T haylen, const unsigned char *needle, SIZE_T nlen) {
+    if (nlen == 0 || haylen < nlen) return 0;
+    for (SIZE_T i = 0; i + nlen <= haylen; i++) {
+        if (memcmp(hay + i, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
 
 #define MAX_PROC 16
 #define PATCH_SETTLE_MS 15000
-static struct { DWORD pid; ULONGLONG startTime; int target; int wasChaos; ULONGLONG settleUntil; } g_targets[MAX_PROC];
+static struct { DWORD pid; ULONGLONG startTime; int target; ULONGLONG settleUntil; } g_targets[MAX_PROC];
+static struct { DWORD pid; int target; ULONGLONG time; } g_pending[MAX_PROC];
+static int g_pendingN = 0;
 static int g_targetCount = 0;
 static DWORD g_done[MAX_PROC];
 static int g_doneN = 0;
@@ -194,7 +252,7 @@ static void DetectWowPath(void) {
 
 static int ScanRegion(HANDLE h, unsigned char *buf, SIZE_T size, SIZE_T baseAddr, int target, SIZE_T limit) {
     int patched = 0;
-    for (SIZE_T i = 0; i + 8 <= size; i++) {
+    for (SIZE_T i = 0; i + 24 <= size; i++) {
         if (i >= limit) break;
         // <= 12.1.5: 5-byte Locale record, ClientDisplayExpansion at byte 3.
         if (buf[i] == PREFIX[0] && buf[i+1] == PREFIX[1] && buf[i+2] == PREFIX[2] && buf[i+4] == 0x01) {
@@ -205,18 +263,42 @@ static int ScanRegion(HANDLE h, unsigned char *buf, SIZE_T size, SIZE_T baseAddr
                     patched++;
             }
         }
-        // 12.1.7+: 8-byte Locale row = 4-byte Name_lang + packed
-        // ID | WowLocale<<6 | FontFileDataID<<10. The row ID selects the
-        // ClientDisplayExpansion entry in the DB2 common_data map: ID 6 -> 6
-        // (Legion), ID 1 has no override and uses the default 11 (current).
-        // Change the ID to 1, keep WowLocale 4 and the zhCN font 615974:
-        // zhCN text/font stay, login art becomes current.
-        if (buf[i] == 0 && buf[i+1] == 0 && buf[i+2] == 0 && buf[i+3] == 0 &&
-            buf[i+4] == 0x06 && buf[i+5] == 0x99 && buf[i+6] == 0x98 && buf[i+7] == 0x25) {
-            unsigned int want = 0x25989901u;  // ID 1, WowLocale 4, FontFileDataID 615974
-            SIZE_T written = 0;
-            if (WriteProcessMemory(h, (BYTE*)(baseAddr + i + 4), &want, 4, &written) && written == 4)
-                patched++;
+        // 12.1.7+: the zhCN Locale row is 8 bytes = 4-byte Name_lang + packed
+        // ID | WowLocale<<6 | FontFileDataID<<10. ClientDisplayExpansion moved
+        // out of the row into the DB2 common_data map (ID 6 -> 6, Legion).
+        // Patch the raw common_data copy first (harmless; the client may keep
+        // several copies), then the parsed runtime map.
+        if (buf[i] == 0x06 && buf[i+1] == 0 && buf[i+2] == 0 && buf[i+3] == 0 &&
+            memcmp(buf + i + 8, RAW_CDE + 8, 16) == 0) {
+            unsigned int want = (unsigned int)target;
+            unsigned int cur = 0;
+            memcpy(&cur, buf + i + 4, 4);
+            if (cur != want) {
+                SIZE_T written = 0;
+                if (WriteProcessMemory(h, (BYTE*)(baseAddr + i + 4), &want, 4, &written) && written == 4)
+                    patched++;
+            }
+        }
+        // Parsed common_data map entry for record 6: key (6, any) followed by
+        // the 0xFFFFFFFE sentinel; the Locale Cfg pairs (6,5) and (8,4) are
+        // nearby. The value can be any expansion (chaos mode), so match the key
+        // only. Patch the value, leaving the row ID and WowLocale untouched.
+        if (i + 12 <= size &&
+            buf[i] == 0x06 && buf[i+1] == 0 && buf[i+2] == 0 && buf[i+3] == 0 &&
+            memcmp(buf + i + 8, SENTINEL, 4) == 0) {
+            SIZE_T lo = i > 0x100 ? i - 0x100 : 0;
+            SIZE_T hi = i + 0x100; if (hi > size) hi = size;
+            if (ContainsBytes(buf + lo, hi - lo, PAIR_65, 8) &&
+                ContainsBytes(buf + lo, hi - lo, PAIR_84, 8)) {
+                unsigned int want = (unsigned int)target;
+                unsigned int cur = 0;
+                memcpy(&cur, buf + i + 4, 4);
+                if (cur != want) {
+                    SIZE_T written = 0;
+                    if (WriteProcessMemory(h, (BYTE*)(baseAddr + i + 4), &want, 4, &written) && written == 4)
+                        patched++;
+                }
+            }
         }
     }
     return patched;
@@ -226,12 +308,12 @@ typedef struct { HANDLE h; unsigned char *base; SIZE_T size; int target; int res
 static DWORD WINAPI ScanWorker(LPVOID p) {
     ScanJob *job = (ScanJob*)p;
     job->result = 0;
-    SIZE_T maxChunk = min(4*1024*1024 + 8, job->size);
+    SIZE_T maxChunk = min(4*1024*1024 + 0x220, job->size);
     unsigned char *buf = malloc(maxChunk);
     if (!buf) return 0;
     for (SIZE_T off = 0; off < job->size; off += 4*1024*1024) {
         SIZE_T chunk = min(4*1024*1024, job->size - off);
-        SIZE_T want = min(chunk + 8, job->size - off);
+        SIZE_T want = min(chunk + 0x220, job->size - off);
         SIZE_T read = 0;
         if (ReadProcessMemory(job->h, job->base + off, buf, want, &read) && read > 0)
             job->result += ScanRegion(job->h, buf, read, (SIZE_T)(job->base + off), job->target, chunk);
@@ -281,14 +363,31 @@ static int PatchPid(DWORD pid, int target) {
     CloseHandle(h);
     return total;
 }
+static int TakePendingTarget(DWORD pid, int *target) {
+    for (int i = 0; i < g_pendingN; i++) {
+        if (g_pending[i].pid == pid) {
+            *target = g_pending[i].target;
+            g_pending[i] = g_pending[--g_pendingN];
+            return 1;
+        }
+    }
+    return 0;
+}
+static void ExpirePending(void) {
+    ULONGLONG now = GetTickCount64();
+    int w = 0;
+    for (int i = 0; i < g_pendingN; i++) {
+        if (now - g_pending[i].time < 60000) g_pending[w++] = g_pending[i];
+    }
+    g_pendingN = w;
+}
 static void PatchAll(void) {
+    EnterCriticalSection(&g_patchCS);
     DWORD pids[16];
     int n = FindProcesses(IsWowName, pids, 16);
-    if (n == 0) { g_gameRunning = FALSE; g_targetCount = 0; g_doneN = 0; return; }
+    if (n == 0) { g_gameRunning = FALSE; g_targetCount = 0; g_doneN = 0; LeaveCriticalSection(&g_patchCS); return; }
     g_gameRunning = TRUE;
-    // 混乱模式已移除：12.1.7 固定当前版本界面
-    BOOL chaos = FALSE;
-    // BOOL chaos = (SendMessageW(g_chkChaos, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    ExpirePending();
     int w = 0;
     for (int i = 0; i < g_targetCount; i++) {
         BOOL alive = FALSE;
@@ -311,33 +410,22 @@ static void PatchAll(void) {
             if (g_targetCount < MAX_PROC) {
                 g_targets[g_targetCount].pid = pids[i];
                 g_targets[g_targetCount].startTime = st;
-                // g_targets[g_targetCount].target = chaos ? (rand() % 12) : 11;  // 混乱模式已移除
-                g_targets[g_targetCount].target = 11;
-                g_targets[g_targetCount].wasChaos = FALSE;
+                int pendingTarget;
+                g_targets[g_targetCount].target = TakePendingTarget(pids[i], &pendingTarget) ? pendingTarget : TargetForProcess(st);
                 g_targets[g_targetCount].settleUntil = GetTickCount64() + PATCH_SETTLE_MS;
                 g_targetCount++;
             }
         } else if (g_targets[j].startTime != st) {
             g_targets[j].startTime = st;
-            // g_targets[j].target = chaos ? (rand() % 12) : 11;  // 混乱模式已移除
-            g_targets[j].target = 11;
-            g_targets[j].wasChaos = FALSE;
+            int pendingTarget;
+            g_targets[j].target = TakePendingTarget(pids[i], &pendingTarget) ? pendingTarget : TargetForProcess(st);
             g_targets[j].settleUntil = GetTickCount64() + PATCH_SETTLE_MS;
             for (int d = 0; d < g_doneN; d++) if (g_done[d] == pids[i]) { g_done[d] = g_done[--g_doneN]; break; }
         }
     }
-    int lastVal = 11, jp = 0;
+    int lastVal = 11, jackpot = 0;
     for (int i = 0; i < g_targetCount; i++) {
         BOOL need = FALSE;
-        // 混乱模式切换已移除
-        /*
-        if (g_targets[i].wasChaos != chaos) {
-            g_targets[i].target = chaos ? (rand() % 12) : 11;
-            g_targets[i].wasChaos = chaos;
-            g_targets[i].settleUntil = GetTickCount64() + PATCH_SETTLE_MS;
-            need = TRUE;
-        }
-        */
         BOOL done = FALSE;
         for (int d = 0; d < g_doneN; d++) if (g_done[d] == g_targets[i].pid) { done = TRUE; break; }
         BOOL settled = GetTickCount64() >= g_targets[i].settleUntil;
@@ -349,19 +437,17 @@ static void PatchAll(void) {
                 if (!done && g_doneN < MAX_PROC) g_done[g_doneN++] = g_targets[i].pid;
             }
         }
-        // 混乱模式抽奖已移除
-        // if (g_targets[i].target == 6) jp = 1;
-        // else if (g_targets[i].target == 2) jp = 2;
-        // else if (g_targets[i].target == 1) jp = 3;
+        if (g_targets[i].target == 6) jackpot = 1;
+        else if (g_targets[i].target == 2) jackpot = 2;
+        else if (g_targets[i].target == 1) jackpot = 3;
         lastVal = g_targets[i].target;
     }
     g_lastValue = lastVal;
-    g_jackpot = 0;
-    // 混乱模式抽奖已移除
-    // if (jp == 1) LogMsg(L"你中奖了！扎昆守护着你！");
-    // if (jp == 2) LogMsg(L"龙飞走了，堡垒化了…");
-    // if (jp == 3) LogMsg(L"光源远征了…");
+    if (jackpot == 1) LogMsg(L"你中奖了！扎昆守护着你！");
+    if (jackpot == 2) LogMsg(L"龙飞走了，堡垒化了…");
+    if (jackpot == 3) LogMsg(L"光源远征了…");
     PostMessageW(g_hwnd, WM_PATCH_DONE, 0, 0);
+    LeaveCriticalSection(&g_patchCS);
 }
 static void TrayShow(void) { Shell_NotifyIconW(NIM_ADD, &g_nid); }
 static void TrayHide(void) { Shell_NotifyIconW(NIM_DELETE, &g_nid); }
@@ -375,10 +461,10 @@ static LRESULT WINAPI OnCtlColor(HWND hwnd, HDC hdc, HWND child, int) {
         else SetTextColor(hdc, COL_TEXT);
         return (LRESULT)g_brBG;
     }
-    // if (id == IDC_CHAOS) {
-    //     SetTextColor(hdc, COL_TEXT);
-    //     return (LRESULT)g_brBG;
-    // }
+    if (id == IDC_CHAOS) {
+        SetTextColor(hdc, COL_TEXT);
+        return (LRESULT)g_brBG;
+    }
     return DefWindowProcW(hwnd, WM_CTLCOLORBTN, (WPARAM)hdc, (LPARAM)child);
 }
 static COLORREF g_bnetColor = COL_GRAY, g_statusColor = COL_GRAY;
@@ -392,6 +478,13 @@ static void SetTextIfChanged(HWND h, const wchar_t *s) {
     wchar_t cur[256];
     GetWindowTextW(h, cur, 256);
     if (wcscmp(cur, s) != 0) SetWindowTextW(h, s);
+}
+static DWORD WINAPI PollThread(LPVOID) {
+    while (g_thrRunning) {
+        PatchAll();
+        Sleep(500);
+    }
+    return 0;
 }
 static DWORD WINAPI WmiThread(LPVOID) {
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -473,9 +566,12 @@ static void UpdateUI(void) {
         g_hintColor = COL_ORANGE;
     }
     if (g_gameRunning) {
-        // 混乱模式抽奖已移除，固定显示当前版本
+        BOOL chaos = ChaosChecked();
         wchar_t buf[64];
-        swprintf(buf, 64, L"已生效 · 载入界面版本 → %d.0", g_lastValue + 1);
+        if (!chaos)
+            swprintf(buf, 64, L"已生效 · 载入界面版本 → %d.0", g_lastValue + 1);
+        else
+            swprintf(buf, 64, L"已生效 · 混乱模式 → %d.0", g_lastValue + 1);
         SetTextIfChanged(g_lblStatus, buf);
         SetDot(g_dotStatus, &g_statusColor, COL_GREEN);
     } else {
@@ -578,8 +674,14 @@ static void RefreshLog(void) {
     SendMessageW(g_logEdit, EM_SETSEL, -1, -1);
 }
 
+static void ShowChaosMenu(HWND h);
+
 static LRESULT CALLBACK FwdProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     WNDPROC old = (WNDPROC)GetPropW(h, L"OLDPROC");
+    if (h == g_chkChaos && (m == WM_RBUTTONUP || m == WM_CONTEXTMENU)) {
+        ShowChaosMenu(h);
+        return 0;
+    }
     if (h == g_btnStart) {
         if (m == WM_MOUSEMOVE) {
             if (!g_btnHover) {
@@ -604,12 +706,55 @@ static void Subclass(HWND ctl) {
     SetPropW(ctl, L"OLDPROC", (HANDLE)old);
 }
 
+static void UpdateChaosLabel(void) {
+    if (!ChaosChecked() || g_chaosFixed < 1 || g_chaosFixed > 12) {
+        SetWindowTextW(g_chkChaos, L"混乱模式");
+    } else {
+        wchar_t label[16];
+        swprintf(label, 16, L"%d.0", g_chaosFixed);
+        SetWindowTextW(g_chkChaos, label);
+    }
+}
+static void ApplyChaosSelection(int id) {
+    if (id == IDM_CHAOS_RANDOM) {
+        g_chaosFixed = 0;
+    } else if (id > IDM_CHAOS_RANDOM && id <= IDM_CHAOS_RANDOM + 12) {
+        g_chaosFixed = id - IDM_CHAOS_RANDOM;
+    } else {
+        return;
+    }
+    SendMessageW(g_chkChaos, BM_SETCHECK, BST_CHECKED, 0);
+    g_chaosOn = TRUE;
+    UpdateChaosLabel();
+    RecordMode();
+}
+static void ShowChaosMenu(HWND h) {
+    (void)h;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    UINT flags = MF_STRING | (g_chaosFixed == 0 ? MF_CHECKED : 0);
+    AppendMenuW(menu, flags, IDM_CHAOS_RANDOM, L"混乱模式");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    for (int n = 1; n <= 12; n++) {
+        wchar_t label[16];
+        swprintf(label, 16, L"%d.0", n);
+        UINT f = MF_STRING | (g_chaosFixed == n ? MF_CHECKED : 0);
+        AppendMenuW(menu, f, IDM_CHAOS_RANDOM + n, label);
+    }
+    POINT pt;
+    GetCursorPos(&pt);
+    SetForegroundWindow(g_hwnd);
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hwnd, NULL);
+    DestroyMenu(menu);
+}
+
 static void LaunchGame(void) {
     DetectWowPath();
     if (g_wowPath[0] == 0) {
         MessageBoxW(g_hwnd, L"找不到游戏，请先启动一次游戏。\n（未检测到运行中的 Wow.exe，注册表也无安装记录）", L"错误", MB_ICONWARNING);
         return;
     }
+    int launchTarget = TargetForMode();
     wchar_t cmd[1100];
     if (BattleNetRunning())
         swprintf(cmd, 1100, L"\"%ls\" -launcherlogin -uid wow", g_wowPath);
@@ -622,6 +767,14 @@ static void LaunchGame(void) {
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi;
     if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, dir, &si, &pi)) {
+        EnterCriticalSection(&g_patchCS);
+        if (g_pendingN < MAX_PROC) {
+            g_pending[g_pendingN].pid = pi.dwProcessId;
+            g_pending[g_pendingN].target = launchTarget;
+            g_pending[g_pendingN].time = GetTickCount64();
+            g_pendingN++;
+        }
+        LeaveCriticalSection(&g_patchCS);
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
         LogMsg(L"通过战网方式启动游戏: %ls", g_wowPath);
     } else {
@@ -673,8 +826,6 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(g_lblStatus, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
 
 
-        // 混乱模式选项已移除
-        /*
         {
             HDC hdc = GetDC(g_btnStart);
             HFONT old = (HFONT)SelectObject(hdc, g_fontUI);
@@ -690,7 +841,6 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         SendMessageW(g_chkChaos, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         Subclass(g_chkChaos);
-        */
         Subclass(g_btnStart);
 
 
@@ -714,7 +864,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)hIcon);
         }
         InitializeCriticalSection(&g_logCS);
+        InitializeCriticalSection(&g_patchCS);
+        RecordMode();
         CreateThread(NULL, 0, WmiThread, NULL, 0, NULL);
+        CreateThread(NULL, 0, PollThread, NULL, 0, NULL);
         SetTimer(hwnd, 1, 500, NULL);
         return 0;
     }
@@ -771,6 +924,17 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COMMAND:
         if (LOWORD(wp) == IDC_START_BTN) {
             LaunchGame();
+            return 0;
+        }
+        if (LOWORD(wp) == IDC_CHAOS) {
+            g_chaosOn = (SendMessageW(g_chkChaos, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            UpdateChaosLabel();
+            RecordMode();
+            return 0;
+        }
+        if (LOWORD(wp) >= IDM_CHAOS_RANDOM && LOWORD(wp) <= IDM_CHAOS_RANDOM + 12) {
+            ApplyChaosSelection(LOWORD(wp));
+            return 0;
         }
         return 0;
     case WM_KEYDOWN: {
@@ -879,7 +1043,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         BOOL (WINAPI *sda)(void*) = (BOOL(WINAPI*)(void*))(void*)GetProcAddress(u32, "SetProcessDpiAwarenessContext");
         if (sda) sda((void*)-4);
     }
-    // srand((unsigned)time(NULL) ^ GetCurrentProcessId());  // 混乱模式已移除
+    srand((unsigned)time(NULL) ^ GetCurrentProcessId());
 
     WNDCLASSW wc = {0};
     wc.lpfnWndProc = MainWndProc;
