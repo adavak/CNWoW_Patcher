@@ -39,7 +39,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.7"
+#define APP_VER  L"v1.8"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -194,8 +194,9 @@ static void DetectWowPath(void) {
 
 static int ScanRegion(HANDLE h, unsigned char *buf, SIZE_T size, SIZE_T baseAddr, int target, SIZE_T limit) {
     int patched = 0;
-    for (SIZE_T i = 0; i + 5 <= size; i++) {
+    for (SIZE_T i = 0; i + 8 <= size; i++) {
         if (i >= limit) break;
+        // <= 12.1.5: 5-byte Locale record, ClientDisplayExpansion at byte 3.
         if (buf[i] == PREFIX[0] && buf[i+1] == PREFIX[1] && buf[i+2] == PREFIX[2] && buf[i+4] == 0x01) {
             unsigned char want = (unsigned char)(0x40 + target * 2);
             if (buf[i+3] != want) {
@@ -203,6 +204,19 @@ static int ScanRegion(HANDLE h, unsigned char *buf, SIZE_T size, SIZE_T baseAddr
                 if (WriteProcessMemory(h, (BYTE*)(baseAddr + i + 3), &want, 1, &written) && written == 1)
                     patched++;
             }
+        }
+        // 12.1.7+: 8-byte Locale row = 4-byte Name_lang + packed
+        // ID | WowLocale<<6 | FontFileDataID<<10. The row ID selects the
+        // ClientDisplayExpansion entry in the DB2 common_data map: ID 6 -> 6
+        // (Legion), ID 1 has no override and uses the default 11 (current).
+        // Change the ID to 1, keep WowLocale 4 and the zhCN font 615974:
+        // zhCN text/font stay, login art becomes current.
+        if (buf[i] == 0 && buf[i+1] == 0 && buf[i+2] == 0 && buf[i+3] == 0 &&
+            buf[i+4] == 0x06 && buf[i+5] == 0x99 && buf[i+6] == 0x98 && buf[i+7] == 0x25) {
+            unsigned int want = 0x25989901u;  // ID 1, WowLocale 4, FontFileDataID 615974
+            SIZE_T written = 0;
+            if (WriteProcessMemory(h, (BYTE*)(baseAddr + i + 4), &want, 4, &written) && written == 4)
+                patched++;
         }
     }
     return patched;
@@ -226,7 +240,7 @@ static DWORD WINAPI ScanWorker(LPVOID p) {
     return 0;
 }
 static int PatchPid(DWORD pid, int target) {
-    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE, FALSE, pid);
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, pid);
     if (!h) return 0;
     int cap = 256;
     ScanJob *jobs = malloc(sizeof(ScanJob) * cap);

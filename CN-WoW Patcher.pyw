@@ -43,6 +43,7 @@ PROCESS_QUERY_INFORMATION = 0x0400
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_VM_READ = 0x0010
 PROCESS_VM_WRITE = 0x0020
+PROCESS_VM_OPERATION = 0x0008
 MEM_COMMIT = 0x1000
 MEM_PRIVATE = 0x20000
 BATTLE_NET_NAMES = ("battle.net.exe", "battle.net")
@@ -60,7 +61,7 @@ GRAY = "#5c6470"
 GOLD = "#ffd700"
 FONT = "Microsoft YaHei UI"
 _FONT_PATH = os.path.join(os.environ["WINDIR"], "Fonts", "segoeuib.ttf")
-APP_VER = "v1.7"
+APP_VER = "v1.8"
 APP_AUTHOR = "Adavak"
 PREFIX = b"\x64\x62\x96"
 KEY_SEQ = ("up", "up", "down", "down", "left", "right", "left", "right", "b", "a")
@@ -192,6 +193,23 @@ def scan_region(h, base, size, target):
                         if k32.WriteProcessMemory(h, ctypes.c_void_p(tgt), ctypes.byref(val), 1, ctypes.byref(bw)):
                             patched += 1
                 idx = i + 1
+            # 12.1.7+: 8-byte Locale row = 4-byte Name_lang + packed
+            # ID | WowLocale<<6 | FontFileDataID<<10. Change the zhCN row ID 6
+            # to 1; the DB2 common_data map has no override for ID 1, so the
+            # client uses the default ClientDisplayExpansion 11 (current login
+            # art). WowLocale 4 and font 615974 keep zhCN text/font.
+            idx = 0
+            while True:
+                i = data.find(b"\x00\x00\x00\x00\x06\x99\x98\x25", idx)
+                if i < 0 or i >= chunk:
+                    break
+                idx = i + 1
+                if i + 8 > len(data):
+                    continue
+                val = ctypes.c_uint32(0x25989901)  # ID 1, WowLocale 4, FontFileDataID 615974
+                bw = ctypes.c_size_t(0)
+                if k32.WriteProcessMemory(h, ctypes.c_void_p(base + off + i + 4), ctypes.byref(val), 4, ctypes.byref(bw)):
+                    patched += 1
         off += chunk
     return patched
 
@@ -200,7 +218,7 @@ def patch_all(targets):
     for pid in find_processes(("wow.exe", "wow")):
         if pid not in targets:
             continue
-        h = k32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE, False, pid)
+        h = k32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, False, pid)
         if not h:
             continue
         try:

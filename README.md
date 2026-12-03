@@ -6,7 +6,9 @@
 
 ## 功能
 
-- **载入界面修复**：内存修改 Locale 记录（位打包，byte3 = 0x40 + 值×2），默认固定值 11（12.0 至暗之夜界面）
+- **载入界面修复**：内存修改 Locale 记录，默认当前版本界面（12.0 至暗之夜）
+  - ≤12.1.5：位打包，byte3 = 0x40 + 值×2
+  - 12.1.7+：把 zhCN 行的 ID 从 6 改为 1，走 DB2 common_data 的默认 ClientDisplayExpansion 11；WowLocale 4 和 zhCN 字体不变
 - **战网检测**：未运行仅提示（可启动但只能看登录界面）
 - **游戏路径自动侦测**：运行中进程 → 注册表（卸载表 InstallLocation / Blizzard 键）
 - **托盘**：关闭窗口隐藏到右下角，右键菜单彻底退出
@@ -54,7 +56,8 @@ gcc -O2 -s -municode -finput-charset=UTF-8 -o "CN-WoW Patcher.exe" src/patcher.c
 
 ## 技术要点
 
-- Locale 表 WDC5 记录：前缀 `64 62 96` + byte4==0x01 为 zhCN 记录；ClientDisplayExpansion 位打包在 byte3
-- 值映射：byte3 = 0x40 + 值×2（0x4C=6 Legion，0x56=11 当前版本）
+- ≤12.1.5：Locale 表 WDC5 记录前缀 `64 62 96` + byte4==0x01 为 zhCN 记录；ClientDisplayExpansion 位打包在 byte3，值映射 byte3 = 0x40 + 值×2（0x4C=6 Legion，0x56=11 当前版本）
+- 12.1.7+：Locale 行变为 8 字节（4 字节 `Name_lang` + 32 位打包 `ID | WowLocale<<6 | FontFileDataID<<10`）。zhCN 行 `00 00 00 00 06 99 98 25`（ID 6、WowLocale 4、字体 615974）。ClientDisplayExpansion 改由 DB2 common_data 稀疏表按行 ID 覆盖：ID 6 → 6（军团），ID 1 无覆盖 → 默认 11。把 ID 改成 1（值 `0x25989901`），保留 WowLocale 4 和字体 615974，即可中文界面 + 当前版本登录美术
+- 12.1.7+ 不支持混乱模式：补丁固定走默认 11，不随机
 - 代码段被 Warden 反作弊保护，只能改数据段（堆区可写）
 - 首屏（启动瞬间）读取在 patch 可介入窗口之外，热启动可能仍是 6
