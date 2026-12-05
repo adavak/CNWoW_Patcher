@@ -39,7 +39,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.9.0"
+#define APP_VER  L"v1.10.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -74,6 +74,7 @@ static BOOL g_thrRunning = TRUE;
 static volatile BOOL g_chaosOn = FALSE;
 static volatile int g_chaosFixed = 0;       // 0 = random, 1..12 = fixed version
 static CRITICAL_SECTION g_patchCS;
+static CRITICAL_SECTION g_pinCS;
 static struct { ULONGLONG time; int fixed; BOOL chaos; } g_history[64];
 static int g_historyN = 0;
 
@@ -137,6 +138,10 @@ static struct { DWORD pid; int target; ULONGLONG time; } g_pending[MAX_PROC];
 static int g_pendingN = 0;
 static int g_targetCount = 0;
 static DWORD g_done[MAX_PROC];
+static DWORD g_pinPids[MAX_PROC];
+static int g_pinN = 0;
+static DWORD g_watchPids[MAX_PROC];
+static int g_watchN = 0;
 static int g_doneN = 0;
 
 static wchar_t g_keyBuf[16];
@@ -363,6 +368,89 @@ static int PatchPid(DWORD pid, int target) {
     CloseHandle(h);
     return total;
 }
+
+// ---- 反和谐: overrideArchive 默认值锁定 ----
+// 12.1.7 的注册代码在启动 ~759ms 时按 region==5 把 CVar 默认值写成 1，
+// StartupService 初始化立即读走并存入服务对象，之后再改 CVar 无效。
+// 代码段受 Warden 保护不可写，只能在该窗口内盲写 .data 里的默认值字节。
+#define UNCENSOR_RVA 0x8651C98
+#define UNCENSOR_WRITE_MS 3000
+
+static BYTE *FindWowModuleBase(DWORD pid) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (snap == INVALID_HANDLE_VALUE) return NULL;
+    MODULEENTRY32W me;
+    me.dwSize = sizeof(me);
+    BYTE *base = NULL;
+    if (Module32FirstW(snap, &me)) {
+        do {
+            if (_wcsicmp(me.szModule, L"Wow.exe") == 0) { base = me.modBaseAddr; break; }
+        } while (Module32NextW(snap, &me));
+    }
+    CloseHandle(snap);
+    return base;
+}
+
+static DWORD WINAPI UncensorPinThread(LPVOID param) {
+    DWORD pid = (DWORD)(ULONG_PTR)param;
+    BYTE *base = NULL;
+    ULONGLONG waitUntil = GetTickCount64() + 5000;
+    while (!base && GetTickCount64() < waitUntil) {
+        base = FindWowModuleBase(pid);
+        if (!base) Sleep(5);
+    }
+    if (!base) return 0;
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, pid);
+    if (!h) return 0;
+    unsigned char zero = 0;
+    SIZE_T written = 0;
+    LONG writes = 0;
+    ULONGLONG end = GetTickCount64() + UNCENSOR_WRITE_MS;
+    while (g_thrRunning && GetTickCount64() < end) {
+        WriteProcessMemory(h, base + UNCENSOR_RVA, &zero, 1, &written);
+        writes++;
+    }
+    LogMsg(L"反和谐: overrideArchive 默认值已锁定 (pid %lu, %ld 次)", (unsigned long)pid, writes);
+    CloseHandle(h);
+    return 0;
+}
+
+static BOOL PinOnce(DWORD pid) {
+    EnterCriticalSection(&g_pinCS);
+    for (int i = 0; i < g_pinN; i++) {
+        if (g_pinPids[i] == pid) { LeaveCriticalSection(&g_pinCS); return FALSE; }
+    }
+    if (g_pinN < MAX_PROC) g_pinPids[g_pinN++] = pid;
+    LeaveCriticalSection(&g_pinCS);
+    HANDLE t = CreateThread(NULL, 0, UncensorPinThread, (LPVOID)(ULONG_PTR)pid, 0, NULL);
+    if (t) CloseHandle(t);
+    return TRUE;
+}
+
+static DWORD WINAPI UncensorWatchThread(LPVOID) {
+    while (g_thrRunning) {
+        DWORD pids[16];
+        int n = FindProcesses(IsWowName, pids, 16);
+        int w = 0;
+        for (int i = 0; i < g_watchN; i++) {
+            BOOL alive = FALSE;
+            for (int j = 0; j < n; j++) if (g_watchPids[i] == pids[j]) { alive = TRUE; break; }
+            if (alive) g_watchPids[w++] = g_watchPids[i];
+        }
+        g_watchN = w;
+        for (int i = 0; i < n; i++) {
+            BOOL known = FALSE;
+            for (int j = 0; j < g_watchN; j++) if (g_watchPids[j] == pids[i]) { known = TRUE; break; }
+            if (!known) {
+                if (g_watchN < MAX_PROC) g_watchPids[g_watchN++] = pids[i];
+                PinOnce(pids[i]);
+            }
+        }
+        Sleep(50);
+    }
+    return 0;
+}
+
 static int TakePendingTarget(DWORD pid, int *target) {
     for (int i = 0; i < g_pendingN; i++) {
         if (g_pending[i].pid == pid) {
@@ -402,6 +490,15 @@ static void PatchAll(void) {
         if (alive) g_done[w++] = g_done[i];
     }
     g_doneN = w;
+    EnterCriticalSection(&g_pinCS);
+    w = 0;
+    for (int i = 0; i < g_pinN; i++) {
+        BOOL alive = FALSE;
+        for (int j = 0; j < n; j++) if (g_pinPids[i] == pids[j]) { alive = TRUE; break; }
+        if (alive) g_pinPids[w++] = g_pinPids[i];
+    }
+    g_pinN = w;
+    LeaveCriticalSection(&g_pinCS);
     for (int i = 0; i < n; i++) {
         ULONGLONG st = GetProcStartTime(pids[i]);
         int j;
@@ -414,12 +511,14 @@ static void PatchAll(void) {
                 g_targets[g_targetCount].target = TakePendingTarget(pids[i], &pendingTarget) ? pendingTarget : TargetForProcess(st);
                 g_targets[g_targetCount].settleUntil = GetTickCount64() + PATCH_SETTLE_MS;
                 g_targetCount++;
+                PinOnce(pids[i]);
             }
         } else if (g_targets[j].startTime != st) {
             g_targets[j].startTime = st;
             int pendingTarget;
             g_targets[j].target = TakePendingTarget(pids[i], &pendingTarget) ? pendingTarget : TargetForProcess(st);
             g_targets[j].settleUntil = GetTickCount64() + PATCH_SETTLE_MS;
+            PinOnce(pids[i]);
             for (int d = 0; d < g_doneN; d++) if (g_done[d] == pids[i]) { g_done[d] = g_done[--g_doneN]; break; }
         }
     }
@@ -534,6 +633,7 @@ static DWORD WINAPI WmiThread(LPVOID) {
             if (SUCCEEDED(obj->lpVtbl->Get(obj, L"ProcessID", 0, &v, 0, 0)) && v.vt == VT_I4) {
                 started = (DWORD)v.lVal;
                 LogMsg(L"检测到游戏进程 (pid %lu)", (unsigned long)started);
+                if (started) PinOnce(started);
             }
             VariantClear(&v);
             obj->lpVtbl->Release(obj);
@@ -865,9 +965,11 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         InitializeCriticalSection(&g_logCS);
         InitializeCriticalSection(&g_patchCS);
+        InitializeCriticalSection(&g_pinCS);
         RecordMode();
         CreateThread(NULL, 0, WmiThread, NULL, 0, NULL);
         CreateThread(NULL, 0, PollThread, NULL, 0, NULL);
+        CreateThread(NULL, 0, UncensorWatchThread, NULL, 0, NULL);
         SetTimer(hwnd, 1, 500, NULL);
         return 0;
     }
