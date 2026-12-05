@@ -6,6 +6,7 @@
 
 ## 更新日志
 
+- **v1.11.0**：反和谐支持「魔兽 Forever」（wowf）客户端，默认值字节 `_forever_\Wow.exe+0x84A3608`
 - **v1.10.0**：新增反和谐：启动时锁定 `overrideArchive` 默认值（`0x8651C98`）为 0，解除亡灵等模型和谐
 - **v1.9.0**：12.1.7 改为直接修改 `ClientDisplayExpansion`（6 → 11），不再改 Locale 行 ID；恢复混乱模式
 - **v1.8.1**：移除混乱模式；12.1.7 固定当前版本界面
@@ -14,7 +15,9 @@
 
 ## 功能
 
-- **反和谐**：启动时锁定 `overrideArchive` 默认值（`0x8651C98`）为 0，解除模型和谐
+- **反和谐**：启动时锁定 `overrideArchive` 默认值为 0，解除模型和谐
+  - 正式服（`_retail_`）：`Wow.exe+0x8651C98`
+  - 魔兽 Forever（`_forever_`）：`Wow.exe+0x84A3608`
 - **载入界面修复**：内存修改 Locale 记录，默认当前版本界面（12.0 至暗之夜）
   - ≤12.1.5：位打包，byte3 = 0x40 + 值×2
   - 12.1.7+：直接修改 DB2 common_data（含运行时解析表）里的 `ClientDisplayExpansion` 6 → 11；行 ID 6、WowLocale 4 和 zhCN 字体全部保持原样
@@ -31,7 +34,8 @@
 - StartupService 初始化随即读走该值存入服务对象，之后游戏只用这份拷贝，进游戏后再改 CVar 无效；
 - 代码段（`sete bl`，RVA `0x313853`）在启动约 197ms 解密完成后受 SEC_NO_CHANGE 保护，无法直接 patch。
 
-v1.10.0 的做法：常驻监视 Wow.exe 启动，在进程创建后的 3 秒内持续把 `0x8651C98` 盲写为 0，让 StartupService 读到 0。
+v1.10.0 的做法：常驻监视 Wow.exe 启动，在进程创建后的 3 秒内持续把默认值字节盲写为 0，让 StartupService 读到 0。
+v1.11.0 起按进程路径自动选择：正式服 `_retail_\Wow.exe+0x8651C98`，魔兽 Forever `_forever_\Wow.exe+0x84A3608`（两者机制一致）。
 无需改 Config.wtf，先运行 patcher，再从战网正常启动游戏即可；支持多开，每个进程独立处理。
 
 ## 使用

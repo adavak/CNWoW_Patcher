@@ -265,6 +265,7 @@ def patch_all(targets):
 # 12.1.7 启动 ~759ms 时注册代码按 region==5 把 CVar 默认值写成 1，
 # StartupService 初始化立即读走；代码段受保护不可写，只能在该窗口内盲写 .data。
 UNCENSOR_RVA = 0x8651C98
+UNCENSOR_RVA_FOREVER = 0x84A3608
 
 class MODULEENTRY32W(ctypes.Structure):
     _fields_ = [("dwSize", wt.DWORD), ("th32ModuleID", wt.DWORD),
@@ -306,18 +307,23 @@ def uncensor_pin(pid, log):
     h = k32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, False, pid)
     if not h:
         return
+    rva = UNCENSOR_RVA
+    pbuf = ctypes.create_unicode_buffer(1024)
+    psz = wt.DWORD(1024)
+    if k32.QueryFullProcessImageNameW(h, 0, pbuf, ctypes.byref(psz)) and "_forever_" in pbuf.value:
+        rva = UNCENSOR_RVA_FOREVER
     n = 0
     try:
         zero = ctypes.c_byte(0)
         bw = ctypes.c_size_t(0)
-        addr = ctypes.c_void_p(base + UNCENSOR_RVA)
+        addr = ctypes.c_void_p(base + rva)
         end = time.time() + 3.0
         while time.time() < end:
             k32.WriteProcessMemory(h, addr, ctypes.byref(zero), 1, ctypes.byref(bw))
             n += 1
     finally:
         k32.CloseHandle(h)
-    log("反和谐: overrideArchive 默认值已锁定 (pid %d, %d 次)" % (pid, n))
+    log("反和谐: overrideArchive 默认值已锁定 (pid %d, %d 次, rva 0x%X)" % (pid, n, rva))
 
 class App:
     def __init__(self, root):

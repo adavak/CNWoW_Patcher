@@ -39,7 +39,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.10.0"
+#define APP_VER  L"v1.11.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -373,7 +373,8 @@ static int PatchPid(DWORD pid, int target) {
 // 12.1.7 的注册代码在启动 ~759ms 时按 region==5 把 CVar 默认值写成 1，
 // StartupService 初始化立即读走并存入服务对象，之后再改 CVar 无效。
 // 代码段受 Warden 保护不可写，只能在该窗口内盲写 .data 里的默认值字节。
-#define UNCENSOR_RVA 0x8651C98
+#define UNCENSOR_RVA 0x8651C98          // _retail_
+#define UNCENSOR_RVA_FOREVER 0x84A3608  // _forever_ (wowf)
 #define UNCENSOR_WRITE_MS 3000
 
 static BYTE *FindWowModuleBase(DWORD pid) {
@@ -402,15 +403,19 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
     if (!base) return 0;
     HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, pid);
     if (!h) return 0;
+    DWORD rva = UNCENSOR_RVA;
+    wchar_t path[1024];
+    DWORD psz = 1024;
+    if (QueryFullProcessImageNameW(h, 0, path, &psz) && wcsstr(path, L"_forever_")) rva = UNCENSOR_RVA_FOREVER;
     unsigned char zero = 0;
     SIZE_T written = 0;
     LONG writes = 0;
     ULONGLONG end = GetTickCount64() + UNCENSOR_WRITE_MS;
     while (g_thrRunning && GetTickCount64() < end) {
-        WriteProcessMemory(h, base + UNCENSOR_RVA, &zero, 1, &written);
+        WriteProcessMemory(h, base + rva, &zero, 1, &written);
         writes++;
     }
-    LogMsg(L"反和谐: overrideArchive 默认值已锁定 (pid %lu, %ld 次)", (unsigned long)pid, writes);
+    LogMsg(L"反和谐: overrideArchive 默认值已锁定 (pid %lu, %ld 次, rva 0x%lX)", (unsigned long)pid, writes, (unsigned long)rva);
     CloseHandle(h);
     return 0;
 }
