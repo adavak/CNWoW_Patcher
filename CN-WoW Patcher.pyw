@@ -61,7 +61,7 @@ GRAY = "#5c6470"
 GOLD = "#ffd700"
 FONT = "Microsoft YaHei UI"
 _FONT_PATH = os.path.join(os.environ["WINDIR"], "Fonts", "segoeuib.ttf")
-APP_VER = "v1.9.0"
+APP_VER = "v1.10.0"
 APP_AUTHOR = "Adavak"
 PREFIX = b"\x64\x62\x96"
 RAW_CDE = b"\x06\x00\x00\x00\x06\x00\x00\x00\x09\x00\x00\x00\x01\x00\x00\x00\x10\x00\x00\x00\x01\x00\x00\x00"
@@ -261,6 +261,64 @@ def patch_all(targets):
             k32.CloseHandle(h)
     return results
 
+# ---- 反和谐: overrideArchive 默认值锁定 ----
+# 12.1.7 启动 ~759ms 时注册代码按 region==5 把 CVar 默认值写成 1，
+# StartupService 初始化立即读走；代码段受保护不可写，只能在该窗口内盲写 .data。
+UNCENSOR_RVA = 0x8651C98
+
+class MODULEENTRY32W(ctypes.Structure):
+    _fields_ = [("dwSize", wt.DWORD), ("th32ModuleID", wt.DWORD),
+                ("th32ProcessID", wt.DWORD), ("GlblcntUsage", wt.DWORD),
+                ("ProccntUsage", wt.DWORD), ("modBaseAddr", ctypes.c_void_p),
+                ("modBaseSize", wt.DWORD), ("hModule", wt.HMODULE),
+                ("szModule", wt.WCHAR * 256), ("szExePath", wt.WCHAR * 260)]
+
+k32.Module32FirstW.argtypes = [wt.HANDLE, ctypes.c_void_p]
+k32.Module32NextW.argtypes = [wt.HANDLE, ctypes.c_void_p]
+
+def find_wow_module_base(pid):
+    snap = k32.CreateToolhelp32Snapshot(0x18, pid)  # SNAPMODULE | SNAPMODULE32
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return None
+    me = MODULEENTRY32W()
+    me.dwSize = ctypes.sizeof(me)
+    base = None
+    try:
+        ok = k32.Module32FirstW(snap, ctypes.byref(me))
+        while ok:
+            if me.szModule.lower() == "wow.exe":
+                base = me.modBaseAddr
+                break
+            ok = k32.Module32NextW(snap, ctypes.byref(me))
+    finally:
+        k32.CloseHandle(snap)
+    return base
+
+def uncensor_pin(pid, log):
+    base = None
+    deadline = time.time() + 5.0
+    while not base and time.time() < deadline:
+        base = find_wow_module_base(pid)
+        if not base:
+            time.sleep(0.005)
+    if not base:
+        return
+    h = k32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, False, pid)
+    if not h:
+        return
+    n = 0
+    try:
+        zero = ctypes.c_byte(0)
+        bw = ctypes.c_size_t(0)
+        addr = ctypes.c_void_p(base + UNCENSOR_RVA)
+        end = time.time() + 3.0
+        while time.time() < end:
+            k32.WriteProcessMemory(h, addr, ctypes.byref(zero), 1, ctypes.byref(bw))
+            n += 1
+    finally:
+        k32.CloseHandle(h)
+    log("反和谐: overrideArchive 默认值已锁定 (pid %d, %d 次)" % (pid, n))
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -343,6 +401,7 @@ class App:
         root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
 
         threading.Thread(target=self.patcher_loop, daemon=True).start()
+        threading.Thread(target=self._uncensor_watch, daemon=True).start()
         self.root.after(200, self.refresh_ui)
 
     def _make_tray_icon(self):
@@ -608,6 +667,24 @@ class App:
         except Exception as e:
             self.append_log("WMI 不可用，回退轮询模式 (%s)" % e)
             return None
+
+    def _start_pin(self, pid):
+        def run():
+            uncensor_pin(pid, lambda m: self.root.after(0, self.append_log, m))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _uncensor_watch(self):
+        seen = set()
+        while True:
+            try:
+                pids = set(find_processes(("wow.exe", "wow")))
+                seen &= pids
+                for pid in pids - seen:
+                    seen.add(pid)
+                    self._start_pin(pid)
+            except Exception:
+                pass
+            time.sleep(0.05)
 
     def patcher_loop(self):
         watcher = self._wmi_watcher()
