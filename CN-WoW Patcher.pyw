@@ -25,6 +25,8 @@ k32.VirtualQueryEx.restype = ctypes.c_size_t
 k32.ReadProcessMemory.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
 k32.ReadProcessMemory.restype = wt.BOOL
 k32.WriteProcessMemory.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+k32.VirtualAllocEx.restype = ctypes.c_void_p
+k32.VirtualAllocEx.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wt.DWORD, wt.DWORD]
 k32.WriteProcessMemory.restype = wt.BOOL
 k32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.c_void_p]
 k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.c_void_p]
@@ -61,7 +63,7 @@ GRAY = "#5c6470"
 GOLD = "#ffd700"
 FONT = "Microsoft YaHei UI"
 _FONT_PATH = os.path.join(os.environ["WINDIR"], "Fonts", "segoeuib.ttf")
-APP_VER = "v1.10.0"
+APP_VER = "v1.15.0"
 APP_AUTHOR = "Adavak"
 PREFIX = b"\x64\x62\x96"
 RAW_CDE = b"\x06\x00\x00\x00\x06\x00\x00\x00\x09\x00\x00\x00\x01\x00\x00\x00\x10\x00\x00\x00\x01\x00\x00\x00"
@@ -119,7 +121,66 @@ def get_process_path(pid):
 def battle_net_running():
     return bool(find_processes(BATTLE_NET_NAMES))
 
-def detect_wow_path():
+def _try_wow_under(d, product):
+    p = os.path.join(d, product, "Wow.exe")
+    return p if os.path.isfile(p) else None
+
+def _scan_installed_keys(product):
+    import winreg
+    roots = [
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Blizzard Entertainment"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Blizzard Entertainment"),
+    ]
+    for hive, path in roots:
+        try:
+            k = winreg.OpenKey(hive, path, 0, winreg.KEY_READ)
+        except OSError:
+            continue
+        i = 0
+        try:
+            while True:
+                try:
+                    name = winreg.EnumKey(k, i)
+                except OSError:
+                    break
+                i += 1
+                try:
+                    sk = winreg.OpenKey(k, name, 0, winreg.KEY_READ)
+                except OSError:
+                    continue
+                try:
+                    for val in ("InstallLocation", "InstallPath"):
+                        try:
+                            inst, _ = winreg.QueryValueEx(sk, val)
+                        except OSError:
+                            continue
+                        if inst:
+                            p = _try_wow_under(inst, product)
+                            if p:
+                                return p
+                finally:
+                    winreg.CloseKey(sk)
+        finally:
+            winreg.CloseKey(k)
+    return None
+
+def _scan_siblings(known_path, product):
+    d = os.path.dirname(os.path.dirname(os.path.dirname(known_path)))
+    try:
+        for name in os.listdir(d):
+            p = os.path.join(d, name)
+            if os.path.isdir(p):
+                cand = os.path.join(p, product, "Wow.exe")
+                if os.path.isfile(cand):
+                    return cand
+    except OSError:
+        pass
+    return None
+
+def detect_wow_path(no_fallback=False):
     for pid in find_processes(("wow.exe", "wow")):
         h = k32.OpenProcess(PROCESS_QUERY_INFORMATION, False, pid)
         if not h:
@@ -129,29 +190,40 @@ def detect_wow_path():
             size = wt.DWORD(1024)
             if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
                 p = buf.value
-                if p.lower().endswith("wow.exe") and os.path.isfile(p):
+                if "_forever_" not in p and p.lower().endswith("wow.exe") and os.path.isfile(p):
                     return p
         finally:
             k32.CloseHandle(h)
-    try:
-        import winreg
-        for key_path, val in (
-            (r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\World of Warcraft", "InstallLocation"),
-            (r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\World of Warcraft", "InstallLocation"),
-            (r"SOFTWARE\WOW6432Node\Blizzard Entertainment\World of Warcraft", "InstallPath"),
-            (r"SOFTWARE\Blizzard Entertainment\World of Warcraft", "InstallPath"),
-        ):
-            try:
-                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as k:
-                    inst, _ = winreg.QueryValueEx(k, val)
-                    for sub in ("_retail_", ""):
-                        full = os.path.join(inst, sub, "Wow.exe")
-                        if os.path.isfile(full):
-                            return full
-            except OSError:
-                continue
-    except Exception:
-        pass
+    p = _scan_installed_keys("_retail_")
+    if p:
+        return p
+    if not no_fallback:
+        f = detect_wow_path_forever(True)
+        if f:
+            return _scan_siblings(f, "_retail_")
+    return None
+
+def detect_wow_path_forever(no_fallback=False):
+    for pid in find_processes(("wow.exe", "wow")):
+        h = k32.OpenProcess(PROCESS_QUERY_INFORMATION, False, pid)
+        if not h:
+            continue
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wt.DWORD(1024)
+            if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                p = buf.value
+                if "_forever_" in p and p.lower().endswith("wow.exe") and os.path.isfile(p):
+                    return p
+        finally:
+            k32.CloseHandle(h)
+    p = _scan_installed_keys("_forever_")
+    if p:
+        return p
+    if not no_fallback:
+        r = detect_wow_path(True)
+        if r:
+            return _scan_siblings(r, "_forever_")
     return None
 
 def get_proc_start_time(pid):
@@ -308,6 +380,27 @@ def find_wow_module_base(pid):
         k32.CloseHandle(snap)
     return base
 
+def rpm(h, addr, size):
+    buf = ctypes.create_string_buffer(size)
+    got = ctypes.c_size_t(0)
+    if not k32.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, size, ctypes.byref(got)):
+        return None
+    return buf.raw[:got.value]
+
+def _pin_writer(pid, base, rva):
+    h = k32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, False, pid)
+    if not h:
+        return
+    try:
+        zero = ctypes.c_byte(0)
+        bw = ctypes.c_size_t(0)
+        addr = ctypes.c_void_p(base + rva)
+        end = time.time() + 10.0
+        while time.time() < end:
+            k32.WriteProcessMemory(h, addr, ctypes.byref(zero), 1, ctypes.byref(bw))
+    finally:
+        k32.CloseHandle(h)
+
 def uncensor_pin(pid, log):
     base = None
     deadline = time.time() + 5.0
@@ -321,19 +414,41 @@ def uncensor_pin(pid, log):
     if not h:
         return
     rva = UNCENSOR_RVA
+    is_forever = False
     pbuf = ctypes.create_unicode_buffer(1024)
     psz = wt.DWORD(1024)
     if k32.QueryFullProcessImageNameW(h, 0, pbuf, ctypes.byref(psz)) and "_forever_" in pbuf.value:
         rva = UNCENSOR_RVA_FOREVER
+        is_forever = True
+    for _ in range(3):
+        threading.Thread(target=_pin_writer, args=(pid, base, rva), daemon=True).start()
     n = 0
     try:
         zero = ctypes.c_byte(0)
         bw = ctypes.c_size_t(0)
         addr = ctypes.c_void_p(base + rva)
-        end = time.time() + 3.0
-        while time.time() < end:
-            k32.WriteProcessMemory(h, addr, ctypes.byref(zero), 1, ctypes.byref(bw))
+        svc_rva = 0x84A3550 if is_forever else 0x8651BE0
+        region_addr = ctypes.c_void_p(base + (0x5D34014 if is_forever else 0x5E5F014))
+        region_val = ctypes.c_uint32(4)
+        five = ctypes.c_uint32(5)
+        region_done = False
+        # 一直写到进程退出：游戏在登录时会重新注册默认值
+        while True:
+            if not k32.WriteProcessMemory(h, addr, ctypes.byref(zero), 1, ctypes.byref(bw)):
+                if not k32.WaitForSingleObject(h, 0):
+                    break
+                continue
             n += 1
+            if not region_done:
+                # 正式服：启动窗口压制 region，注册代码会直接写 0；服务对象出现后还原
+                if (n & 7) == 0:
+                    k32.WriteProcessMemory(h, region_addr, ctypes.byref(region_val), 4, ctypes.byref(bw))
+                if (n & 0x3F) == 0:
+                    sp = rpm(h, base + svc_rva, 8)
+                    if sp and struct.unpack("<Q", sp)[0]:
+                        k32.WriteProcessMemory(h, region_addr, ctypes.byref(five), 4, ctypes.byref(bw))
+                        region_done = True
+
     finally:
         k32.CloseHandle(h)
     log("反和谐: overrideArchive 默认值已锁定 (pid %d, %d 次, rva 0x%X)" % (pid, n, rva))
@@ -349,6 +464,8 @@ class App:
         self.game_running = False
         self.last_pids = set()
         self.last_value = 11
+        self.retail_running = False
+        self.launch_target = "retail"
         self.targets = {}
         self.pending_targets = {}
         self.mode_history = []
@@ -375,7 +492,7 @@ class App:
         tk.Label(root, textvariable=self.bnet_var, font=(FONT, -21),
                  bg=BG, fg=TEXT, anchor="w").place(x=60, y=69, width=300, height=30)
 
-        self.start_btn = tk.Button(root, text="▶  进入游戏",
+        self.start_btn = tk.Button(root, text="▶  进入游戏（正式服）",
                                    font=(FONT, -24, "bold"),
                                    bg=ACCENT, fg="white", activebackground=ACCENT_H,
                                    activeforeground="white", relief="flat", bd=0,
@@ -383,7 +500,8 @@ class App:
         self.start_btn.place(x=60, y=114, width=600, height=69)
         self.start_btn.bind("<Enter>", lambda e: self.start_btn.config(bg=ACCENT_HV))
         self.start_btn.bind("<Leave>", lambda e: self.start_btn.config(bg=ACCENT))
-        self.start_btn.config(command=self.launch_game)
+        self.start_btn.config(command=self.launch_selected)
+        self.start_btn.bind("<Button-3>", self.show_launch_menu)
 
         self.status_dot = tk.Canvas(root, width=18, height=18, bg=BG, highlightthickness=0)
         self.status_dot.place(x=30, y=207)
@@ -463,7 +581,45 @@ class App:
             target = self.target_for_mode()
             proc = subprocess.Popen([path, "-launcherlogin", "-uid", "wow"], cwd=os.path.dirname(path))
             self.pending_targets[proc.pid] = (target, time.time())
-            self.append_log("通过战网方式启动游戏: %s" % path)
+            self.append_log("启动正式服: %s" % path)
+        except Exception as e:
+            messagebox.showerror("错误", "启动失败: " + str(e))
+
+    def show_launch_menu(self, event):
+        m = tk.Menu(self.root, tearoff=0)
+        m.add_command(label="正式服", command=lambda: self.set_launch_target("retail"))
+        m.add_command(label="无限服", command=lambda: self.set_launch_target("forever"))
+        try:
+            m.tk_popup(event.x_root, event.y_root)
+        finally:
+            m.grab_release()
+
+    def set_launch_target(self, target):
+        self.launch_target = target
+        self.start_btn.config(text="▶  进入游戏（%s）" % ("无限服" if target == "forever" else "正式服"))
+        if target == "forever":
+            self.chaos_cb.place_forget()
+        else:
+            self.chaos_cb.update_idletasks()
+            cw = self.chaos_cb.winfo_reqwidth()
+            self.chaos_cb.place(x=660 - cw, y=292, width=cw, height=33)
+
+    def launch_selected(self):
+        if self.launch_target == "forever":
+            self.launch_game_forever()
+        else:
+            self.launch_game()
+
+    def launch_game_forever(self):
+        path = detect_wow_path_forever()
+        if not path or not os.path.isfile(path):
+            messagebox.showwarning("错误", "找不到无限服，请先启动一次游戏。")
+            return
+        try:
+            target = self.target_for_mode()
+            proc = subprocess.Popen([path, "-launcherlogin", "-uid", "wowf"], cwd=os.path.dirname(path))
+            self.pending_targets[proc.pid] = (target, time.time())
+            self.append_log("启动无限服: %s" % path)
         except Exception as e:
             messagebox.showerror("错误", "启动失败: " + str(e))
 
@@ -591,10 +747,12 @@ class App:
                 self.hint_lbl.config(text="⚠ 战网未运行，仅可查看登录界面", fg=ORANGE)
 
         if self.game_running:
-            if not self.chaos_var.get():
-                status = "已生效 · 载入界面版本 → %d.0" % (self.last_value + 1)
+            if not self.retail_running:
+                status = "已生效 · 反和谐（无限服）"
+            elif not self.chaos_var.get():
+                status = "已生效 · 载入界面版本 → %d.0 · 反和谐" % (self.last_value + 1)
             else:
-                status = "已生效 · 混乱模式 → %d.0" % (self.last_value + 1)
+                status = "已生效 · 混乱模式 → %d.0 · 反和谐" % (self.last_value + 1)
             color = GREEN
         else:
             status, color = "等待游戏启动…", GRAY
@@ -615,6 +773,7 @@ class App:
                 continue
             pids.add(pid)
         self.game_running = bool(all_pids)
+        self.retail_running = bool(pids)
         new_pids = pids - self.last_pids
         for pid in new_pids:
             self.append_log("检测到游戏进程 (pid %d)" % pid)
@@ -699,14 +858,16 @@ class App:
         threading.Thread(target=run, daemon=True).start()
 
     def _uncensor_watch(self):
-        seen = set()
+        seen = {}
         while True:
             try:
-                pids = set(find_processes(("wow.exe", "wow")))
-                seen &= pids
-                for pid in pids - seen:
-                    seen.add(pid)
-                    self._start_pin(pid)
+                cur = {}
+                for pid in find_processes(("wow.exe", "wow")):
+                    st = get_proc_start_time(pid)
+                    cur[pid] = st
+                    if seen.get(pid) != st:
+                        self._start_pin(pid)
+                seen = cur
             except Exception:
                 pass
             time.sleep(0.05)
