@@ -476,9 +476,17 @@ static void ExpirePending(void) {
 }
 static void PatchAll(void) {
     EnterCriticalSection(&g_patchCS);
+    DWORD all[16];
+    int na = FindProcesses(IsWowName, all, 16);
     DWORD pids[16];
-    int n = FindProcesses(IsWowName, pids, 16);
-    if (n == 0) { g_gameRunning = FALSE; g_targetCount = 0; g_doneN = 0; LeaveCriticalSection(&g_patchCS); return; }
+    int n = 0;
+    // 界面修复只针对正式服（_retail_), 跳过魔兽 Forever（_forever_, 只做反和谐）
+    for (int i = 0; i < na; i++) {
+        wchar_t path[1024];
+        if (GetProcessPath(all[i], path, 1024) && wcsstr(path, L"_forever_")) continue;
+        pids[n++] = all[i];
+    }
+    if (n == 0) { g_gameRunning = (na > 0); g_targetCount = 0; g_doneN = 0; LeaveCriticalSection(&g_patchCS); return; }
     g_gameRunning = TRUE;
     ExpirePending();
     int w = 0;

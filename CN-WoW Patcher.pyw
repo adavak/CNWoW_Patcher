@@ -103,6 +103,19 @@ def find_processes(names):
     k32.CloseHandle(snap)
     return pids
 
+def get_process_path(pid):
+    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return None
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        sz = wt.DWORD(1024)
+        if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+            return buf.value
+    finally:
+        k32.CloseHandle(h)
+    return None
+
 def battle_net_running():
     return bool(find_processes(BATTLE_NET_NAMES))
 
@@ -594,8 +607,14 @@ class App:
         self.root.after(200, self.refresh_ui)
 
     def tick(self):
-        pids = set(find_processes(("wow.exe", "wow")))
-        self.game_running = bool(pids)
+        all_pids = set(find_processes(("wow.exe", "wow")))
+        pids = set()
+        for pid in all_pids:
+            path = get_process_path(pid)
+            if path and "_forever_" in path:
+                continue
+            pids.add(pid)
+        self.game_running = bool(all_pids)
         new_pids = pids - self.last_pids
         for pid in new_pids:
             self.append_log("检测到游戏进程 (pid %d)" % pid)

@@ -18,7 +18,7 @@
 - **反和谐**：启动时锁定 `overrideArchive` 默认值为 0，解除模型和谐
   - 正式服（`_retail_`）：`Wow.exe+0x8651C98`
   - 魔兽 Forever（`_forever_`）：`Wow.exe+0x84A3608`
-- **载入界面修复**：内存修改 Locale 记录，默认当前版本界面（12.0 至暗之夜）
+- **载入界面修复**：内存修改 Locale 记录，默认当前版本界面（12.0 至暗之夜）；仅作用于正式服（`_retail_`），魔兽 Forever 不做
   - ≤12.1.5：位打包，byte3 = 0x40 + 值×2
   - 12.1.7+：直接修改 DB2 common_data（含运行时解析表）里的 `ClientDisplayExpansion` 6 → 11；行 ID 6、WowLocale 4 和 zhCN 字体全部保持原样
 - **战网检测**：未运行仅提示（可启动但只能看登录界面）
@@ -36,6 +36,7 @@
 
 v1.10.0 的做法：常驻监视 Wow.exe 启动，在进程创建后的 3 秒内持续把默认值字节盲写为 0，让 StartupService 读到 0。
 v1.11.0 起按进程路径自动选择：正式服 `_retail_\Wow.exe+0x8651C98`，魔兽 Forever `_forever_\Wow.exe+0x84A3608`（两者机制一致）。
+界面上魔兽 Forever 只做反和谐，载入界面修复仅作用于正式服（按进程路径 `_retail_` / `_forever_` 区分）。
 无需改 Config.wtf，先运行 patcher，再从战网正常启动游戏即可；支持多开，每个进程独立处理。
 
 ## 使用
