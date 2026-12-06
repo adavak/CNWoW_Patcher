@@ -9,8 +9,9 @@
 | 正式服 | 12.1.7.71319 | `_retail_` | `wow` |
 | 无限服 | 1.60.1.71309 | `_forever_` | `wowf` |
 | 经典旧世 | 1.15.9.71313 | `_classic_era_` | `wow_classic_era` |
+| 时光服 | 3.80.2.71312 | `_classic_titan_` | `wow_classic_titan` |
 
-周年服、时光服、熊猫人怀旧（`WowClassic.exe`）预留未适配：在 `CN-WoW Patcher.ini` 对应段填好 4 个 RVA 后自动启用；全 0 时识别到直接跳过。
+周年服、熊猫人怀旧（`WowClassic.exe`）预留未适配：在 `CN-WoW Patcher.ini` 对应段填好 4 个 RVA 后自动启用；全 0 时识别到直接跳过。
 
 ## 使用
 

@@ -40,7 +40,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.18.1"
+#define APP_VER  L"v1.19.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
