@@ -64,9 +64,8 @@ GRAY = "#5c6470"
 GOLD = "#ffd700"
 FONT = "Microsoft YaHei UI"
 _FONT_PATH = os.path.join(os.environ["WINDIR"], "Fonts", "segoeuib.ttf")
-APP_VER = "v1.19.0"
+APP_VER = "v1.21.0"
 APP_AUTHOR = "Adavak"
-PREFIX = b"\x64\x62\x96"
 RAW_CDE = b"\x06\x00\x00\x00\x06\x00\x00\x00\x09\x00\x00\x00\x01\x00\x00\x00\x10\x00\x00\x00\x01\x00\x00\x00"
 PAIR_6 = b"\x06\x00\x00\x00"
 PAIR_65 = b"\x06\x00\x00\x00\x05\x00\x00\x00"
@@ -261,7 +260,6 @@ def get_private_regions(h):
 
 def scan_region(h, base, size, target):
     patched = 0
-    want = 0x40 + target * 2
     off = 0
     while off < size:
         chunk = min(4 * 1024 * 1024, size - off)
@@ -271,19 +269,8 @@ def scan_region(h, base, size, target):
         ok = k32.ReadProcessMemory(h, ctypes.c_void_p(base + off), buf, read_len, ctypes.byref(br))
         if ok and br.value:
             data = bytes(buf.raw[:br.value])
-            idx = 0
-            while True:
-                i = data.find(PREFIX, idx)
-                if i < 0 or i >= chunk:
-                    break
-                if i + 4 < len(data) and data[i + 4] == 0x01:
-                    tgt = base + off + i + 3
-                    if data[i + 3] != want:
-                        val = ctypes.c_ubyte(want)
-                        bw = ctypes.c_size_t(0)
-                        if k32.WriteProcessMemory(h, ctypes.c_void_p(tgt), ctypes.byref(val), 1, ctypes.byref(bw)):
-                            patched += 1
-                idx = i + 1
+            # 只认 12.1.7 的 t2/t3 严格签名；旧的 5 字节记录匹配太宽松，在
+            # 12.1.7 的堆上会误中随机数据写坏内存（实测导致 ACCESS_VIOLATION），已废弃。
             # 12.1.7+: the zhCN Locale row is 8 bytes = 4-byte Name_lang +
             # packed ID | WowLocale<<6 | FontFileDataID<<10. ClientDisplayExpansion
             # lives in the DB2 common_data map. Patch the raw common_data copy
@@ -362,14 +349,15 @@ def patch_all(targets):
 # StartupService 初始化立即读走；代码段受保护不可写，只能在该窗口内盲写 .data。
 # 版本相关偏移。默认值对应当前适配的客户端；脚本同目录的
 # "CN-WoW Patcher.ini" 可以覆盖，客户端更新后只改 ini 即可。
+# 代码里不留任何客户端偏移：全部从同目录 ini 读取（与 C 版一致，
+# 由 C 版首次运行自动扫描写回；参考版没有自动扫描，需 ini 里有值）。
 DEFAULT_OFFSETS = {
-    "retail":  {"uncensor_rva": 0x8651C98, "svc_rva": 0x8651BE0, "region_rva": 0x5E5F014, "sig_rva": 0x313853},
-    "forever": {"uncensor_rva": 0x84A3608, "svc_rva": 0x84A3550, "region_rva": 0x5D34014, "sig_rva": 0x30E9B3},
-    # 其他国服客户端：未适配，ini 填好 4 个 RVA 后启用
-    "classic_era":   {"uncensor_rva": 0, "svc_rva": 0, "region_rva": 0, "sig_rva": 0},
-    "anniversary":   {"uncensor_rva": 0, "svc_rva": 0, "region_rva": 0, "sig_rva": 0},
-    "classic_titan": {"uncensor_rva": 0, "svc_rva": 0, "region_rva": 0, "sig_rva": 0},
-    "classic":       {"uncensor_rva": 0, "svc_rva": 0, "region_rva": 0, "sig_rva": 0},
+    "retail":  {"uncensor_rva": 0, "svc_rva": 0, "region_rva": 0, "sig_rva": 0, "svc_value_off": 0},
+    "forever": {"uncensor_rva": 0, "svc_rva": 0, "region_rva": 0, "sig_rva": 0, "svc_value_off": 0},
+    "classic_era":   {"uncensor_rva": 0, "svc_rva": 0, "region_rva": 0, "sig_rva": 0, "svc_value_off": 0},
+    "anniversary":   {"uncensor_rva": 0, "svc_rva": 0, "region_rva": 0, "sig_rva": 0, "svc_value_off": 0},
+    "classic_titan": {"uncensor_rva": 0, "svc_rva": 0, "region_rva": 0, "sig_rva": 0, "svc_value_off": 0},
+    "classic":       {"uncensor_rva": 0, "svc_rva": 0, "region_rva": 0, "sig_rva": 0, "svc_value_off": 0},
 }
 
 CLIENT_DIRS = (
@@ -382,8 +370,10 @@ CLIENT_DIRS = (
 )
 
 def client_kind(path):
+    # 安装目录可能大小写不同（_Retail_ 等），按不区分大小写匹配
+    low = path.lower()
     for needle, kind in CLIENT_DIRS:
-        if needle in path:
+        if needle.lower() in low:
             return kind
     return None
 
@@ -420,10 +410,10 @@ WOW_EXE_NAMES = ("wow.exe", "wow", "wowclassic.exe", "wowclassic")
 CLIENT_META = {
     "retail":        {"dir": "_retail_",        "exe": "Wow.exe",        "label": "正式服",     "product": "wow"},
     "forever":       {"dir": "_forever_",       "exe": "Wow.exe",        "label": "无限服",     "product": "wowf"},
-    "classic_era":   {"dir": "_classic_era_",   "exe": "WowClassic.exe", "label": "经典旧世",   "product": "wow_classic_era"},
-    "anniversary":   {"dir": "_anniversary_",   "exe": "WowClassic.exe", "label": "周年服",     "product": "wow_anniversary"},
     "classic_titan": {"dir": "_classic_titan_", "exe": "WowClassic.exe", "label": "时光服",     "product": "wow_classic_titan"},
     "classic":       {"dir": "_classic_",       "exe": "WowClassic.exe", "label": "熊猫人怀旧", "product": "wow_classic"},
+    "anniversary":   {"dir": "_anniversary_",   "exe": "WowClassic.exe", "label": "周年服",     "product": "wow_anniversary"},
+    "classic_era":   {"dir": "_classic_era_",   "exe": "WowClassic.exe", "label": "经典旧世",   "product": "wow_classic_era"},
 }
 CLIENT_ALWAYS = ("retail", "forever")
 
@@ -484,23 +474,63 @@ def rpm(h, addr, size):
         return None
     return buf.raw[:got.value]
 
-def _pin_writer(pid, base, rva):
-    h = k32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, False, pid)
-    if not h:
+def wpm(h, addr, data):
+    n = ctypes.c_size_t(0)
+    return bool(k32.WriteProcessMemory(h, ctypes.c_void_p(addr), data, len(data), ctypes.byref(n))) and n.value == len(data)
+
+# 在 "1" 字面量附近找共享的 "0" 字面量（同一字符串池内，实测相距 0x88）。
+# 找不到返回 0；与 C 版一致，不做动态分配（参考版够用）。
+def find_zero_literal(h, one_ptr):
+    start = one_ptr - 0x2000 if one_ptr > 0x2000 else 0x10000
+    raw = rpm(h, start, 0x4000)
+    if not raw or len(raw) < 16:
+        return 0
+    best, best_dist = 0, None
+    for i in range(0, len(raw) - 15):
+        if raw[i] != 0x30:
+            continue
+        if raw[i+1:i+16] != b"\x00" * 15:
+            continue
+        if i > 0 and raw[i-1] != 0:
+            continue
+        addr = start + i
+        dist = abs(addr - one_ptr)
+        if best_dist is None or dist < best_dist:
+            best, best_dist = addr, dist
+    return best
+
+# 服务对象归一化：字符串槽改指共享 "0" 字面量（不动共享内容），
+# 浮点/整数三套表示一并归零。与 C 版一致；先用名称确认是真对象。
+def svc_normalize(h, base, off):
+    svc_rva = off.get("svc_rva") or 0
+    if not svc_rva:
         return
-    try:
-        zero = ctypes.c_byte(0)
-        bw = ctypes.c_size_t(0)
-        addr = ctypes.c_void_p(base + rva)
-        end = time.time() + 10.0
-        while time.time() < end:
-            if not k32.WriteProcessMemory(h, addr, ctypes.byref(zero), 1, ctypes.byref(bw)):
+    sp = rpm(h, base + svc_rva, 8)
+    if not sp:
+        return
+    svc = struct.unpack("<Q", sp)[0]
+    if not svc:
+        return
+    name = rpm(h, svc + 0x88, 16)
+    if not name or name[:15] != b"overrideArchive":
+        return
+    zero = 0
+    for slot in (0x08, 0x50, 0x118, 0x160):
+        q = rpm(h, svc + slot, 8)
+        if not q:
+            continue
+        p = struct.unpack("<Q", q)[0]
+        if p and rpm(h, p, 1) == b"1":
+            zero = find_zero_literal(h, p)
+            if zero:
                 break
-            if not k32.WaitForSingleObject(h, 0):
-                break
-            time.sleep(0.001)
-    finally:
-        k32.CloseHandle(h)
+    if zero:
+        zq = struct.pack("<Q", zero)
+        for slot in (0x08, 0x50, 0x118, 0x160):
+            wpm(h, svc + slot, zq)
+    voff = off.get("svc_value_off") or 0x120
+    for o in (0x10, 0x14, 0x18, voff, voff + 4, voff + 8):
+        wpm(h, svc + o, b"\x00\x00\x00\x00")
 
 def read_wtf_value(exe_path, key):
     if not exe_path:
@@ -588,24 +618,18 @@ def uncensor_pin(pid, log):
         log("pid %d: 未适配的客户端版本，已跳过反和谐" % pid)
         k32.CloseHandle(h)
         return
-    for _ in range(3):
-        threading.Thread(target=_pin_writer, args=(pid, base, rva), daemon=True).start()
     n = 0
-    region_done = True
     try:
         zero = ctypes.c_byte(0)
         bw = ctypes.c_size_t(0)
         addr = ctypes.c_void_p(base + rva)
-        svc_rva = off["svc_rva"]
-        region_addr = ctypes.c_void_p(base + off["region_rva"])
-        region_val = ctypes.c_uint32(0)
-        five = ctypes.c_uint32(5)
-        region_done = False
-        burst_end = time.time() + 10.0
         pin_end = time.time() + (PATCH_ACTIVE_SEC - (age or 0))
         fails = 0
-        # 一直写到进程启动满 2 分钟：注册窗口和登录重新注册都在这段时间内。
-        # 启动窗口全速，之后降到 50ms，避免空转吃满 CPU。
+        next_norm = 0.0
+        # 单线程微秒级盲写默认值字节，一直写到进程启动满 2 分钟：注册窗口和
+        # 登录重新注册都在这段时间内。每 5ms 顺带归一化服务对象（字符串/浮点/
+        # 整数三套表示）。与 C 版一致：观察式抢不进 1~2µs 的存-读窗口，只能
+        # 持续盲写覆盖。不压 region。
         while time.time() < pin_end:
             if not k32.WriteProcessMemory(h, addr, ctypes.byref(zero), 1, ctypes.byref(bw)):
                 fails += 1
@@ -614,26 +638,13 @@ def uncensor_pin(pid, log):
             else:
                 fails = 0
             n += 1
-            if not region_done:
-                # 与 C 版一致：每 8 轮压一次 region、每 64 轮检查服务对象。
-                # 不能每轮检查：服务对象指针短暂非零会导致 region 过早还原。
-                if (n & 7) == 0:
-                    k32.WriteProcessMemory(h, region_addr, ctypes.byref(region_val), 4, ctypes.byref(bw))
-                if (n & 0x3F) == 0:
-                    sp = rpm(h, base + svc_rva, 8)
-                    if sp and struct.unpack("<Q", sp)[0]:
-                        k32.WriteProcessMemory(h, region_addr, ctypes.byref(five), 4, ctypes.byref(bw))
-                        region_done = True
-            if not k32.WaitForSingleObject(h, 0):
+            now = time.time()
+            if now >= next_norm:
+                next_norm = now + 0.005
+                svc_normalize(h, base, off)
+            if (n & 0xFFF) == 0 and not k32.WaitForSingleObject(h, 0):
                 break
-            # 启动窗口全速（同 C/v1.16），之后 50ms
-            if time.time() >= burst_end:
-                time.sleep(0.05)
-
     finally:
-        # 兜底：窗口结束或线程退出时若 region 还没还原，写回 5（失败无害）。
-        if not region_done:
-            k32.WriteProcessMemory(h, region_addr, ctypes.byref(five), 4, ctypes.byref(bw))
         k32.CloseHandle(h)
     log("反和谐: overrideArchive 默认值已锁定 (pid %d, %d 次, rva 0x%X)" % (pid, n, rva))
 
@@ -813,7 +824,7 @@ class App:
                 subprocess.Popen([bn, "--exec=launch WoW"])
                 self.append_log("已通过战网启动正式服")
             else:
-                proc = subprocess.Popen([path, "-launcherlogin", "-uid", "wow"], cwd=os.path.dirname(path))
+                proc = subprocess.Popen([path], cwd=os.path.dirname(path))
                 self.pending_targets[proc.pid] = (target, time.time())
                 self.append_log("启动正式服: %s" % path)
         except Exception as e:
@@ -834,7 +845,14 @@ class App:
     def set_launch_target(self, target):
         self.launch_target = target
         meta = CLIENT_META.get(target, CLIENT_META["retail"])
-        self.start_btn.config(text="▶  进入游戏（%s）" % meta["label"])
+        # 经典系共用 WoWC 启动名，它只切家族不启动具体版本，必须走战网界面。
+        # 按钮保持可用（禁用会连右键切换菜单一起锁死），文案标注并点击时提示。
+        classic = target in ("classic_titan", "classic", "anniversary", "classic_era")
+        label = "▶  进入游戏（%s）" % meta["label"]
+        if classic:
+            label = "▶  进入游戏（%s · 请从战网启动）" % meta["label"]
+            self.append_log("请从战网启动（版本在战网启动器里选择）")
+        self.start_btn.config(text=label)
         if target != "retail":
             self.chaos_cb.place_forget()
         else:
@@ -852,17 +870,9 @@ class App:
 
     def launch_client(self, kind):
         meta = CLIENT_META[kind]
-        path = detect_client_path(kind)
-        if not path or not os.path.isfile(path):
-            messagebox.showwarning("错误", "找不到%s，请先启动一次游戏。" % meta["label"])
-            return
-        try:
-            target = self.target_for_mode()
-            proc = subprocess.Popen([path, "-launcherlogin", "-uid", meta["product"]], cwd=os.path.dirname(path))
-            self.pending_targets[proc.pid] = (target, time.time())
-            self.append_log("启动%s: %s" % (meta["label"], path))
-        except Exception as e:
-            messagebox.showerror("错误", "启动失败: " + str(e))
+        # 经典系共用 WoWC 启动名，它只切家族不启动具体版本，必须走战网界面
+        self.append_log("请从战网启动（版本在战网启动器里选择）")
+        messagebox.showinfo("提示", "请从战网启动。\n\n具体版本在战网启动器里选择后，点「进入游戏」。")
 
     def launch_game_forever(self):
         path = detect_wow_path_forever()
@@ -871,9 +881,15 @@ class App:
             return
         try:
             target = self.target_for_mode()
-            proc = subprocess.Popen([path, "-launcherlogin", "-uid", "wowf"], cwd=os.path.dirname(path))
-            self.pending_targets[proc.pid] = (target, time.time())
-            self.append_log("启动无限服: %s" % path)
+            # 战网启动名 WoWF（实测），带登录会话；战网不可用时回退直启
+            bn = find_battlenet_path()
+            if bn:
+                subprocess.Popen([bn, "--exec=launch WoWF"])
+                self.append_log("已通过战网启动无限服")
+            else:
+                proc = subprocess.Popen([path], cwd=os.path.dirname(path))
+                self.pending_targets[proc.pid] = (target, time.time())
+                self.append_log("启动无限服: %s" % path)
         except Exception as e:
             messagebox.showerror("错误", "启动失败: " + str(e))
 
