@@ -40,7 +40,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.18.0"
+#define APP_VER  L"v1.18.1"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -144,11 +144,9 @@ static int ContainsBytes(const unsigned char *hay, SIZE_T haylen, const unsigned
 // 补丁窗口：进程启动后 2 分钟内才有意义（启动注册 + 登录重新注册 + 运行时表出现）。
 // 窗口结束后完全放手，不再写、不再校验、不再扫描，只保留新进程监视。
 #define PATCH_ACTIVE_MS 120000
-// 只在启动注册瞬间压 region。压得太早会被游戏早期初始化缓存；压 4（TW）
-// 会被 web credentials 上报给战网，触发非国服 tag 切换，所以改压无效值 0。
-// 注册实测在进程启动 ~760-900ms；太晚 attach（注册已结束）则完全不压。
-#define REGION_PRESS_DELAY_MS 650
-#define REGION_PRESS_MAX_AGE_MS 1500
+// 启动窗口内持续压 region：注册代码按 region==5 判断，压任何非 5 都会写 0；
+// 这里压 0（无效值），不压 4——4 会被游戏早期初始化缓存，随后经 Battle.net
+// web credentials 上报成 TW，触发战网把客户端切成非国服构建。
 static struct { DWORD pid; ULONGLONG startTime; int target; ULONGLONG lastScan; BOOL parsedDone; BOOL quiet; SIZE_T rec[48]; unsigned char recsz[48]; int nrec; } g_targets[MAX_PROC];
 static struct { DWORD pid; int target; ULONGLONG time; } g_pending[MAX_PROC];
 static int g_pendingN = 0;
@@ -930,8 +928,6 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
             PinLog("region probe=%lu pid=%lu", (unsigned long)rv, (unsigned long)pid);
     }
     ULONGLONG pinEnd;
-    ULONGLONG pressAt = 0;
-    BOOL pressAllowed = TRUE;
     {
         ULONGLONG ct = GetProcStartTime(pid);
         FILETIME nowft; GetSystemTimeAsFileTime(&nowft);
@@ -946,12 +942,6 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
             return 0;
         }
         pinEnd = GetTickCount64() + (ct ? (PATCH_ACTIVE_MS - ageMs) : PATCH_ACTIVE_MS);
-        if (ct && ageMs >= REGION_PRESS_MAX_AGE_MS) {
-            pressAllowed = FALSE;
-            PinLog("region press skip late age=%lldms pid=%lu", (long long)ageMs, (unsigned long)pid);
-        } else if (ct && ageMs < REGION_PRESS_DELAY_MS) {
-            pressAt = GetTickCount64() + (REGION_PRESS_DELAY_MS - ageMs);
-        }
     }
     AntiSetKind(kind, 1);
     for (int i = 1; i < PIN_WRITERS; i++) {
@@ -980,9 +970,8 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
     // 都行；这里压 0（无效 region），不能压 4——4 会被游戏早期初始化缓存，
     // 随后通过 web credentials 上报成 TW，触发战网切非国服构建。
     // 服务对象创建后还原成 5。正式服 0x5E5F014，无限服 0x5D34014。
-    BOOL regionDone = !pressAllowed;  // 晚 attach：注册窗口已过，不压也不还原
+    BOOL regionDone = FALSE;
     BOOL pressStarted = FALSE;
-    BOOL pressDecided = FALSE;
     DWORD regionRva = off->region_rva;
     DWORD svcRva = off->svc_rva;
     DWORD regionVal = 0;
@@ -1004,29 +993,17 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
         }
         writes++;
         if (!regionDone) {
-            BOOL due = (pressAt == 0 || GetTickCount64() >= pressAt);
-            // 到点先读一次当前 region：已经是非 0 非 5（例如 forever CN 构建
-            // 启动默认 1），注册代码本来就会写 0，不能再压 4——否则 4 会被游戏
-            // 早期缓存并通过 web credentials 上报 TW，触发战网切非国服构建。
-            if (due && !pressDecided) {
-                pressDecided = TRUE;
-                DWORD cur = 0;
-                if (ReadProcessMemory(h, base + regionRva, &cur, 4, NULL) && cur != 0 && cur != 5) {
-                    regionDone = TRUE;
-                    PinLog("region press skip cur=%lu pid=%lu", (unsigned long)cur, (unsigned long)pid);
-                }
-            }
             // 与 v1.16 相同的节奏：每 8 轮压一次 region，每 64 轮检查服务对象。
             // 不能每轮检查：服务对象指针在启动早期短暂非零会导致 region 过早还原，
             // 注册代码读到 region==5 就会把默认值写成 1。
-            if (!regionDone && due && (writes & 0x7) == 0) {
+            if ((writes & 0x7) == 0) {
                 WriteProcessMemory(h, base + regionRva, &regionVal, 4, &written);
                 if (!pressStarted) {
                     pressStarted = TRUE;
                     PinLog("region press begin pid=%lu", (unsigned long)pid);
                 }
             }
-            if (!regionDone && (writes & 0x3F) == 0) {
+            if ((writes & 0x3F) == 0) {
                 BYTE sp[8];
                 if (ReadProcessMemory(h, base + svcRva, sp, 8, NULL) && *(ULONGLONG*)sp) {
                     DWORD five = 5;
