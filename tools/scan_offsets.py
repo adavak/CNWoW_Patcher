@@ -2,9 +2,9 @@
 """Auto-detect CN-WoW Patcher offsets for a running WoW client.
 
 Usage:
-  python tools/scan_offsets.py "D:\\...\\_classic_era_\\WowClassic.exe"
-  python tools/scan_offsets.py "D:\\...\\WowClassic.exe" --write
-  python tools/scan_offsets.py "D:\\...\\Wow.exe" --pid 1234
+  python tools/scan_offsets.py                     # auto-detect the running client
+  python tools/scan_offsets.py --write             # auto-detect + write ini
+  python tools/scan_offsets.py --pid 1234          # pick a pid when several clients run
 
 The client must be running (login screen is enough) so its .text is decrypted.
 Read-only on the game process; --write only edits CN-WoW Patcher.ini.
@@ -110,7 +110,7 @@ def process_path(pid):
 def find_pid(exe_path):
     want = os.path.normcase(os.path.abspath(exe_path))
     for pid, name in list_processes():
-        if name.lower() not in ("wow.exe", "wowclassic.exe"):
+        if name.lower() not in WOW_NAMES:
             continue
         p = process_path(pid)
         if p and os.path.normcase(os.path.abspath(p)) == want:
@@ -318,17 +318,52 @@ def write_ini(path, section, values, version, sha):
     open(path, "wb").write("".join(out).encode(enc))
 
 
+WOW_NAMES = ("wow.exe", "wowclassic.exe")
+
+
+def running_clients():
+    out = []
+    for pid, name in list_processes():
+        if name.lower() not in WOW_NAMES:
+            continue
+        p = process_path(pid)
+        if p:
+            out.append((pid, p))
+    return out
+
+
+def pick_client(exe_arg, pid_arg):
+    if exe_arg:
+        return os.path.abspath(exe_arg), pid_arg
+    if pid_arg is not None:
+        p = process_path(pid_arg)
+        if not p:
+            raise SystemExit(f"pid {pid_arg} is not a running process")
+        if os.path.basename(p).lower() not in WOW_NAMES:
+            raise SystemExit(f"pid {pid_arg} is {p}, not Wow.exe / WowClassic.exe")
+        return os.path.abspath(p), pid_arg
+    cands = running_clients()
+    if not cands:
+        raise SystemExit("no running Wow.exe / WowClassic.exe found; start the client to the login screen, or pass the exe path")
+    if len(cands) > 1:
+        msg = ["multiple clients are running; specify --pid or the exe path:"]
+        msg += [f"  {pid}  {p}" for pid, p in cands]
+        raise SystemExit("\n".join(msg))
+    pid, p = cands[0]
+    return os.path.abspath(p), pid
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("exe", help="path to Wow.exe / WowClassic.exe of the client")
+    ap.add_argument("exe", nargs="?", help="path to Wow.exe / WowClassic.exe; omit to auto-detect the running client")
     ap.add_argument("--pid", type=int, default=None)
     ap.add_argument("--ini", default="CN-WoW Patcher.ini")
     ap.add_argument("--section", default=None)
     ap.add_argument("--write", action="store_true", help="write values into the ini")
     args = ap.parse_args()
 
-    exe = os.path.abspath(args.exe)
-    r = scan_offsets(exe, args.pid)
+    exe, pid = pick_client(args.exe, args.pid)
+    r = scan_offsets(exe, pid)
     section = args.section or ini_section_for(exe)
     print(f"client   : {exe}")
     print(f"pid      : {r['pid']}  base=0x{r['base']:X}")

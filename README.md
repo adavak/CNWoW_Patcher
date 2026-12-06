@@ -48,11 +48,12 @@
 
 ```sh
 pip install pefile
-python tools/scan_offsets.py "D:\...\_retail_\Wow.exe"           # 只输出
-python tools/scan_offsets.py "D:\...\_retail_\Wow.exe" --write   # 写入 ini
+python tools/scan_offsets.py                 # 自动识别运行中的客户端，只输出
+python tools/scan_offsets.py --write         # 自动识别并写入 ini
+python tools/scan_offsets.py "X:\...\_retail_\Wow.exe" --write   # 也可显式指定
 ```
 
-正式服/无限服的进程是 `Wow.exe`，经典系用 `WowClassic.exe`，换成对应客户端目录即可。
+不带参数时自动识别运行中的 `Wow.exe` / `WowClassic.exe`；显式指定时换成对应客户端目录即可。
 
 脚本只读进程，`--write` 只改 ini；`region_rva` 选错会写坏内存，写入前先看候选列表。
 
