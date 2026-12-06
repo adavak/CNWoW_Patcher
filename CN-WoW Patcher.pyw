@@ -7,6 +7,7 @@ import threading
 import time
 import subprocess
 import os
+import re
 import random
 import string
 import tkinter as tk
@@ -63,7 +64,7 @@ GRAY = "#5c6470"
 GOLD = "#ffd700"
 FONT = "Microsoft YaHei UI"
 _FONT_PATH = os.path.join(os.environ["WINDIR"], "Fonts", "segoeuib.ttf")
-APP_VER = "v1.15.0"
+APP_VER = "v1.16.0"
 APP_AUTHOR = "Adavak"
 PREFIX = b"\x64\x62\x96"
 RAW_CDE = b"\x06\x00\x00\x00\x06\x00\x00\x00\x09\x00\x00\x00\x01\x00\x00\x00\x10\x00\x00\x00\x01\x00\x00\x00"
@@ -333,6 +334,16 @@ def patch_all(targets):
     for pid in find_processes(("wow.exe", "wow")):
         if pid not in targets:
             continue
+        path = get_process_path(pid)
+        if not path or "_forever_" in path:
+            continue
+        # 载入界面跟着语言走：只修 zhCN；非 zhCN 正式服只做反和谐
+        tl = read_wtf_value(path, "SET textLocale")
+        if tl is None or tl.upper() != "ZHCN":
+            continue
+        portal = read_wtf_portal(path)
+        if portal and portal.upper() != "CN":
+            continue
         h = k32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, False, pid)
         if not h:
             continue
@@ -401,6 +412,42 @@ def _pin_writer(pid, base, rva):
     finally:
         k32.CloseHandle(h)
 
+def read_wtf_value(exe_path, key):
+    if not exe_path:
+        return None
+    path = os.path.join(os.path.dirname(exe_path), "WTF", "Config.wtf")
+    try:
+        data = open(path, "rb").read(65536).decode("latin1", "ignore")
+    except OSError:
+        return None
+    i = data.find(key)
+    if i < 0:
+        return None
+    q = data.find('"', i)
+    e = data.find('"', q + 1) if q >= 0 else -1
+    if q < 0 or e < 0:
+        return None
+    return data[q + 1:e]
+
+def read_wtf_portal(exe_path):
+    return read_wtf_value(exe_path, "SET portal")
+
+def running_portal():
+    # 返回 (是否需要反和谐, portal 名)；与 uncensor_pin 的区域门控一致：读不到按国服处理
+    name = ""
+    for pid in find_processes(("wow.exe", "wow")):
+        path = get_process_path(pid)
+        if not path:
+            continue
+        portal = read_wtf_portal(path)
+        if portal is None:
+            return True, name
+        if not name:
+            name = portal
+        if portal.upper() == "CN":
+            return True, name
+    return False, name
+
 def uncensor_pin(pid, log):
     base = None
     deadline = time.time() + 5.0
@@ -415,11 +462,34 @@ def uncensor_pin(pid, log):
         return
     rva = UNCENSOR_RVA
     is_forever = False
+    exe_path = ""
     pbuf = ctypes.create_unicode_buffer(1024)
     psz = wt.DWORD(1024)
-    if k32.QueryFullProcessImageNameW(h, 0, pbuf, ctypes.byref(psz)) and "_forever_" in pbuf.value:
-        rva = UNCENSOR_RVA_FOREVER
-        is_forever = True
+    if k32.QueryFullProcessImageNameW(h, 0, pbuf, ctypes.byref(psz)):
+        exe_path = pbuf.value
+        if "_forever_" in exe_path:
+            rva = UNCENSOR_RVA_FOREVER
+            is_forever = True
+    portal = read_wtf_portal(exe_path)
+    if portal and portal.upper() != "CN":
+        log("pid %d: 客户端区域为 %s（非国服），反和谐无需处理" % (pid, portal))
+        k32.CloseHandle(h)
+        return
+    sig_rva = 0x30E9B3 if is_forever else 0x313853
+    # .text 启动早期是加密的（约 190ms 才解密），轮询到解密后再校验
+    sig_ok = False
+    sig_end = time.time() + 2.5
+    while time.time() < sig_end:
+        sig = rpm(h, base + sig_rva, 3)
+        if sig == bytes([0x0F, 0x94, 0xC3]):
+            sig_ok = True
+            break
+        if k32.WaitForSingleObject(h, 10) == 0:
+            break
+    if not sig_ok:
+        log("pid %d: 未适配的客户端版本，已跳过反和谐" % pid)
+        k32.CloseHandle(h)
+        return
     for _ in range(3):
         threading.Thread(target=_pin_writer, args=(pid, base, rva), daemon=True).start()
     n = 0
@@ -453,6 +523,16 @@ def uncensor_pin(pid, log):
         k32.CloseHandle(h)
     log("反和谐: overrideArchive 默认值已锁定 (pid %d, %d 次, rva 0x%X)" % (pid, n, rva))
 
+def find_battlenet_path():
+    for pid in find_processes(("battle.net.exe", "battle.net")):
+        p = get_process_path(pid)
+        if p and os.path.isfile(p):
+            return p
+    for p in ("C:/Program Files (x86)/Battle.net/Battle.net.exe", "C:/Program Files/Battle.net/Battle.net.exe"):
+        if os.path.isfile(p):
+            return p
+    return None
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -465,6 +545,7 @@ class App:
         self.last_pids = set()
         self.last_value = 11
         self.retail_running = False
+        self.retail_zhcn = False
         self.launch_target = "retail"
         self.targets = {}
         self.pending_targets = {}
@@ -475,6 +556,7 @@ class App:
         self.word_buf = []
         self.patched_pids = set()
         self.patch_deadline = {}
+        self.scan_deadline = {}
         self.proc_start = {}
         self.last_bnet = None
         self.last_status = None
@@ -579,9 +661,14 @@ class App:
             return
         try:
             target = self.target_for_mode()
-            proc = subprocess.Popen([path, "-launcherlogin", "-uid", "wow"], cwd=os.path.dirname(path))
-            self.pending_targets[proc.pid] = (target, time.time())
-            self.append_log("启动正式服: %s" % path)
+            bn = find_battlenet_path()
+            if bn:
+                subprocess.Popen([bn, "--exec=launch WoW"])
+                self.append_log("已通过战网启动正式服")
+            else:
+                proc = subprocess.Popen([path, "-launcherlogin", "-uid", "wow"], cwd=os.path.dirname(path))
+                self.pending_targets[proc.pid] = (target, time.time())
+                self.append_log("启动正式服: %s" % path)
         except Exception as e:
             messagebox.showerror("错误", "启动失败: " + str(e))
 
@@ -747,13 +834,27 @@ class App:
                 self.hint_lbl.config(text="⚠ 战网未运行，仅可查看登录界面", fg=ORANGE)
 
         if self.game_running:
-            if not self.retail_running:
-                status = "已生效 · 反和谐（无限服）"
-            elif not self.chaos_var.get():
-                status = "已生效 · 载入界面版本 → %d.0 · 反和谐" % (self.last_value + 1)
+            anti, portal = running_portal()
+            no_anti = ("%s 服无需反和谐" % portal) if portal else "非国服无需反和谐"
+            if self.retail_zhcn:
+                if not self.chaos_var.get():
+                    if anti:
+                        status = "已生效 · 载入界面版本 → %d.0 · 反和谐" % (self.last_value + 1)
+                    else:
+                        status = "已生效 · 载入界面版本 → %d.0 · %s" % (self.last_value + 1, no_anti)
+                else:
+                    if anti:
+                        status = "已生效 · 混乱模式 → %d.0 · 反和谐" % (self.last_value + 1)
+                    else:
+                        status = "已生效 · 混乱模式 → %d.0 · %s" % (self.last_value + 1, no_anti)
+                color = GREEN
+            elif self.retail_running:
+                # 正式服但 textLocale 不是 zhCN：只做反和谐
+                status = "已生效 · 反和谐（正式服）" if anti else "游戏运行中 · 无需处理"
+                color = GREEN if anti else GRAY
             else:
-                status = "已生效 · 混乱模式 → %d.0 · 反和谐" % (self.last_value + 1)
-            color = GREEN
+                status = "已生效 · 反和谐（无限服）" if anti else "游戏运行中 · %s（无限服）" % no_anti
+                color = GREEN if anti else GRAY
         else:
             status, color = "等待游戏启动…", GRAY
         if status != self.last_status:
@@ -774,6 +875,12 @@ class App:
             pids.add(pid)
         self.game_running = bool(all_pids)
         self.retail_running = bool(pids)
+        self.retail_zhcn = False
+        for pid in pids:
+            tl = read_wtf_value(get_process_path(pid), "SET textLocale")
+            if tl and tl.upper() == "ZHCN":
+                self.retail_zhcn = True
+                break
         new_pids = pids - self.last_pids
         for pid in new_pids:
             self.append_log("检测到游戏进程 (pid %d)" % pid)
@@ -784,6 +891,7 @@ class App:
                     self.patched_pids.discard(pid)
                     self.targets.pop(pid, None)
                     self.patch_deadline.pop(pid, None)
+                    self.scan_deadline.pop(pid, None)
                 self.proc_start[pid] = st
             now = time.time()
             self.pending_targets = {p: (t, ts) for p, (t, ts) in self.pending_targets.items() if now - ts < 60}
@@ -806,7 +914,13 @@ class App:
             for pid in pids:
                 if pid not in self.patch_deadline:
                     self.patch_deadline[pid] = now + 15.0
-            need = any(pid not in self.patched_pids or now < self.patch_deadline.get(pid, 0) for pid in pids)
+                if pid not in self.scan_deadline:
+                    self.scan_deadline[pid] = now + 180.0
+            # 命中过：patch_deadline 后不再扫；从未命中：最多扫 3 分钟就放弃，
+            # 避免每个 tick（0.4s）都对整个进程做一次全量私有内存扫描。
+            need = any(now < self.scan_deadline.get(pid, 0) and
+                       (pid not in self.patched_pids or now < self.patch_deadline.get(pid, 0))
+                       for pid in pids)
             if need:
                 res = patch_all(self.targets)
                 if res:
@@ -837,6 +951,7 @@ class App:
             self.targets = {}
             self.patched_pids = set()
             self.patch_deadline = {}
+            self.scan_deadline = {}
             self.proc_start = {}
 
     def _wmi_watcher(self):
