@@ -283,7 +283,12 @@ def ini_section_for(exe_path):
 
 def write_ini(path, section, values, version, sha):
     raw = open(path, "rb").read()
-    enc = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        enc = "utf-16"
+    elif raw.startswith(b"\xef\xbb\xbf"):
+        enc = "utf-8-sig"
+    else:
+        enc = "utf-8"
     text = raw.decode(enc)
     lines = text.splitlines(keepends=True)
     cur = None

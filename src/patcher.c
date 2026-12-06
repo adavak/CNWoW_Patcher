@@ -40,7 +40,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.17.0"
+#define APP_VER  L"v1.18.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -66,7 +66,11 @@ static NOTIFYICONDATAW g_nid;
 static volatile BOOL g_gameRunning = FALSE;
 static volatile BOOL g_retailRunning = FALSE;
 static volatile BOOL g_retailAny = FALSE;   // 有正式服进程（不管 textLocale）
-static volatile BOOL g_otherClient = FALSE; // 有尚未适配的客户端（经典旧世/周年服/时光服等）
+static volatile BOOL g_otherClient = FALSE; // 有经典系客户端在运行（是否已适配看 g_otherReady）
+static volatile BOOL g_otherReady = FALSE;  // 运行中的经典系客户端已在 ini 配置偏移
+static volatile int g_otherKind = 0;        // g_otherReady 对应的 ClientKind
+static volatile BOOL g_localeDone = FALSE;  // 正式服载入界面的运行时表已修正
+static volatile BOOL g_localeExpired = FALSE; // 已过处理窗口仍未见到运行时表
 static volatile int g_lastValue = 11;
 static COLORREF g_hintColor = COL_ORANGE;
 static volatile BOOL g_logOpen = FALSE;
@@ -140,6 +144,11 @@ static int ContainsBytes(const unsigned char *hay, SIZE_T haylen, const unsigned
 // 补丁窗口：进程启动后 2 分钟内才有意义（启动注册 + 登录重新注册 + 运行时表出现）。
 // 窗口结束后完全放手，不再写、不再校验、不再扫描，只保留新进程监视。
 #define PATCH_ACTIVE_MS 120000
+// 只在启动注册瞬间压 region。压得太早会被游戏早期初始化缓存；压 4（TW）
+// 会被 web credentials 上报给战网，触发非国服 tag 切换，所以改压无效值 0。
+// 注册实测在进程启动 ~760-900ms；太晚 attach（注册已结束）则完全不压。
+#define REGION_PRESS_DELAY_MS 650
+#define REGION_PRESS_MAX_AGE_MS 1500
 static struct { DWORD pid; ULONGLONG startTime; int target; ULONGLONG lastScan; BOOL parsedDone; BOOL quiet; SIZE_T rec[48]; unsigned char recsz[48]; int nrec; } g_targets[MAX_PROC];
 static struct { DWORD pid; int target; ULONGLONG time; } g_pending[MAX_PROC];
 static int g_pendingN = 0;
@@ -177,12 +186,16 @@ static BOOL IsWowName(const wchar_t *n) {
            _wcsicmp(n, L"wowclassic.exe") == 0 || _wcsicmp(n, L"wowclassic") == 0;
 }
 static BOOL IsBnetName(const wchar_t *n) {
-    return _wcsicmp(n, L"battle.net.exe") == 0 || _wcsicmp(n, L"battle.net") == 0;
+    return _wcsicmp(n, L"battle.net.exe") == 0 || _wcsicmp(n, L"battle.net") == 0 ||
+           _wcsicmp(n, L"battle.net launcher.exe") == 0 || _wcsicmp(n, L"battle.net launcher") == 0;
 }
 
 // 客户端类型：按安装目录名区分。经典系（经典旧世/周年服/时光服/怀旧服）
 // 的进程是 WowClassic.exe，正式服与无限服是 Wow.exe。
 typedef enum { CK_RETAIL, CK_FOREVER, CK_CLASSIC_ERA, CK_ANNIVERSARY, CK_CLASSIC_TITAN, CK_CLASSIC, CK_NONE } ClientKind;
+// 反和谐状态（按客户端类型）：0=未知/处理中 1=已生效 2=未配置 3=非国服 4=签名不符 5=窗口已过
+static volatile LONG g_kindAnti[8];
+static void AntiSetKind(ClientKind k, LONG st) { if ((int)k >= 0 && (int)k < 8) g_kindAnti[k] = st; }
 static ClientKind KindFromPath(const wchar_t *path) {
     if (!path || !path[0]) return CK_RETAIL;  // 拿不到路径时保持原行为（按正式服）
     if (wcsstr(path, L"_forever_")) return CK_FOREVER;
@@ -865,6 +878,7 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
     const ClientOffsets *off = OffForKind(kind);
     // 未适配的客户端（经典旧世/周年服/时光服等）：ini 里 4 个 RVA 未填全就跳过
     if (!OffReady(off)) {
+        AntiSetKind(kind, 2);
         PinLog("skip unconfigured kind=%d pid=%lu", (int)kind, (unsigned long)pid);
         LogMsg(L"pid %lu: 该客户端版本尚未适配，已跳过", (unsigned long)pid);
         CloseHandle(h);
@@ -875,6 +889,7 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
     {
         wchar_t portal[32] = L"";
         if (havePath && ReadWtfPortal(path, portal, 32) && _wcsicmp(portal, L"CN") != 0) {
+            AntiSetKind(kind, 3);
             PinLog("skip portal=%ls pid=%lu", portal, (unsigned long)pid);
             LogMsg(L"pid %lu: 客户端区域为 %ls（非国服），反和谐无需处理", (unsigned long)pid, portal);
             CloseHandle(h);
@@ -899,13 +914,24 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
             if (WaitForSingleObject(h, 10) == WAIT_OBJECT_0) break;
         }
         if (!ok) {
+            AntiSetKind(kind, 4);
             PinLog("skip unsupported build pid=%lu", (unsigned long)pid);
             LogMsg(L"pid %lu: 未适配的客户端版本，已跳过反和谐", (unsigned long)pid);
             CloseHandle(h);
             return 0;
         }
     }
+    // 运行时区域参考：该全局在 .data 的 BSS 段，启动早期可能是临时默认值
+    // （实测 forever CN 构建在 ~800ms 读到 1，之后才由启动器 portal 改成 5），
+    // 不能据此判定非国服；只记录，门控仍以 WTF 的 portal 为准。
+    {
+        DWORD rv = 0;
+        if (ReadProcessMemory(h, base + off->region_rva, &rv, 4, NULL))
+            PinLog("region probe=%lu pid=%lu", (unsigned long)rv, (unsigned long)pid);
+    }
     ULONGLONG pinEnd;
+    ULONGLONG pressAt = 0;
+    BOOL pressAllowed = TRUE;
     {
         ULONGLONG ct = GetProcStartTime(pid);
         FILETIME nowft; GetSystemTimeAsFileTime(&nowft);
@@ -914,12 +940,20 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
         PinLog("pin start pid=%lu rva=0x%lX delta=%lldms", (unsigned long)pid, (unsigned long)rva, ct ? (long long)ageMs : -1LL);
         // 启动 2 分钟后注册/登录窗口早已结束，后续写入没有任何意义，直接放手
         if (ct && ageMs >= PATCH_ACTIVE_MS) {
+            AntiSetKind(kind, 5);
             PinLog("pin skip age=%lldms pid=%lu", (long long)ageMs, (unsigned long)pid);
             CloseHandle(h);
             return 0;
         }
         pinEnd = GetTickCount64() + (ct ? (PATCH_ACTIVE_MS - ageMs) : PATCH_ACTIVE_MS);
+        if (ct && ageMs >= REGION_PRESS_MAX_AGE_MS) {
+            pressAllowed = FALSE;
+            PinLog("region press skip late age=%lldms pid=%lu", (long long)ageMs, (unsigned long)pid);
+        } else if (ct && ageMs < REGION_PRESS_DELAY_MS) {
+            pressAt = GetTickCount64() + (REGION_PRESS_DELAY_MS - ageMs);
+        }
     }
+    AntiSetKind(kind, 1);
     for (int i = 1; i < PIN_WRITERS; i++) {
         PinArg *a = (PinArg*)malloc(sizeof(PinArg));
         if (!a) break;
@@ -942,13 +976,16 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
     if (burstEnd > pinEnd) burstEnd = pinEnd;
     BOOL burstLogged = FALSE;
     BYTE lastB = 0;
-    // 注册代码按 region==5 决定默认值。启动窗口把 region 压成 4，
-    // 注册就会写 0（不依赖微秒级竞速）；服务对象创建后立刻还原成 5。
-    // 正式服 region RVA 0x5E5F014，无限服 0x5D34014。
-    BOOL regionDone = FALSE;
+    // 注册代码按 region==5 决定默认值。只有 ==5 才走和谐分支，压任何非 5
+    // 都行；这里压 0（无效 region），不能压 4——4 会被游戏早期初始化缓存，
+    // 随后通过 web credentials 上报成 TW，触发战网切非国服构建。
+    // 服务对象创建后还原成 5。正式服 0x5E5F014，无限服 0x5D34014。
+    BOOL regionDone = !pressAllowed;  // 晚 attach：注册窗口已过，不压也不还原
+    BOOL pressStarted = FALSE;
+    BOOL pressDecided = FALSE;
     DWORD regionRva = off->region_rva;
     DWORD svcRva = off->svc_rva;
-    DWORD regionVal = 4;
+    DWORD regionVal = 0;
     while (g_thrRunning && GetTickCount64() < pinEnd) {
         BYTE rb = 0;
         SIZE_T got = 0;
@@ -967,12 +1004,29 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
         }
         writes++;
         if (!regionDone) {
+            BOOL due = (pressAt == 0 || GetTickCount64() >= pressAt);
+            // 到点先读一次当前 region：已经是非 0 非 5（例如 forever CN 构建
+            // 启动默认 1），注册代码本来就会写 0，不能再压 4——否则 4 会被游戏
+            // 早期缓存并通过 web credentials 上报 TW，触发战网切非国服构建。
+            if (due && !pressDecided) {
+                pressDecided = TRUE;
+                DWORD cur = 0;
+                if (ReadProcessMemory(h, base + regionRva, &cur, 4, NULL) && cur != 0 && cur != 5) {
+                    regionDone = TRUE;
+                    PinLog("region press skip cur=%lu pid=%lu", (unsigned long)cur, (unsigned long)pid);
+                }
+            }
             // 与 v1.16 相同的节奏：每 8 轮压一次 region，每 64 轮检查服务对象。
             // 不能每轮检查：服务对象指针在启动早期短暂非零会导致 region 过早还原，
             // 注册代码读到 region==5 就会把默认值写成 1。
-            if ((writes & 0x7) == 0)
+            if (!regionDone && due && (writes & 0x7) == 0) {
                 WriteProcessMemory(h, base + regionRva, &regionVal, 4, &written);
-            if ((writes & 0x3F) == 0) {
+                if (!pressStarted) {
+                    pressStarted = TRUE;
+                    PinLog("region press begin pid=%lu", (unsigned long)pid);
+                }
+            }
+            if (!regionDone && (writes & 0x3F) == 0) {
                 BYTE sp[8];
                 if (ReadProcessMemory(h, base + svcRva, sp, 8, NULL) && *(ULONGLONG*)sp) {
                     DWORD five = 5;
@@ -989,6 +1043,14 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
         if ((writes & 0x3F) == 0 && WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
         // 启动窗口全速（同 v1.16，避免调度间隙影响注册前后），之后降到 50ms
         if (GetTickCount64() >= burstEnd) Sleep(50);
+    }
+    // 兜底：窗口结束或线程提前退出时若 region 还没还原，写回 5。
+    // 正常路径 regionDone 早已为 TRUE；这里只覆盖 svc 指针始终不可见等异常，
+    // 避免把仍在运行的游戏进程留成我们压的临时值。进程已退出时写失败，无害。
+    if (!regionDone) {
+        DWORD five = 5;
+        WriteProcessMemory(h, base + regionRva, &five, 4, &written);
+        PinLog("region final restore pid=%lu", (unsigned long)pid);
     }
     CloseHandle(h);
     return 0;
@@ -1086,6 +1148,8 @@ static void PatchAll(void) {
     int n = 0;
     BOOL anyRetail = FALSE;
     BOOL anyOther = FALSE;
+    BOOL anyOtherReady = FALSE;
+    ClientKind otherKind = CK_RETAIL;
     // 界面修复只针对正式服（_retail_），且载入界面跟着语言走：textLocale=zhCN 才修。
     // 美服简体客户端同样是 7.0 载入图，也需要修复；非 zhCN 正式服只做反和谐。
     for (int i = 0; i < na; i++) {
@@ -1105,7 +1169,8 @@ static void PatchAll(void) {
         if (kind == CK_RETAIL) {
             anyRetail = TRUE;
         } else if (kind != CK_FOREVER) {
-            anyOther = TRUE;  // 经典旧世/周年服/时光服等：未适配，界面修复只做正式服
+            anyOther = TRUE;  // 经典系：界面修复只做正式服
+            if (OffReady(OffForKind(kind))) { anyOtherReady = TRUE; otherKind = kind; }
             continue;
         }
         if (kind != CK_RETAIL) continue;
@@ -1125,6 +1190,8 @@ static void PatchAll(void) {
     }
     g_retailAny = anyRetail;
     g_otherClient = anyOther;
+    g_otherReady = anyOtherReady;
+    g_otherKind = (int)otherKind;
     if (n == 0) { g_gameRunning = (na > 0); g_retailRunning = FALSE; g_targetCount = 0; g_doneN = 0; LeaveCriticalSection(&g_patchCS); return; }
     g_gameRunning = TRUE;
     g_retailRunning = TRUE;
@@ -1200,6 +1267,7 @@ static void PatchAll(void) {
         }
     }
     int lastVal = 11, jackpot = 0;
+    BOOL localeDone = FALSE, localeExpired = FALSE;
     FILETIME nowft; GetSystemTimeAsFileTime(&nowft);
     ULONGLONG nowFile = ((ULONGLONG)nowft.dwHighDateTime << 32) | nowft.dwLowDateTime;
     for (int i = 0; i < g_targetCount; i++) {
@@ -1232,12 +1300,19 @@ static void PatchAll(void) {
             }
         }
         // 已处理完的进程完全放手：不校验、不重扫、不长期持有句柄
+        if (g_targets[i].parsedDone) localeDone = TRUE;
+        else if (done && g_targets[i].startTime) {
+            ULONGLONG ageMs = (nowFile - g_targets[i].startTime) / 10000;
+            if (ageMs > PATCH_ACTIVE_MS) localeExpired = TRUE;
+        }
         if (g_targets[i].target == 6) jackpot = 1;
         else if (g_targets[i].target == 2) jackpot = 2;
         else if (g_targets[i].target == 1) jackpot = 3;
         lastVal = g_targets[i].target;
     }
     g_lastValue = lastVal;
+    g_localeDone = localeDone;
+    g_localeExpired = localeExpired;
     if (jackpot == 1) LogMsg(L"你中奖了！扎昆守护着你！");
     if (jackpot == 2) LogMsg(L"龙飞走了，堡垒化了…");
     if (jackpot == 3) LogMsg(L"光源远征了…");
@@ -1292,12 +1367,18 @@ static BOOL GetRunningPortal(wchar_t *out, size_t cap) {
         wchar_t path[1024], portal[32] = L"";
         if (!GetProcessPath(pids[i], path, 1024)) continue;
         ClientKind kind = KindFromPath(path);
-        if (kind != CK_RETAIL && kind != CK_FOREVER) continue;  // 未适配客户端不参与状态判断
+        if (!OffReady(OffForKind(kind))) continue;  // 未配置偏移的客户端不参与状态判断
         if (!ReadWtfPortal(path, portal, 32)) return TRUE;
         if (!out[0]) { wcsncpy(out, portal, cap - 1); out[cap - 1] = 0; }
         if (_wcsicmp(portal, L"CN") == 0) return TRUE;
     }
     return FALSE;
+}
+static const wchar_t *AntiStateText(LONG st) {
+    if (st == 3) return L"非国服无需反和谐";
+    if (st == 4) return L"反和谐未适配";
+    if (st == 5) return L"反和谐已过窗口";
+    return L"反和谐";
 }
 static void UpdateUI(void) {
     if (!g_hwnd) return;
@@ -1328,33 +1409,63 @@ static void UpdateUI(void) {
         wchar_t noAnti[48] = L"非国服无需反和谐";
         if (!anti && portal[0])
             swprintf(noAnti, 48, L"%ls 服无需反和谐", portal);
-        BOOL did = anti;
+        BOOL did = FALSE;
+        wchar_t buf[128];
         if (g_retailRunning) {
-            did = TRUE;
-            BOOL chaos = ChaosChecked();
-            wchar_t buf[96];
-            if (!chaos)
-                swprintf(buf, 96, anti ? L"已生效 · 载入界面版本 → %d.0 · 反和谐"
-                                       : L"已生效 · 载入界面版本 → %d.0 · %ls", g_lastValue + 1, noAnti);
-            else
-                swprintf(buf, 96, anti ? L"已生效 · 混乱模式 → %d.0 · 反和谐"
-                                       : L"已生效 · 混乱模式 → %d.0 · %ls", g_lastValue + 1, noAnti);
+            LONG st = g_kindAnti[CK_RETAIL];
+            BOOL antiBad = anti && (st == 3 || st == 4 || st == 5);
+            BOOL locale = g_localeDone;
+            const wchar_t *antiText = anti ? (antiBad ? AntiStateText(st) : L"反和谐") : noAnti;
+            const wchar_t *head = locale ? L"已生效"
+                                 : (g_localeExpired ? L"已过处理窗口" : L"处理中");
+            swprintf(buf, 128, L"%ls · %ls → %d.0 · %ls", head,
+                     ChaosChecked() ? L"混乱模式" : L"载入界面版本",
+                     g_lastValue + 1, antiText);
             SetTextIfChanged(g_lblStatus, buf);
+            did = locale && (anti ? !antiBad : TRUE);
         } else if (g_retailAny) {
             // 正式服但 textLocale 不是 zhCN：只做反和谐，载入界面跟着语言走不用管
-            if (anti) SetTextIfChanged(g_lblStatus, L"已生效 · 反和谐（正式服）");
-            else SetTextIfChanged(g_lblStatus, L"游戏运行中 · 无需处理");
-        } else if (g_otherClient) {
-            // 经典旧世/周年服/时光服等：ini 未配置偏移，不做任何处理
-            SetTextIfChanged(g_lblStatus, L"游戏运行中 · 该客户端尚未适配");
-            did = FALSE;
-        } else {
-            wchar_t buf[96];
-            if (anti)
-                SetTextIfChanged(g_lblStatus, L"已生效 · 反和谐（无限服）");
-            else {
-                swprintf(buf, 96, L"游戏运行中 · %ls（无限服）", noAnti);
+            LONG st = g_kindAnti[CK_RETAIL];
+            if (!anti) {
+                swprintf(buf, 128, L"游戏运行中 · %ls", noAnti);
                 SetTextIfChanged(g_lblStatus, buf);
+            } else if (st == 3 || st == 4 || st == 5) {
+                swprintf(buf, 128, L"游戏运行中 · %ls（正式服）", AntiStateText(st));
+                SetTextIfChanged(g_lblStatus, buf);
+            } else {
+                SetTextIfChanged(g_lblStatus, L"已生效 · 反和谐（正式服）");
+                did = TRUE;
+            }
+        } else if (g_otherClient) {
+            LONG st = (LONG)g_kindAnti[g_otherKind];
+            if (!g_otherReady) {
+                SetTextIfChanged(g_lblStatus, L"游戏运行中 · 该客户端尚未适配");
+            } else {
+                const ClientMeta *cm = MetaForKind((ClientKind)g_otherKind);
+                const wchar_t *label = cm ? cm->label : L"客户端";
+                if (!anti) {
+                    swprintf(buf, 128, L"游戏运行中 · %ls · %ls", label, noAnti);
+                    SetTextIfChanged(g_lblStatus, buf);
+                } else if (st == 3 || st == 4 || st == 5) {
+                    swprintf(buf, 128, L"游戏运行中 · %ls · %ls", label, AntiStateText(st));
+                    SetTextIfChanged(g_lblStatus, buf);
+                } else {
+                    swprintf(buf, 128, L"已生效 · 反和谐（%ls）", label);
+                    SetTextIfChanged(g_lblStatus, buf);
+                    did = TRUE;
+                }
+            }
+        } else {
+            LONG st = g_kindAnti[CK_FOREVER];
+            if (!anti) {
+                swprintf(buf, 128, L"游戏运行中 · %ls（无限服）", noAnti);
+                SetTextIfChanged(g_lblStatus, buf);
+            } else if (st == 3 || st == 4 || st == 5) {
+                swprintf(buf, 128, L"游戏运行中 · %ls（无限服）", AntiStateText(st));
+                SetTextIfChanged(g_lblStatus, buf);
+            } else {
+                SetTextIfChanged(g_lblStatus, L"已生效 · 反和谐（无限服）");
+                did = TRUE;
             }
         }
         SetDot(g_dotStatus, &g_statusColor, did ? COL_GREEN : COL_GRAY);

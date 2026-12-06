@@ -64,7 +64,7 @@ GRAY = "#5c6470"
 GOLD = "#ffd700"
 FONT = "Microsoft YaHei UI"
 _FONT_PATH = os.path.join(os.environ["WINDIR"], "Fonts", "segoeuib.ttf")
-APP_VER = "v1.17.0"
+APP_VER = "v1.18.0"
 APP_AUTHOR = "Adavak"
 PREFIX = b"\x64\x62\x96"
 RAW_CDE = b"\x06\x00\x00\x00\x06\x00\x00\x00\x09\x00\x00\x00\x01\x00\x00\x00\x10\x00\x00\x00\x01\x00\x00\x00"
@@ -415,6 +415,10 @@ def load_offsets():
 OFFSETS = load_offsets()
 # 补丁窗口：进程启动 2 分钟后注册/登录窗口结束，完全放手，只监视新进程
 PATCH_ACTIVE_SEC = 120.0
+# 只在注册瞬间压 region；太早压会被游戏早期初始化缓存并上报给战网。
+# 太晚 attach（注册已结束）则完全不压。
+REGION_PRESS_DELAY_SEC = 0.65
+REGION_PRESS_MAX_AGE_SEC = 1.5
 # 正式服/无限服进程是 Wow.exe，经典系（经典旧世/周年服/时光服/怀旧服）是 WowClassic.exe
 WOW_EXE_NAMES = ("wow.exe", "wow", "wowclassic.exe", "wowclassic")
 CLIENT_META = {
@@ -588,18 +592,29 @@ def uncensor_pin(pid, log):
         log("pid %d: 未适配的客户端版本，已跳过反和谐" % pid)
         k32.CloseHandle(h)
         return
+    # 运行时区域参考：启动早期可能是临时默认值（实测 forever CN 构建 ~800ms 读到 1），
+    # 不能据此判定非国服；门控仍以 WTF 的 portal 为准。
+    # 到压 region 的时机再读当前值：已经是非 0 非 5 就不压（注册本来就会写 0）。
+    press_at = 0.0
+    press_allowed = True
+    if age is not None and age >= REGION_PRESS_MAX_AGE_SEC:
+        press_allowed = False
+    elif age is not None and age < REGION_PRESS_DELAY_SEC:
+        press_at = time.time() + (REGION_PRESS_DELAY_SEC - age)
     for _ in range(3):
         threading.Thread(target=_pin_writer, args=(pid, base, rva), daemon=True).start()
     n = 0
+    region_done = True
     try:
         zero = ctypes.c_byte(0)
         bw = ctypes.c_size_t(0)
         addr = ctypes.c_void_p(base + rva)
         svc_rva = off["svc_rva"]
         region_addr = ctypes.c_void_p(base + off["region_rva"])
-        region_val = ctypes.c_uint32(4)
+        region_val = ctypes.c_uint32(0)
         five = ctypes.c_uint32(5)
-        region_done = False
+        region_done = not press_allowed
+        press_decided = False
         burst_end = time.time() + 10.0
         pin_end = time.time() + (PATCH_ACTIVE_SEC - (age or 0))
         fails = 0
@@ -614,11 +629,18 @@ def uncensor_pin(pid, log):
                 fails = 0
             n += 1
             if not region_done:
+                due = (press_at == 0.0 or time.time() >= press_at)
+                # 到点先读一次当前 region：已经是非 0 非 5，注册本来就会写 0，不再压。
+                if due and not press_decided:
+                    press_decided = True
+                    cur = rpm(h, base + off["region_rva"], 4)
+                    if cur and struct.unpack("<I", cur)[0] not in (0, 5):
+                        region_done = True
                 # 与 C 版一致：每 8 轮压一次 region、每 64 轮检查服务对象。
                 # 不能每轮检查：服务对象指针短暂非零会导致 region 过早还原。
-                if (n & 7) == 0:
+                if not region_done and due and (n & 7) == 0:
                     k32.WriteProcessMemory(h, region_addr, ctypes.byref(region_val), 4, ctypes.byref(bw))
-                if (n & 0x3F) == 0:
+                if not region_done and (n & 0x3F) == 0:
                     sp = rpm(h, base + svc_rva, 8)
                     if sp and struct.unpack("<Q", sp)[0]:
                         k32.WriteProcessMemory(h, region_addr, ctypes.byref(five), 4, ctypes.byref(bw))
@@ -630,6 +652,9 @@ def uncensor_pin(pid, log):
                 time.sleep(0.05)
 
     finally:
+        # 兜底：窗口结束或线程退出时若 region 还没还原，写回 5（失败无害）。
+        if not region_done:
+            k32.WriteProcessMemory(h, region_addr, ctypes.byref(five), 4, ctypes.byref(bw))
         k32.CloseHandle(h)
     log("反和谐: overrideArchive 默认值已锁定 (pid %d, %d 次, rva 0x%X)" % (pid, n, rva))
 
