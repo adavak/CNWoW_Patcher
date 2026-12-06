@@ -64,7 +64,7 @@ GRAY = "#5c6470"
 GOLD = "#ffd700"
 FONT = "Microsoft YaHei UI"
 _FONT_PATH = os.path.join(os.environ["WINDIR"], "Fonts", "segoeuib.ttf")
-APP_VER = "v1.16.0"
+APP_VER = "v1.17.0"
 APP_AUTHOR = "Adavak"
 PREFIX = b"\x64\x62\x96"
 RAW_CDE = b"\x06\x00\x00\x00\x06\x00\x00\x00\x09\x00\x00\x00\x01\x00\x00\x00\x10\x00\x00\x00\x01\x00\x00\x00"
@@ -122,11 +122,11 @@ def get_process_path(pid):
 def battle_net_running():
     return bool(find_processes(BATTLE_NET_NAMES))
 
-def _try_wow_under(d, product):
-    p = os.path.join(d, product, "Wow.exe")
+def _try_wow_under(d, product, exe="Wow.exe"):
+    p = os.path.join(d, product, exe)
     return p if os.path.isfile(p) else None
 
-def _scan_installed_keys(product):
+def _scan_installed_keys(product, exe="Wow.exe"):
     import winreg
     roots = [
         (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
@@ -159,7 +159,7 @@ def _scan_installed_keys(product):
                         except OSError:
                             continue
                         if inst:
-                            p = _try_wow_under(inst, product)
+                            p = _try_wow_under(inst, product, exe)
                             if p:
                                 return p
                 finally:
@@ -168,13 +168,13 @@ def _scan_installed_keys(product):
             winreg.CloseKey(k)
     return None
 
-def _scan_siblings(known_path, product):
+def _scan_siblings(known_path, product, exe="Wow.exe"):
     d = os.path.dirname(os.path.dirname(os.path.dirname(known_path)))
     try:
         for name in os.listdir(d):
             p = os.path.join(d, name)
             if os.path.isdir(p):
-                cand = os.path.join(p, product, "Wow.exe")
+                cand = os.path.join(p, product, exe)
                 if os.path.isfile(cand):
                     return cand
     except OSError:
@@ -182,7 +182,7 @@ def _scan_siblings(known_path, product):
     return None
 
 def detect_wow_path(no_fallback=False):
-    for pid in find_processes(("wow.exe", "wow")):
+    for pid in find_processes(WOW_EXE_NAMES):
         h = k32.OpenProcess(PROCESS_QUERY_INFORMATION, False, pid)
         if not h:
             continue
@@ -191,7 +191,7 @@ def detect_wow_path(no_fallback=False):
             size = wt.DWORD(1024)
             if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
                 p = buf.value
-                if "_forever_" not in p and p.lower().endswith("wow.exe") and os.path.isfile(p):
+                if client_kind(p) == "retail" and os.path.isfile(p):
                     return p
         finally:
             k32.CloseHandle(h)
@@ -205,7 +205,7 @@ def detect_wow_path(no_fallback=False):
     return None
 
 def detect_wow_path_forever(no_fallback=False):
-    for pid in find_processes(("wow.exe", "wow")):
+    for pid in find_processes(WOW_EXE_NAMES):
         h = k32.OpenProcess(PROCESS_QUERY_INFORMATION, False, pid)
         if not h:
             continue
@@ -214,7 +214,7 @@ def detect_wow_path_forever(no_fallback=False):
             size = wt.DWORD(1024)
             if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
                 p = buf.value
-                if "_forever_" in p and p.lower().endswith("wow.exe") and os.path.isfile(p):
+                if client_kind(p) == "forever" and os.path.isfile(p):
                     return p
         finally:
             k32.CloseHandle(h)
@@ -331,11 +331,11 @@ def scan_region(h, base, size, target):
 
 def patch_all(targets):
     results = []
-    for pid in find_processes(("wow.exe", "wow")):
+    for pid in find_processes(WOW_EXE_NAMES):
         if pid not in targets:
             continue
         path = get_process_path(pid)
-        if not path or "_forever_" in path:
+        if not path or client_kind(path) != "retail":
             continue
         # 载入界面跟着语言走：只修 zhCN；非 zhCN 正式服只做反和谐
         tl = read_wtf_value(path, "SET textLocale")
@@ -360,8 +360,94 @@ def patch_all(targets):
 # ---- 反和谐: overrideArchive 默认值锁定 ----
 # 12.1.7 启动 ~759ms 时注册代码按 region==5 把 CVar 默认值写成 1，
 # StartupService 初始化立即读走；代码段受保护不可写，只能在该窗口内盲写 .data。
-UNCENSOR_RVA = 0x8651C98
-UNCENSOR_RVA_FOREVER = 0x84A3608
+# 版本相关偏移。默认值对应当前适配的客户端；脚本同目录的
+# "CN-WoW Patcher.ini" 可以覆盖，客户端更新后只改 ini 即可。
+DEFAULT_OFFSETS = {
+    "retail":  {"uncensor_rva": 0x8651C98, "svc_rva": 0x8651BE0, "region_rva": 0x5E5F014, "sig_rva": 0x313853},
+    "forever": {"uncensor_rva": 0x84A3608, "svc_rva": 0x84A3550, "region_rva": 0x5D34014, "sig_rva": 0x30E9B3},
+    # 其他国服客户端：未适配，ini 填好 4 个 RVA 后启用
+    "classic_era":   {"uncensor_rva": 0, "svc_rva": 0, "region_rva": 0, "sig_rva": 0},
+    "anniversary":   {"uncensor_rva": 0, "svc_rva": 0, "region_rva": 0, "sig_rva": 0},
+    "classic_titan": {"uncensor_rva": 0, "svc_rva": 0, "region_rva": 0, "sig_rva": 0},
+    "classic":       {"uncensor_rva": 0, "svc_rva": 0, "region_rva": 0, "sig_rva": 0},
+}
+
+CLIENT_DIRS = (
+    ("_forever_", "forever"),
+    ("_classic_era", "classic_era"),
+    ("_anniversary_", "anniversary"),
+    ("_classic_titan_", "classic_titan"),
+    ("_classic_", "classic"),
+    ("_retail_", "retail"),
+)
+
+def client_kind(path):
+    for needle, kind in CLIENT_DIRS:
+        if needle in path:
+            return kind
+    return None
+
+def offsets_ready(off):
+    return bool(off and off.get("uncensor_rva") and off.get("svc_rva")
+                and off.get("region_rva") and off.get("sig_rva"))
+
+def load_offsets():
+    import configparser
+    offs = {k: dict(v) for k, v in DEFAULT_OFFSETS.items()}
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "CN-WoW Patcher.ini")
+    try:
+        raw = open(path, "rb").read()
+        enc = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+        cp = configparser.ConfigParser()
+        cp.read_string(raw.decode(enc))
+    except Exception:
+        return offs
+    for sec in offs:
+        for key in offs[sec]:
+            try:
+                v = int(cp.get(sec, key).strip(), 0)
+            except Exception:
+                continue
+            if v == 0 or 0x10000 <= v < 0x80000000:
+                offs[sec][key] = v
+    return offs
+
+OFFSETS = load_offsets()
+# 补丁窗口：进程启动 2 分钟后注册/登录窗口结束，完全放手，只监视新进程
+PATCH_ACTIVE_SEC = 120.0
+# 正式服/无限服进程是 Wow.exe，经典系（经典旧世/周年服/时光服/怀旧服）是 WowClassic.exe
+WOW_EXE_NAMES = ("wow.exe", "wow", "wowclassic.exe", "wowclassic")
+CLIENT_META = {
+    "retail":        {"dir": "_retail_",        "exe": "Wow.exe",        "label": "正式服",     "product": "wow"},
+    "forever":       {"dir": "_forever_",       "exe": "Wow.exe",        "label": "无限服",     "product": "wowf"},
+    "classic_era":   {"dir": "_classic_era_",   "exe": "WowClassic.exe", "label": "经典旧世",   "product": "wow_classic_era"},
+    "anniversary":   {"dir": "_anniversary_",   "exe": "WowClassic.exe", "label": "周年服",     "product": "wow_anniversary"},
+    "classic_titan": {"dir": "_classic_titan_", "exe": "WowClassic.exe", "label": "时光服",     "product": "wow_classic_titan"},
+    "classic":       {"dir": "_classic_",       "exe": "WowClassic.exe", "label": "熊猫人怀旧", "product": "wow_classic"},
+}
+CLIENT_ALWAYS = ("retail", "forever")
+
+def detect_client_path(kind):
+    meta = CLIENT_META.get(kind)
+    if not meta:
+        return None
+    for pid in find_processes(WOW_EXE_NAMES):
+        path = get_process_path(pid)
+        if path and client_kind(path) == kind and os.path.isfile(path):
+            return path
+    p = _scan_installed_keys(meta["dir"], meta["exe"])
+    if p:
+        return p
+    base = detect_wow_path(True) or detect_wow_path_forever(True)
+    if base:
+        return _scan_siblings(base, meta["dir"], meta["exe"])
+    return None
+
+def proc_age(pid):
+    ct = get_proc_start_time(pid)
+    if not ct:
+        return None
+    return time.time() - (ct / 1e7 - 11644473600.0)
 
 class MODULEENTRY32W(ctypes.Structure):
     _fields_ = [("dwSize", wt.DWORD), ("th32ModuleID", wt.DWORD),
@@ -383,7 +469,7 @@ def find_wow_module_base(pid):
     try:
         ok = k32.Module32FirstW(snap, ctypes.byref(me))
         while ok:
-            if me.szModule.lower() == "wow.exe":
+            if me.szModule.lower() in ("wow.exe", "wowclassic.exe"):
                 base = me.modBaseAddr
                 break
             ok = k32.Module32NextW(snap, ctypes.byref(me))
@@ -408,7 +494,11 @@ def _pin_writer(pid, base, rva):
         addr = ctypes.c_void_p(base + rva)
         end = time.time() + 10.0
         while time.time() < end:
-            k32.WriteProcessMemory(h, addr, ctypes.byref(zero), 1, ctypes.byref(bw))
+            if not k32.WriteProcessMemory(h, addr, ctypes.byref(zero), 1, ctypes.byref(bw)):
+                break
+            if not k32.WaitForSingleObject(h, 0):
+                break
+            time.sleep(0.001)
     finally:
         k32.CloseHandle(h)
 
@@ -435,10 +525,12 @@ def read_wtf_portal(exe_path):
 def running_portal():
     # 返回 (是否需要反和谐, portal 名)；与 uncensor_pin 的区域门控一致：读不到按国服处理
     name = ""
-    for pid in find_processes(("wow.exe", "wow")):
+    for pid in find_processes(WOW_EXE_NAMES):
         path = get_process_path(pid)
         if not path:
             continue
+        if client_kind(path) not in ("retail", "forever"):
+            continue  # 未适配客户端不参与状态判断
         portal = read_wtf_portal(path)
         if portal is None:
             return True, name
@@ -449,6 +541,10 @@ def running_portal():
     return False, name
 
 def uncensor_pin(pid, log):
+    age = proc_age(pid)
+    if age is not None and age >= PATCH_ACTIVE_SEC:
+        log("pid %d: 启动已 %.0f 秒，反和谐窗口已过，跳过" % (pid, age))
+        return
     base = None
     deadline = time.time() + 5.0
     while not base and time.time() < deadline:
@@ -460,22 +556,24 @@ def uncensor_pin(pid, log):
     h = k32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, False, pid)
     if not h:
         return
-    rva = UNCENSOR_RVA
-    is_forever = False
     exe_path = ""
     pbuf = ctypes.create_unicode_buffer(1024)
     psz = wt.DWORD(1024)
     if k32.QueryFullProcessImageNameW(h, 0, pbuf, ctypes.byref(psz)):
         exe_path = pbuf.value
-        if "_forever_" in exe_path:
-            rva = UNCENSOR_RVA_FOREVER
-            is_forever = True
+    kind = client_kind(exe_path) if exe_path else "retail"
+    off = OFFSETS.get(kind or "")
+    if not offsets_ready(off):
+        log("pid %d: 该客户端版本尚未适配，已跳过" % pid)
+        k32.CloseHandle(h)
+        return
+    rva = off["uncensor_rva"]
     portal = read_wtf_portal(exe_path)
     if portal and portal.upper() != "CN":
         log("pid %d: 客户端区域为 %s（非国服），反和谐无需处理" % (pid, portal))
         k32.CloseHandle(h)
         return
-    sig_rva = 0x30E9B3 if is_forever else 0x313853
+    sig_rva = off["sig_rva"]
     # .text 启动早期是加密的（约 190ms 才解密），轮询到解密后再校验
     sig_ok = False
     sig_end = time.time() + 2.5
@@ -497,20 +595,27 @@ def uncensor_pin(pid, log):
         zero = ctypes.c_byte(0)
         bw = ctypes.c_size_t(0)
         addr = ctypes.c_void_p(base + rva)
-        svc_rva = 0x84A3550 if is_forever else 0x8651BE0
-        region_addr = ctypes.c_void_p(base + (0x5D34014 if is_forever else 0x5E5F014))
+        svc_rva = off["svc_rva"]
+        region_addr = ctypes.c_void_p(base + off["region_rva"])
         region_val = ctypes.c_uint32(4)
         five = ctypes.c_uint32(5)
         region_done = False
-        # 一直写到进程退出：游戏在登录时会重新注册默认值
-        while True:
+        burst_end = time.time() + 10.0
+        pin_end = time.time() + (PATCH_ACTIVE_SEC - (age or 0))
+        fails = 0
+        # 一直写到进程启动满 2 分钟：注册窗口和登录重新注册都在这段时间内。
+        # 启动窗口全速，之后降到 50ms，避免空转吃满 CPU。
+        while time.time() < pin_end:
             if not k32.WriteProcessMemory(h, addr, ctypes.byref(zero), 1, ctypes.byref(bw)):
-                if not k32.WaitForSingleObject(h, 0):
+                fails += 1
+                if fails > 64:
                     break
-                continue
+            else:
+                fails = 0
             n += 1
             if not region_done:
-                # 正式服：启动窗口压制 region，注册代码会直接写 0；服务对象出现后还原
+                # 与 C 版一致：每 8 轮压一次 region、每 64 轮检查服务对象。
+                # 不能每轮检查：服务对象指针短暂非零会导致 region 过早还原。
                 if (n & 7) == 0:
                     k32.WriteProcessMemory(h, region_addr, ctypes.byref(region_val), 4, ctypes.byref(bw))
                 if (n & 0x3F) == 0:
@@ -518,6 +623,11 @@ def uncensor_pin(pid, log):
                     if sp and struct.unpack("<Q", sp)[0]:
                         k32.WriteProcessMemory(h, region_addr, ctypes.byref(five), 4, ctypes.byref(bw))
                         region_done = True
+            if not k32.WaitForSingleObject(h, 0):
+                break
+            # 启动窗口全速（同 C/v1.16），之后 50ms
+            if time.time() >= burst_end:
+                time.sleep(0.05)
 
     finally:
         k32.CloseHandle(h)
@@ -532,6 +642,29 @@ def find_battlenet_path():
         if os.path.isfile(p):
             return p
     return None
+
+def _enum_new_wow(seen):
+    # 轻量新进程检测：K32EnumProcesses 只取 pid 数组，只对首次出现的 pid 查路径
+    k32.K32EnumProcesses.argtypes = [ctypes.POINTER(wt.DWORD), wt.DWORD,
+                                     ctypes.POINTER(wt.DWORD)]
+    arr = (wt.DWORD * 1024)()
+    need = wt.DWORD(0)
+    if not k32.K32EnumProcesses(arr, ctypes.sizeof(arr), ctypes.byref(need)):
+        return []
+    n = min(need.value // 4, 1024)
+    out = []
+    new_seen = set()
+    for i in range(n):
+        pid = arr[i]
+        new_seen.add(pid)
+        if pid in seen:
+            continue
+        path = get_process_path(pid)
+        if path and os.path.basename(path).lower() in ("wow.exe", "wowclassic.exe"):
+            out.append(pid)
+    seen.clear()
+    seen.update(new_seen)
+    return out
 
 class App:
     def __init__(self, root):
@@ -558,6 +691,13 @@ class App:
         self.patch_deadline = {}
         self.scan_deadline = {}
         self.proc_start = {}
+        self.client_cache = {}
+        self.locale_cache = {}
+        self.patch_expired = set()
+        self.other_running = False
+        self._probe_time = 0.0
+        self._probe_bnet = False
+        self._probe_portal = (True, "")
         self.last_bnet = None
         self.last_status = None
         self.last_status_color = None
@@ -624,11 +764,14 @@ class App:
         self.root.after(200, self.refresh_ui)
 
     def _make_tray_icon(self):
-        img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
-        d = ImageDraw.Draw(img)
-        d.rounded_rectangle([2, 2, 62, 62], radius=10, fill=(0, 116, 224, 255))
-        d.text((14, 8), "12", font=ImageFont.truetype(_FONT_PATH, 40),
-               fill=(255, 255, 255, 255))
+        try:
+            img = Image.open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "CNWoW.ico")).convert("RGBA")
+        except Exception:
+            img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+            d = ImageDraw.Draw(img)
+            d.rounded_rectangle([2, 2, 62, 62], radius=10, fill=(0, 116, 224, 255))
+            d.text((14, 8), "12", font=ImageFont.truetype(_FONT_PATH, 40),
+                   fill=(255, 255, 255, 255))
         return pystray.Icon(
             "wow_locale_patcher", img, "CN-WoW Patcher   " + APP_VER + "   Author: " + APP_AUTHOR,
             pystray.Menu(
@@ -657,7 +800,7 @@ class App:
     def launch_game(self):
         path = detect_wow_path()
         if not path or not os.path.isfile(path):
-            messagebox.showwarning("错误", "找不到游戏，请先启动一次游戏。\n（未检测到运行中的 Wow.exe，注册表也无安装记录）")
+            messagebox.showwarning("错误", "找不到游戏，请先启动一次游戏。\n（未检测到运行中的游戏进程，注册表也无安装记录）")
             return
         try:
             target = self.target_for_mode()
@@ -674,8 +817,11 @@ class App:
 
     def show_launch_menu(self, event):
         m = tk.Menu(self.root, tearoff=0)
-        m.add_command(label="正式服", command=lambda: self.set_launch_target("retail"))
-        m.add_command(label="无限服", command=lambda: self.set_launch_target("forever"))
+        for kind, meta in CLIENT_META.items():
+            # 已适配的始终显示；其余只在 ini 填好 4 个 RVA 后出现
+            if kind not in CLIENT_ALWAYS and not offsets_ready(OFFSETS.get(kind)):
+                continue
+            m.add_command(label=meta["label"], command=lambda k=kind: self.set_launch_target(k))
         try:
             m.tk_popup(event.x_root, event.y_root)
         finally:
@@ -683,8 +829,9 @@ class App:
 
     def set_launch_target(self, target):
         self.launch_target = target
-        self.start_btn.config(text="▶  进入游戏（%s）" % ("无限服" if target == "forever" else "正式服"))
-        if target == "forever":
+        meta = CLIENT_META.get(target, CLIENT_META["retail"])
+        self.start_btn.config(text="▶  进入游戏（%s）" % meta["label"])
+        if target != "retail":
             self.chaos_cb.place_forget()
         else:
             self.chaos_cb.update_idletasks()
@@ -692,10 +839,26 @@ class App:
             self.chaos_cb.place(x=660 - cw, y=292, width=cw, height=33)
 
     def launch_selected(self):
-        if self.launch_target == "forever":
+        if self.launch_target == "retail":
+            self.launch_game()
+        elif self.launch_target == "forever":
             self.launch_game_forever()
         else:
-            self.launch_game()
+            self.launch_client(self.launch_target)
+
+    def launch_client(self, kind):
+        meta = CLIENT_META[kind]
+        path = detect_client_path(kind)
+        if not path or not os.path.isfile(path):
+            messagebox.showwarning("错误", "找不到%s，请先启动一次游戏。" % meta["label"])
+            return
+        try:
+            target = self.target_for_mode()
+            proc = subprocess.Popen([path, "-launcherlogin", "-uid", meta["product"]], cwd=os.path.dirname(path))
+            self.pending_targets[proc.pid] = (target, time.time())
+            self.append_log("启动%s: %s" % (meta["label"], path))
+        except Exception as e:
+            messagebox.showerror("错误", "启动失败: " + str(e))
 
     def launch_game_forever(self):
         path = detect_wow_path_forever()
@@ -821,7 +984,13 @@ class App:
             menu.destroy()
 
     def refresh_ui(self):
-        bnet = battle_net_running()
+        # 进程快照 + WTF 读取每 5 秒一次即可（与 C 版一致），窗口刷新仍 200ms
+        now = time.time()
+        if now - self._probe_time >= 5.0:
+            self._probe_time = now
+            self._probe_bnet = battle_net_running()
+            self._probe_portal = running_portal()
+        bnet = self._probe_bnet
         if bnet != self.last_bnet:
             self.last_bnet = bnet
             if bnet:
@@ -834,7 +1003,7 @@ class App:
                 self.hint_lbl.config(text="⚠ 战网未运行，仅可查看登录界面", fg=ORANGE)
 
         if self.game_running:
-            anti, portal = running_portal()
+            anti, portal = self._probe_portal
             no_anti = ("%s 服无需反和谐" % portal) if portal else "非国服无需反和谐"
             if self.retail_zhcn:
                 if not self.chaos_var.get():
@@ -852,6 +1021,9 @@ class App:
                 # 正式服但 textLocale 不是 zhCN：只做反和谐
                 status = "已生效 · 反和谐（正式服）" if anti else "游戏运行中 · 无需处理"
                 color = GREEN if anti else GRAY
+            elif self.other_running:
+                status = "游戏运行中 · 该客户端尚未适配"
+                color = GRAY
             else:
                 status = "已生效 · 反和谐（无限服）" if anti else "游戏运行中 · %s（无限服）" % no_anti
                 color = GREEN if anti else GRAY
@@ -866,18 +1038,29 @@ class App:
         self.root.after(200, self.refresh_ui)
 
     def tick(self):
-        all_pids = set(find_processes(("wow.exe", "wow")))
+        all_pids = set(find_processes(WOW_EXE_NAMES))
         pids = set()
+        other_running = False
         for pid in all_pids:
-            path = get_process_path(pid)
-            if path and "_forever_" in path:
+            # 路径/WTF 只读一次：之后只监视有没有新的客户端启动
+            if pid not in self.client_cache:
+                path = get_process_path(pid)
+                kind = client_kind(path) if path else "retail"
+                self.client_cache[pid] = kind
+                if kind == "retail" and pid not in self.locale_cache:
+                    self.locale_cache[pid] = read_wtf_value(path, "SET textLocale") if path else None
+            kind = self.client_cache[pid]
+            if kind != "retail":
+                if kind not in ("forever", None):
+                    other_running = True
                 continue
             pids.add(pid)
+        self.other_running = other_running
         self.game_running = bool(all_pids)
         self.retail_running = bool(pids)
         self.retail_zhcn = False
         for pid in pids:
-            tl = read_wtf_value(get_process_path(pid), "SET textLocale")
+            tl = self.locale_cache.get(pid)
             if tl and tl.upper() == "ZHCN":
                 self.retail_zhcn = True
                 break
@@ -892,11 +1075,21 @@ class App:
                     self.targets.pop(pid, None)
                     self.patch_deadline.pop(pid, None)
                     self.scan_deadline.pop(pid, None)
+                    self.client_cache.pop(pid, None)
+                    self.locale_cache.pop(pid, None)
+                    self.patch_expired.discard(pid)
                 self.proc_start[pid] = st
             now = time.time()
             self.pending_targets = {p: (t, ts) for p, (t, ts) in self.pending_targets.items() if now - ts < 60}
             for pid in pids:
+                if pid in self.patch_expired:
+                    continue
                 if pid not in self.targets:
+                    age = proc_age(pid)
+                    if age is not None and age >= PATCH_ACTIVE_SEC:
+                        # 重启 patcher 时已在运行的客户端：窗口已过，不再扫描/写入
+                        self.patch_expired.add(pid)
+                        continue
                     if pid in self.pending_targets:
                         self.targets[pid] = self.pending_targets.pop(pid)[0]
                     else:
@@ -912,11 +1105,14 @@ class App:
             self.targets = {p: t for p, t in self.targets.items() if p in pids}
             now = time.time()
             for pid in pids:
+                # 与 C 版一致：窗口从进程启动时刻算，不是从 patcher 发现它算
+                age = proc_age(pid) or 0.0
+                remain = max(0.0, PATCH_ACTIVE_SEC - age)
                 if pid not in self.patch_deadline:
-                    self.patch_deadline[pid] = now + 15.0
+                    self.patch_deadline[pid] = now + min(15.0, remain)
                 if pid not in self.scan_deadline:
-                    self.scan_deadline[pid] = now + 180.0
-            # 命中过：patch_deadline 后不再扫；从未命中：最多扫 3 分钟就放弃，
+                    self.scan_deadline[pid] = now + remain
+            # 命中过：patch_deadline 后不再扫；从未命中：最多扫 2 分钟就放弃，
             # 避免每个 tick（0.4s）都对整个进程做一次全量私有内存扫描。
             need = any(now < self.scan_deadline.get(pid, 0) and
                        (pid not in self.patched_pids or now < self.patch_deadline.get(pid, 0))
@@ -953,19 +1149,9 @@ class App:
             self.patch_deadline = {}
             self.scan_deadline = {}
             self.proc_start = {}
-
-    def _wmi_watcher(self):
-        try:
-            import pythoncom
-            import win32com.client
-            pythoncom.CoInitialize()
-            wmi = win32com.client.GetObject("winmgmts:\\\\.\\root\\cimv2")
-            q = ("SELECT * FROM Win32_ProcessStartTrace WHERE "
-                 "ProcessName='Wow.exe' OR ProcessName='wow.exe'")
-            return wmi.ExecNotificationQuery(q)
-        except Exception as e:
-            self.append_log("WMI 不可用，回退轮询模式 (%s)" % e)
-            return None
+            self.client_cache = {}
+            self.locale_cache = {}
+            self.patch_expired = set()
 
     def _start_pin(self, pid):
         def run():
@@ -973,37 +1159,17 @@ class App:
         threading.Thread(target=run, daemon=True).start()
 
     def _uncensor_watch(self):
-        seen = {}
+        seen = set()
         while True:
             try:
-                cur = {}
-                for pid in find_processes(("wow.exe", "wow")):
-                    st = get_proc_start_time(pid)
-                    cur[pid] = st
-                    if seen.get(pid) != st:
-                        self._start_pin(pid)
-                seen = cur
+                for pid in _enum_new_wow(seen):
+                    self._start_pin(pid)
             except Exception:
                 pass
-            time.sleep(0.05)
+            time.sleep(0.1)  # 与 C 版一致：100ms 轮询，Wow 启动 ~759ms 就要注册
 
     def patcher_loop(self):
-        watcher = self._wmi_watcher()
-        if watcher is not None:
-            while True:
-                try:
-                    try:
-                        evt = watcher.NextEvent(500)
-                    except Exception:
-                        evt = None
-                        time.sleep(1)
-                    if evt is not None:
-                        pid = getattr(evt, "ProcessID", None)
-                        if pid:
-                            self.append_log("WMI 事件: 游戏进程已启动 (pid %d)" % pid)
-                except Exception:
-                    time.sleep(1)
-                self.tick()
+        # 只做轮询：C 版已去掉 WMI（空闲也占 CPU），Python 版保持一致
         while True:
             try:
                 self.tick()

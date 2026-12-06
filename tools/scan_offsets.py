@@ -1,0 +1,362 @@
+# -*- coding: utf-8 -*-
+"""Auto-detect CN-WoW Patcher offsets for a running WoW client.
+
+Usage:
+  python tools/scan_offsets.py "D:\\...\\_classic_era_\\WowClassic.exe"
+  python tools/scan_offsets.py "D:\\...\\WowClassic.exe" --write
+  python tools/scan_offsets.py "D:\\...\\Wow.exe" --pid 1234
+
+The client must be running (login screen is enough) so its .text is decrypted.
+Read-only on the game process; --write only edits CN-WoW Patcher.ini.
+
+Detection:
+  - overrideArchive string -> registration function -> sete bl + store bl
+  - svc pointer = uncensor byte - 0xB8 (same CVar block layout in 12.1.7/wowf)
+  - region: tiny getter returning 5 (CN) that has direct callers
+"""
+import argparse
+import ctypes
+import ctypes.wintypes as wt
+import hashlib
+import os
+import re
+import struct
+import sys
+
+import pefile
+
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+ntdll = ctypes.WinDLL("ntdll")
+k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+k32.OpenProcess.restype = wt.HANDLE
+k32.ReadProcessMemory.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+                                  ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+k32.CloseHandle.argtypes = [wt.HANDLE]
+k32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR,
+                                           ctypes.POINTER(wt.DWORD)]
+
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+PROCESS_VM_READ = 0x0010
+PROCESS_VM_OPERATION = 0x0008
+TH32CS_SNAPPROCESS = 0x00000002
+
+
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [("dwSize", wt.DWORD), ("cntUsage", wt.DWORD),
+                ("th32ProcessID", wt.DWORD), ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", wt.DWORD), ("cntThreads", wt.DWORD),
+                ("th32ParentProcessID", wt.DWORD), ("pcPriClassBase", wt.LONG),
+                ("dwFlags", wt.DWORD), ("szExeFile", wt.WCHAR * 260)]
+
+
+class PBI(ctypes.Structure):
+    _fields_ = [("ExitStatus", wt.LONG), ("PebBaseAddress", ctypes.c_void_p),
+                ("AffinityMask", ctypes.c_size_t), ("BasePriority", wt.LONG),
+                ("UniqueProcessId", ctypes.c_size_t),
+                ("InheritedFromUniqueProcessId", ctypes.c_size_t)]
+
+
+def rpm(h, addr, size):
+    buf = ctypes.create_string_buffer(size)
+    got = ctypes.c_size_t(0)
+    if not k32.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, size, ctypes.byref(got)):
+        return None
+    return buf.raw[:got.value]
+
+
+def find_module_base(h):
+    ntdll.NtQueryInformationProcess.argtypes = [wt.HANDLE, wt.UINT, ctypes.c_void_p,
+                                                wt.ULONG, ctypes.POINTER(wt.ULONG)]
+    ntdll.NtQueryInformationProcess.restype = wt.LONG
+    pbi = PBI()
+    if ntdll.NtQueryInformationProcess(h, 0, ctypes.byref(pbi), ctypes.sizeof(pbi), None) != 0:
+        return None
+    if not pbi.PebBaseAddress:
+        return None
+    raw = rpm(h, pbi.PebBaseAddress + 0x10, 8)
+    return int.from_bytes(raw, "little") if raw else None
+
+
+def list_processes():
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snap in (0, ctypes.c_void_p(-1).value):
+        return []
+    pe = PROCESSENTRY32W()
+    pe.dwSize = ctypes.sizeof(pe)
+    out = []
+    if k32.Process32FirstW(snap, ctypes.byref(pe)):
+        while True:
+            out.append((pe.th32ProcessID, pe.szExeFile))
+            if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                break
+    k32.CloseHandle(snap)
+    return out
+
+
+def process_path(pid):
+    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return None
+    try:
+        buf = ctypes.create_unicode_buffer(2048)
+        size = wt.DWORD(2048)
+        if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+            return buf.value
+    finally:
+        k32.CloseHandle(h)
+    return None
+
+
+def find_pid(exe_path):
+    want = os.path.normcase(os.path.abspath(exe_path))
+    for pid, name in list_processes():
+        if name.lower() not in ("wow.exe", "wowclassic.exe"):
+            continue
+        p = process_path(pid)
+        if p and os.path.normcase(os.path.abspath(p)) == want:
+            return pid
+    return None
+
+
+def read_section(h, base, va, size, chunk=4 * 1024 * 1024):
+    out = bytearray()
+    off = 0
+    while off < size:
+        n = min(chunk, size - off)
+        raw = rpm(h, base + va + off, n)
+        if raw is None or len(raw) != n:
+            out.extend(b"\x00" * n)
+        else:
+            out.extend(raw)
+        off += n
+    return bytes(out)
+
+
+def file_version(path):
+    try:
+        pe = pefile.PE(path, fast_load=False)
+        for fi in pe.FileInfo:
+            for e in fi:
+                if hasattr(e, "StringTable"):
+                    for st in e.StringTable:
+                        for k, v in st.entries.items():
+                            if k.lower() == b"fileversion":
+                                return v.decode("latin1").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest().upper()
+
+
+def scan_offsets(exe_path, pid=None):
+    pe = pefile.PE(exe_path, fast_load=True)
+    if pid is None:
+        pid = find_pid(exe_path)
+    if pid is None:
+        raise SystemExit("client is not running; start it to the login screen first")
+    h = k32.OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        raise SystemExit(f"OpenProcess failed: {ctypes.get_last_error()}")
+    try:
+        base = find_module_base(h)
+        if not base:
+            raise SystemExit("failed to read module base")
+        secs = {}
+        for s in pe.sections:
+            name = s.Name.rstrip(b"\x00").decode("latin1")
+            secs[name] = (s.VirtualAddress, s.Misc_VirtualSize)
+        if ".text" not in secs or ".rdata" not in secs:
+            raise SystemExit("unexpected PE layout")
+
+        # 1) find "overrideArchive\0" in read-only data sections
+        needle = b"overrideArchive\x00"
+        str_rva = None
+        data_blobs = {}
+        for name, (va, size) in secs.items():
+            if name not in (".rdata", ".data", ".rodata"):
+                continue
+            blob = read_section(h, base, va, size)
+            data_blobs[name] = blob
+            pos = blob.find(needle)
+            if pos >= 0:
+                str_rva = va + pos
+                break
+        if str_rva is None:
+            raise SystemExit("overrideArchive string not found (is the client running?)")
+
+        # 2) lea reg, [rip+disp] pointing at the string, inside .text
+        text_va, text_size = secs[".text"]
+        text = read_section(h, base, text_va, text_size)
+        refs = []
+        n = len(text)
+        for i in range(n - 7):
+            if (text[i] & 0xF8) != 0x48:
+                continue
+            if text[i + 1] != 0x8D or (text[i + 2] & 0xC7) != 0x05:
+                continue
+            disp = struct.unpack_from("<i", text, i + 3)[0]
+            if text_va + i + 7 + disp == str_rva:
+                refs.append(text_va + i)
+        if not refs:
+            raise SystemExit("no code reference to overrideArchive found")
+
+        sig_rva = uncensor_rva = None
+        for ref in refs:
+            win_start = ref - text_va
+            win = text[win_start: win_start + 0x400]
+            sig_off = win.find(b"\x0f\x94\xc3")
+            while sig_off >= 0:
+                after = win[sig_off: sig_off + 0x200]
+                j = after.find(b"\x88\x1d")
+                if j >= 0:
+                    ins = ref + sig_off + j
+                    disp = struct.unpack_from("<i", after, j + 2)[0]
+                    sig_rva = ref + sig_off
+                    uncensor_rva = ins + 6 + disp
+                    break
+                sig_off = win.find(b"\x0f\x94\xc3", sig_off + 1)
+            if sig_rva:
+                break
+        if not sig_rva:
+            raise SystemExit("registration signature (sete bl + store) not found")
+
+        # 3) svc pointer: same CVar block, 0xB8 before the default byte
+        svc_rva = uncensor_rva - 0xB8
+
+        # 4) region getter: tiny "mov eax,[rip]; ret" returning 5 (CN), with callers
+        call_targets = {}
+        for i in range(n - 5):
+            if text[i] == 0xE8:
+                rel = struct.unpack_from("<i", text, i + 1)[0]
+                t = text_va + i + 5 + rel
+                if text_va <= t < text_va + text_size:
+                    call_targets[t] = call_targets.get(t, 0) + 1
+        region_cands = []
+        for i in range(n - 10):
+            if text[i] != 0x8B or text[i + 1] != 0x05:
+                continue
+            tail = text[i + 6:i + 12]
+            if b"\xc3" not in tail[:6]:
+                continue
+            disp = struct.unpack_from("<i", text, i + 2)[0]
+            target = text_va + i + 6 + disp
+            raw = rpm(h, base + target, 4)
+            if not raw or int.from_bytes(raw, "little") != 5:
+                continue
+            getter = text_va + i
+            region_cands.append((getter, target, call_targets.get(getter, 0)))
+        region_cands.sort(key=lambda x: -x[2])
+        region_rva = region_cands[0][1] if region_cands else None
+
+        return {
+            "pid": pid, "base": base,
+            "str_rva": str_rva, "refs": refs,
+            "sig_rva": sig_rva, "uncensor_rva": uncensor_rva,
+            "svc_rva": svc_rva, "region_rva": region_rva,
+            "region_cands": region_cands,
+        }
+    finally:
+        k32.CloseHandle(h)
+
+
+def ini_section_for(exe_path):
+    low = exe_path.lower()
+    if "_forever_" in low:
+        return "forever"
+    if "_classic_era" in low:
+        return "classic_era"
+    if "_anniversary_" in low:
+        return "anniversary"
+    if "_classic_titan_" in low:
+        return "classic_titan"
+    if "_classic_" in low:
+        return "classic"
+    return "retail"
+
+
+def write_ini(path, section, values, version, sha):
+    raw = open(path, "rb").read()
+    enc = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    text = raw.decode(enc)
+    lines = text.splitlines(keepends=True)
+    cur = None
+    found = False
+    out = []
+    keys = {"uncensor_rva": "0x%X", "svc_rva": "0x%X",
+            "region_rva": "0x%X", "sig_rva": "0x%X"}
+    for line in lines:
+        s = line.strip()
+        eol = "\r\n" if line.endswith("\r\n") else "\n"
+        m = re.match(r"^\[(.+?)\]$", s)
+        if m:
+            cur = m.group(1)
+        if cur == section:
+            found = True
+            m2 = re.match(r"^(\s*)(uncensor_rva|svc_rva|region_rva|sig_rva)(\s*=\s*)(\S+)", line)
+            if m2:
+                key = m2.group(2)
+                line = f"{m2.group(1)}{key}{m2.group(3)}{keys[key] % values[key]}{eol}"
+            elif re.match(r"^\s*;\s*version\s*=", line):
+                line = f"; version = {version}{eol}"
+            elif re.match(r"^\s*;\s*sha256\s*=", line):
+                line = f"; sha256  = {sha}{eol}"
+        out.append(line)
+    if not found:
+        raise SystemExit(f"section [{section}] not found in {path}")
+    open(path, "wb").write("".join(out).encode(enc))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("exe", help="path to Wow.exe / WowClassic.exe of the client")
+    ap.add_argument("--pid", type=int, default=None)
+    ap.add_argument("--ini", default="CN-WoW Patcher.ini")
+    ap.add_argument("--section", default=None)
+    ap.add_argument("--write", action="store_true", help="write values into the ini")
+    args = ap.parse_args()
+
+    exe = os.path.abspath(args.exe)
+    r = scan_offsets(exe, args.pid)
+    section = args.section or ini_section_for(exe)
+    print(f"client   : {exe}")
+    print(f"pid      : {r['pid']}  base=0x{r['base']:X}")
+    print(f"section  : [{section}]")
+    print(f"version  : {file_version(exe) or '?'}")
+    print(f"sha256   : {sha256(exe)}")
+    print(f"sig_rva      = 0x{r['sig_rva']:X}")
+    print(f"uncensor_rva = 0x{r['uncensor_rva']:X}")
+    print(f"svc_rva      = 0x{r['svc_rva']:X}  (uncensor - 0xB8)")
+    if r["region_cands"]:
+        print("region candidates (getter, data rva, direct callers):")
+        for g, d, c in r["region_cands"][:6]:
+            print(f"  0x{g:X} -> data 0x{d:X}  callers={c}")
+        print(f"region_rva   = 0x{r['region_rva']:X}  (best)")
+    else:
+        print("region_rva   = ? (no candidate returning 5)")
+    print()
+    print("python dict:")
+    print("  " + repr({k: (hex(v) if isinstance(v, int) else v)
+                      for k, v in r.items() if k in
+                      ("sig_rva", "uncensor_rva", "svc_rva", "region_rva")}))
+
+    if args.write:
+        if r["region_rva"] is None:
+            raise SystemExit("refusing to write without a region candidate")
+        if not r["region_cands"] or r["region_cands"][0][2] == 0:
+            raise SystemExit("region candidate has no direct callers; verify manually before --write")
+        write_ini(args.ini, section, {
+            "uncensor_rva": r["uncensor_rva"], "svc_rva": r["svc_rva"],
+            "region_rva": r["region_rva"], "sig_rva": r["sig_rva"],
+        }, file_version(exe) or "?", sha256(exe))
+        print(f"\nwritten to {args.ini} [{section}]")
+
+
+if __name__ == "__main__":
+    main()
