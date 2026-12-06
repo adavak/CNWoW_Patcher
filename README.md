@@ -72,6 +72,8 @@ python tools/scan_offsets.py "D:\...\_classic_era_\WowClassic.exe" --write   # �
 
 ## 使用
 
+macOS 用户可以使用社区移植的 [vecelli12/CNWoW-Patcher-Mac](https://github.com/vecelli12/CNWoW-Patcher-Mac)，感谢 vecelli12 的移植工作。
+
 ### C 版（推荐）
 
 双击 `CN-WoW Patcher.exe` 启动（无需安装任何运行时）。启动后无需再操作，保持程序运行即可（关闭窗口会隐藏到托盘）。
