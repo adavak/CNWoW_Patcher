@@ -28,18 +28,18 @@ jobs:
         shell: pwsh
         run: |
           windres -c 65001 src/resource.rc -O coff -o resource.o
-          gcc -O2 -s -municode -finput-charset=UTF-8 -o "CN-WoW Patcher.exe" src/patcher.c resource.o -luser32 -lkernel32 -ladvapi32 -lshell32 -lcomctl32 -lole32 -loleaut32 -lwbemuuid -lbcrypt -lversion -mwindows
-          Get-Item "CN-WoW Patcher.exe" | Select-Object Length
+          gcc -O2 -s -municode -finput-charset=UTF-8 -o "WoW Harmonizer.exe" src/patcher.c resource.o -luser32 -lkernel32 -ladvapi32 -lshell32 -lcomctl32 -lole32 -loleaut32 -lwbemuuid -lbcrypt -lversion -mwindows
+          Get-Item "WoW Harmonizer.exe" | Select-Object Length
 
       - name: Checksums
         shell: pwsh
         run: |
-          $exeSha = (Get-FileHash "CN-WoW Patcher.exe" -Algorithm SHA256).Hash
+          $exeSha = (Get-FileHash "WoW Harmonizer.exe" -Algorithm SHA256).Hash
           $tag = $env:GITHUB_REF_NAME
           $prev = git describe --tags --abbrev=0 "$tag^" 2>$null
           if (-not $prev) { $prev = git rev-list --max-parents=0 HEAD }
           $changelog = git log --pretty=format:"- %s" "$prev..$tag"
-          Compress-Archive -Path "CN-WoW Patcher.exe","CN-WoW Patcher.ini","README.md" -DestinationPath "CNWoW_Patcher-$tag.zip"
+          Compress-Archive -Path "WoW Harmonizer.exe","WoW Harmonizer.ini","README.md" -DestinationPath "WoWHarmonizer-$tag.zip"
           echo "exe_sha=$exeSha" >> $env:GITHUB_OUTPUT
           echo "changelog<<EOF" >> $env:GITHUB_OUTPUT
           $changelog >> $env:GITHUB_OUTPUT
@@ -49,12 +49,12 @@ jobs:
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
-          name: CN-WoW Patcher ${{ github.ref_name }}
+          name: WoW Harmonizer ${{ github.ref_name }}
           body: |
-            **CN-WoW Patcher.exe**  SHA256: `${{ steps.checksums.outputs.exe_sha }}`
+            **WoW Harmonizer.exe**  SHA256: `${{ steps.checksums.outputs.exe_sha }}`
 
             ## 更新
             ${{ steps.checksums.outputs.changelog }}
           generate_release_notes: true
           files: |
-            CNWoW_Patcher-*.zip
+            WoWHarmonizer-*.zip

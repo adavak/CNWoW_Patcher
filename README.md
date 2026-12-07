@@ -1,69 +1,68 @@
-# CN-WoW Patcher
+# WoW Harmonizer
 
-国服《魔兽世界》客户端修复工具：解除模型和谐、恢复当前版本的载入界面。C / Win32 单文件 exe，零依赖，只改内存、不改游戏文件。
+Use the CN (archive) models on international World of Warcraft clients. C / Win32 single exe, no dependencies, memory-only: it never modifies game files.
 
-## 支持的客户端
+## Supported clients
 
-国服全部客户端均支持。首次运行会自动扫描正在运行的客户端并写回偏移，无需手动配置；客户端更新后也会自动重扫。
+Retail, Classic Era (Classic Era / Hardcore / Season of Discovery), Anniversary, Classic and Forever are supported. The first run automatically scans the running client and writes the offsets back to the ini; after a client update the tool rescans.
 
-## 使用
+## Usage
 
-运行 `CN-WoW Patcher.exe` 并保持后台运行（关闭窗口隐藏到托盘），之后从战网正常启动游戏，或点「进入游戏」由程序拉起。两种方式效果一致；「进入游戏」（正式服 `WoW`、无限服 `WoWF`）通过战网的 `--exec` 启动，带登录会话，战网不可用时回退直接启动。经典系（时光/熊猫人/周年/经典旧世）共用 `WoWC` 家族 ID，战网侧不提供命令行直接启动——在 patcher 里选中经典系时按钮置灰（仍可右击切换客户端），点击会提示从战网启动（具体版本在战网启动器里选择）。
+Run `WoW Harmonizer.exe` and leave it in the background (closing the window hides it to the tray), then start the game normally through Battle.net, or click "Launch Game". Both paths work the same; "Launch Game" (Retail `WoW`, Forever `WoWF`) starts through the Battle.net `--exec` command, which carries the login session, and falls back to a direct launch when Battle.net is unavailable. The classic family (Classic / Anniversary / Classic Era) shares the `WoWC` family id, and Battle.net does not offer a command-line launch for it — when a classic client is selected the button is drawn disabled (right-click still switches clients) and clicking it shows a prompt to launch from Battle.net instead (choose the version in the Battle.net app).
 
-- 反和谐按客户端 WTF 的 `SET portal` 判断区域，只有 `portal=CN` 才处理；处理前校验注册代码签名，版本不匹配自动跳过。
-- 「进入游戏」右键可切换客户端，路径自动侦测；支持多开，每个进程独立处理。
-- Python 版（参考）：需要 Python 3.8+、`pystray`、`pillow`，运行 `pythonw "CN-WoW Patcher.pyw"`。反和谐机制与启动方式与 C 版一致；不含客户端更新后的偏移自动扫描（更新后需手动跑 `tools/scan_offsets.py --write`）。
-- macOS 可用社区移植：[vecelli12/CNWoW-Patcher-Mac](https://github.com/vecelli12/CNWoW-Patcher-Mac)。
+- The tool checks the registration code signature before touching a client and skips unknown versions automatically.
+- Right-click "Launch Game" to switch clients; paths are auto-detected. Multiple clients can run at once; each process is handled independently.
+- Python reference (`WoW Harmonizer.pyw`): Python 3.8+, `pystray`, `pillow`; run `pythonw "WoW Harmonizer.pyw"`. Same pinning and launch behavior as the C version; no automatic offset scan (run `tools/scan_offsets.py --write` after a client update).
 
-## 原理
+## How it works
 
-**反和谐**：客户端启动时会按区域把 `overrideArchive` 的默认值设成 1，而且马上就被读走存起来，几毫秒内就固定了，事后再改已经来不及（改了模型反而会缺材质）。工具在进程启动后的 2 分钟里一直高频把默认值字节写回 0，让这个值从一开始就是 0；服务对象里的字符串和数值也跟着改成 0（字符串只是把指针指到游戏里现成的 "0"，不改共享内容）。登录时客户端会再设一次默认值，同样会被盖掉。全程不碰 region。
+The client writes the `overrideArchive` default according to the region at startup (1 on CN clients, 0 elsewhere), and StartupService reads it back immediately — within milliseconds, so changing it afterwards is too late. For the first 2 minutes after the process starts the tool keeps writing the default byte back to 1, so it is already 1 when it is read; the service object's string, float and integer views are normalized to 1 as well (the strings are only repointed to an existing "1" literal; shared contents are never modified). The client re-registers the default at login, and those writes are overridden too. Region is never touched.
 
-**载入界面**：仅正式服、且 WTF 的 `SET textLocale` 为 `zhCN` 时处理。修改 DB2 common_data 里的 `ClientDisplayExpansion` 6 → 11（同时补原始副本和运行时 map，不动行 ID）。启动后 2 分钟内持续扫描，运行时表出现并修正后放手；界面可切换固定版本或混乱模式。客户端解析 DB2 太晚（多开时可能拖到进世界前后）就来不及，本次载入界面保持原样。
+The code section is Warden-protected, so only data can be changed. If the client reads the default before the write lands, that session stays uncensored — restart the game.
 
-## 偏移配置
+## Offsets
 
-`CN-WoW Patcher.ini` 与 exe / pyw 同目录，按客户端分 section。每个段 5 个键：
+`WoW Harmonizer.ini` lives next to the exe / pyw and is split into per-client sections. Each section has five keys:
 
-| 键 | 含义 |
+| Key | Meaning |
 |---|---|
-| `uncensor_rva` | overrideArchive 默认值字节 |
-| `svc_rva` | StartupService 服务对象指针 |
-| `region_rva` | region 全局 |
-| `sig_rva` | 注册代码 `sete bl`（`0F 94 C3`）签名 |
-| `svc_value_off` | 服务对象内默认值字段偏移（默认 `0x120`） |
+| `uncensor_rva` | overrideArchive default byte |
+| `svc_rva` | StartupService object pointer |
+| `region_rva` | region global |
+| `sig_rva` | registration code `sete bl` (`0F 94 C3`) signature |
+| `svc_value_off` | default-value field offset inside the service object (default `0x120`) |
 
-段内 `version` / `sha256` 注释仅供人工核对，程序不读取。客户端更新后签名校验失败会自动重扫新偏移并写回 ini（弹窗提示，重启游戏生效），无需重编译；缺失或非法值回落到内置默认。
+The `version` / `sha256` comment lines are for manual reference only (the program does not read them). When the signature check fails after a client update, the tool automatically rescans the new offsets, writes them to the ini and asks you to restart the game — no rebuild needed. Missing or invalid values fall back to the built-in defaults.
 
-## 扫描
+## Scanning
 
-新客户端先启动到登录界面（`.text` 已解密），再运行：
+Start a new client to the login screen (its `.text` must be decrypted), then run:
 
 ```sh
 pip install pefile
-python tools/scan_offsets.py                 # 自动识别运行中的客户端，只输出
-python tools/scan_offsets.py --write         # 自动识别并写入 ini
-python tools/scan_offsets.py "X:\...\_retail_\Wow.exe" --write   # 也可显式指定
+python tools/scan_offsets.py                 # auto-detect the running client, print only
+python tools/scan_offsets.py --write         # auto-detect and write the ini
+python tools/scan_offsets.py "X:\...\_retail_\Wow.exe" --write   # or pass the exe explicitly
 ```
 
-不带参数时自动识别运行中的 `Wow.exe` / `WowClassic.exe`；显式指定时换成对应客户端目录即可。
+Without arguments it detects a running `Wow.exe` / `WowClassic.exe`; with an explicit path, point it at the matching client directory.
 
-脚本只读进程，`--write` 只改 ini；`region_rva` 选错会写坏内存，写入前先看候选列表。
+The script only reads the process; `--write` only edits the ini. A wrong `region_rva` can corrupt memory — check the candidate list before writing.
 
-## 编译
+## Build
 
-需要 [w64devkit](https://github.com/skeeto/w64devkit)：
+Requires [w64devkit](https://github.com/skeeto/w64devkit):
 
 ```sh
 windres -c 65001 src/resource.rc -O coff -o resource.o
-gcc -O2 -s -municode -finput-charset=UTF-8 -o "CN-WoW Patcher.exe" src/patcher.c \
+gcc -O2 -s -municode -finput-charset=UTF-8 -o "WoW Harmonizer.exe" src/patcher.c \
     resource.o -luser32 -lkernel32 -ladvapi32 -lshell32 -lcomctl32 -lole32 -loleaut32 -lwbemuuid -lbcrypt -lversion -mwindows
 ```
 
-## 文件
+## Files
 
-- `src/patcher.c` — C 源码（Win32 GUI）
-- `CN-WoW Patcher.exe` — Actions 构建，Releases 下载
-- `CN-WoW Patcher.ini` — 偏移配置
-- `tools/scan_offsets.py` — 偏移扫描（需 `pefile`）
-- `CN-WoW Patcher.pyw` — Python/tkinter 参考实现
+- `src/patcher.c` — C source (Win32 GUI)
+- `WoW Harmonizer.exe` — built by Actions, downloaded from Releases
+- `WoW Harmonizer.ini` — offset config
+- `tools/scan_offsets.py` — offset scanner (requires `pefile`)
+- `WoW Harmonizer.pyw` — Python/tkinter reference implementation

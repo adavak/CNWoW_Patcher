@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Auto-detect CN-WoW Patcher offsets for a running WoW client.
+"""Auto-detect WoW Harmonizer offsets for a running WoW client.
 
 Usage:
   python tools/scan_offsets.py                     # auto-detect the running client
@@ -7,7 +7,7 @@ Usage:
   python tools/scan_offsets.py --pid 1234          # pick a pid when several clients run
 
 The client must be running (login screen is enough) so its .text is decrypted.
-Read-only on the game process; --write only edits CN-WoW Patcher.ini.
+Read-only on the game process; --write only edits WoW Harmonizer.ini.
 
 Detection:
   - overrideArchive string -> registration function -> sete bl + store bl
@@ -286,8 +286,6 @@ def ini_section_for(exe_path):
         return "classic_era"
     if "_anniversary_" in low:
         return "anniversary"
-    if "_classic_titan_" in low:
-        return "classic_titan"
     if "_classic_" in low:
         return "classic"
     return "retail"
@@ -380,7 +378,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("exe", nargs="?", help="path to Wow.exe / WowClassic.exe; omit to auto-detect the running client")
     ap.add_argument("--pid", type=int, default=None)
-    ap.add_argument("--ini", default="CN-WoW Patcher.ini")
+    ap.add_argument("--ini", default="WoW Harmonizer.ini")
     ap.add_argument("--section", default=None)
     ap.add_argument("--write", action="store_true", help="write values into the ini")
     args = ap.parse_args()
@@ -414,12 +412,12 @@ def main():
         if not r["svc_value_off"]:
             raise SystemExit("refusing to write: svc_value_off not found")
         if r["region_rva"] is None:
-            raise SystemExit("refusing to write without a region candidate")
+            print("warning: no region candidate found; writing region_rva = 0 (diagnostic only)")
         if not r["region_cands"] or r["region_cands"][0][2] == 0:
             raise SystemExit("region candidate has no direct callers; verify manually before --write")
         write_ini(args.ini, section, {
             "uncensor_rva": r["uncensor_rva"], "svc_rva": r["svc_rva"],
-            "region_rva": r["region_rva"], "sig_rva": r["sig_rva"],
+            "region_rva": r["region_rva"] or 0, "sig_rva": r["sig_rva"],
             "svc_value_off": r["svc_value_off"],
         }, file_version(exe) or "?", sha256(exe))
         print(f"\nwritten to {args.ini} [{section}]")
