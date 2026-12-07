@@ -42,7 +42,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.21.0"
+#define APP_VER  L"v1.22.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -57,7 +57,6 @@
 #define IDM_LAUNCH_BASE  2001   // + g_metaClients 下标
 
 #define WM_TRAYICON  (WM_APP + 1)
-#define WM_PATCH_DONE (WM_APP + 2)
 #define WM_APP_LOG   (WM_APP + 3)
 
 static HWND g_hwnd, g_hwndLog;
@@ -145,17 +144,14 @@ static int ContainsBytes(const unsigned char *hay, SIZE_T haylen, const unsigned
 // 补丁窗口：进程启动后 2 分钟内才有意义（启动注册 + 登录重新注册 + 运行时表出现）。
 // 窗口结束后完全放手，不再写、不再校验、不再扫描，只保留新进程监视。
 #define PATCH_ACTIVE_MS 120000
-// 启动窗口内持续压 region：注册代码按 region==5 判断，压任何非 5 都会写 0；
-// 这里压 0（无效值），不压 4——4 会被游戏早期初始化缓存，随后经 Battle.net
-// web credentials 上报成 TW，触发战网把客户端切成非国服构建。
-static struct { DWORD pid; ULONGLONG startTime; int target; ULONGLONG lastScan; BOOL parsedDone; BOOL quiet; SIZE_T rec[48]; unsigned char recsz[48]; int nrec;
-                SIZE_T wrec[48]; unsigned char wrecsz[48]; int wrecn;
+static struct { DWORD pid; ULONGLONG startTime; int target; ULONGLONG lastScan; BOOL parsedDone; BOOL quiet;
+                SIZE_T wrec[48]; int wrecn;
                 SIZE_T seen[2048]; int seenN; ULONGLONG fastAt; } g_targets[MAX_PROC];
 static struct { DWORD pid; int target; ULONGLONG time; } g_pending[MAX_PROC];
 static int g_pendingN = 0;
 static int g_targetCount = 0;
 static DWORD g_done[MAX_PROC];
-static struct { DWORD pid; ULONGLONG start; ULONGLONG added; } g_pinPids[MAX_PROC];
+static struct { DWORD pid; ULONGLONG start; } g_pinPids[MAX_PROC];
 static int g_pinN = 0;
 static int g_doneN = 0;
 
@@ -536,13 +532,28 @@ static BOOL DetectClientPath(ClientKind kind, wchar_t *out, int cap) {
 }
 
 static void PinLog(const char *fmt, ...);
-static void RecAddr(SIZE_T *rec, unsigned char *recsz, int *nrec, int cap, SIZE_T addr, unsigned char sz) {
+static void RecAddr(SIZE_T *rec, int *nrec, int cap, SIZE_T addr) {
     for (int k = 0; k < *nrec; k++) if (rec[k] == addr) return;
-    if (*nrec < cap) { rec[*nrec] = addr; recsz[*nrec] = sz; (*nrec)++; }
+    if (*nrec < cap) rec[(*nrec)++] = addr;
+}
+// 写 4 字节 Locale 值，记录地址并打日志；成功返回 1。
+static int WriteLocaleDword(HANDLE h, SIZE_T addr, unsigned cur, unsigned want,
+                            const char *tag, SIZE_T *rec, int *nrec, int reccap) {
+    SIZE_T written = 0;
+    if (!WriteProcessMemory(h, (BYTE*)addr, &want, 4, &written) || written != 4) return 0;
+    RecAddr(rec, nrec, reccap, addr);
+    MEMORY_BASIC_INFORMATION vm;
+    unsigned long long rb = 0, rs = 0;
+    if (VirtualQueryEx(h, (BYTE*)addr, &vm, sizeof(vm))) {
+        rb = (unsigned long long)(SIZE_T)vm.BaseAddress;
+        rs = (unsigned long long)vm.RegionSize;
+    }
+    PinLog("loc write %s addr=%llx old=%u new=%u rbase=%llx rsize=%llx",
+           tag, (unsigned long long)addr, cur, want, rb, rs);
+    return 1;
 }
 static int ScanRegion(HANDLE h, unsigned char *buf, SIZE_T size, SIZE_T baseAddr, int target, SIZE_T limit,
-                      SIZE_T *rec, unsigned char *recsz, int *nrec, int reccap,
-                      int *rawSeen, int *parsedSeen, int *parsedWritten) {
+                      SIZE_T *rec, int *nrec, int reccap, int *parsedWritten) {
     int patched = 0;
     SIZE_T end = (limit < size) ? limit : size;
     // 用 memchr 预筛首字节再逐个核对，避免逐字节多分支比较：整内存扫描快一个
@@ -560,24 +571,11 @@ static int ScanRegion(HANDLE h, unsigned char *buf, SIZE_T size, SIZE_T baseAddr
             // Patch the raw common_data copy first (harmless; the client may keep
             // several copies), then the parsed runtime map.
             if (memcmp(buf + j + 8, RAW_CDE + 8, 16) == 0) {
-                if (rawSeen) (*rawSeen)++;
                 unsigned int want = (unsigned int)target;
                 unsigned int cur = 0;
                 memcpy(&cur, buf + j + 4, 4);
-                if (cur != want) {
-                    SIZE_T written = 0;
-                    if (WriteProcessMemory(h, (BYTE*)(baseAddr + j + 4), &want, 4, &written) && written == 4) {
-                        patched++;
-                        RecAddr(rec, recsz, nrec, reccap, baseAddr + j + 4, 4);
-                        MEMORY_BASIC_INFORMATION vm;
-                        unsigned long long rb = 0, rs = 0;
-                        if (VirtualQueryEx(h, (BYTE*)(baseAddr + j + 4), &vm, sizeof(vm))) {
-                            rb = (unsigned long long)(SIZE_T)vm.BaseAddress;
-                            rs = (unsigned long long)vm.RegionSize;
-                        }
-                        PinLog("loc write t2 addr=%llx old=%u new=%u rbase=%llx rsize=%llx", (unsigned long long)(baseAddr + j + 4), cur, want, rb, rs);
-                    }
-                }
+                if (cur != want && WriteLocaleDword(h, baseAddr + j + 4, cur, want, "t2", rec, nrec, reccap))
+                    patched++;
             }
             // Parsed common_data map entry for record 6: key (6, any) followed by
             // the 0xFFFFFFFE sentinel; the Locale Cfg pairs (6,5) and (8,4) are
@@ -588,24 +586,12 @@ static int ScanRegion(HANDLE h, unsigned char *buf, SIZE_T size, SIZE_T baseAddr
                 SIZE_T hi = j + 0x100; if (hi > size) hi = size;
                 if (ContainsBytes(buf + lo, hi - lo, PAIR_65, 8) &&
                     ContainsBytes(buf + lo, hi - lo, PAIR_84, 8)) {
-                    if (parsedSeen) (*parsedSeen)++;
                     unsigned int want = (unsigned int)target;
                     unsigned int cur = 0;
                     memcpy(&cur, buf + j + 4, 4);
-                    if (cur != want) {
-                        SIZE_T written = 0;
-                        if (WriteProcessMemory(h, (BYTE*)(baseAddr + j + 4), &want, 4, &written) && written == 4) {
-                            patched++;
-                            if (parsedWritten) (*parsedWritten)++;
-                            RecAddr(rec, recsz, nrec, reccap, baseAddr + j + 4, 4);
-                            MEMORY_BASIC_INFORMATION vm;
-                            unsigned long long rb = 0, rs = 0;
-                            if (VirtualQueryEx(h, (BYTE*)(baseAddr + j + 4), &vm, sizeof(vm))) {
-                                rb = (unsigned long long)(SIZE_T)vm.BaseAddress;
-                                rs = (unsigned long long)vm.RegionSize;
-                            }
-                            PinLog("loc write t3 addr=%llx old=%u new=%u rbase=%llx rsize=%llx", (unsigned long long)(baseAddr + j + 4), cur, want, rb, rs);
-                        }
+                    if (cur != want && WriteLocaleDword(h, baseAddr + j + 4, cur, want, "t3", rec, nrec, reccap)) {
+                        patched++;
+                        if (parsedWritten) (*parsedWritten)++;
                     }
                 }
             }
@@ -615,13 +601,22 @@ static int ScanRegion(HANDLE h, unsigned char *buf, SIZE_T size, SIZE_T baseAddr
     return patched;
 }
 
-typedef struct { HANDLE h; unsigned char *base; SIZE_T size; int target; int result; SIZE_T rec[48]; unsigned char recsz[48]; int nrec; int rawSeen, parsedSeen, parsedWritten; } ScanJob;
+// 可写内存区域：私有可写页 + 映射文件的可写时复制页（DB2 源数据可能在这里；
+// 写 COW 页只会产生进程内副本，不会改磁盘文件）。
+static int WritableRegion(const MEMORY_BASIC_INFORMATION *m) {
+    if (m->State != MEM_COMMIT) return 0;
+    if (m->Type == MEM_PRIVATE)
+        return (m->Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY)) != 0;
+    if (m->Type == MEM_MAPPED)
+        return (m->Protect & (PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) != 0;
+    return 0;
+}
+
+typedef struct { HANDLE h; unsigned char *base; SIZE_T size; int target; int result; SIZE_T rec[48]; int nrec; int parsedWritten; } ScanJob;
 static DWORD WINAPI ScanWorker(LPVOID p) {
     ScanJob *job = (ScanJob*)p;
     job->result = 0;
     job->nrec = 0;
-    job->rawSeen = 0;
-    job->parsedSeen = 0;
     job->parsedWritten = 0;
     SIZE_T maxChunk = min(4*1024*1024 + 0x220, job->size);
     unsigned char *buf = malloc(maxChunk);
@@ -631,15 +626,13 @@ static DWORD WINAPI ScanWorker(LPVOID p) {
         SIZE_T want = min(chunk + 0x220, job->size - off);
         SIZE_T read = 0;
         if (ReadProcessMemory(job->h, job->base + off, buf, want, &read) && read > 0)
-            job->result += ScanRegion(job->h, buf, read, (SIZE_T)(job->base + off), job->target, chunk, job->rec, job->recsz, &job->nrec, 48, &job->rawSeen, &job->parsedSeen, &job->parsedWritten);
+            job->result += ScanRegion(job->h, buf, read, (SIZE_T)(job->base + off), job->target, chunk, job->rec, &job->nrec, 48, &job->parsedWritten);
     }
     free(buf);
     return 0;
 }
-static int PatchPid(DWORD pid, int target, SIZE_T *outRec, unsigned char *outRecsz, int *outN, int *outRawSeen, int *outParsedSeen, int *outParsedWritten) {
+static int PatchPid(DWORD pid, int target, SIZE_T *outRec, int *outN, int *outParsedWritten) {
     *outN = 0;
-    *outRawSeen = 0;
-    *outParsedSeen = 0;
     *outParsedWritten = 0;
     HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, pid);
     if (!h) return 0;
@@ -653,16 +646,7 @@ static int PatchPid(DWORD pid, int target, SIZE_T *outRec, unsigned char *outRec
         SIZE_T base = (SIZE_T)mbi.BaseAddress;
         SIZE_T size = mbi.RegionSize;
         addr = (unsigned char*)(base + size);
-        if (mbi.State != MEM_COMMIT) continue;
-        // 私有可写页 + 映射文件的可写时复制页（DB2 源数据可能在这里；写 COW
-        // 页只会产生进程内副本，不会改磁盘文件）。其余类型一律跳过。
-        if (mbi.Type == MEM_PRIVATE) {
-            if (!(mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY))) continue;
-        } else if (mbi.Type == MEM_MAPPED) {
-            if (!(mbi.Protect & (PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY))) continue;
-        } else {
-            continue;
-        }
+        if (!WritableRegion(&mbi)) continue;
         if (nj == cap) {
             cap *= 2;
             ScanJob *njobs = realloc(jobs, sizeof(ScanJob) * cap);
@@ -687,11 +671,9 @@ static int PatchPid(DWORD pid, int target, SIZE_T *outRec, unsigned char *outRec
         for (int t = 0; t < nt; t++) { CloseHandle(th[t]); total += jobs[i + t].result; }
     }
     for (int j = 0; j < nj; j++) {
-        *outRawSeen += jobs[j].rawSeen;
-        *outParsedSeen += jobs[j].parsedSeen;
         *outParsedWritten += jobs[j].parsedWritten;
         for (int k = 0; k < jobs[j].nrec; k++)
-            RecAddr(outRec, outRecsz, outN, 48, jobs[j].rec[k], jobs[j].recsz[k]);
+            RecAddr(outRec, outN, 48, jobs[j].rec[k]);
     }
     free(jobs);
     CloseHandle(h);
@@ -704,10 +686,10 @@ typedef struct { DWORD pid; int target; } FullScanJob;
 static volatile LONG g_fullScanBusy = 0;
 static DWORD WINAPI FullScanThread(LPVOID p) {
     FullScanJob *j = (FullScanJob*)p;
-    SIZE_T rec[48]; unsigned char recsz[48];
-    int nrec = 0, rawSeen = 0, parsedSeen = 0, parsedWritten = 0;
+    SIZE_T rec[48];
+    int nrec = 0, parsedWritten = 0;
     ULONGLONG t0 = GetTickCount64();
-    int c = PatchPid(j->pid, j->target, rec, recsz, &nrec, &rawSeen, &parsedSeen, &parsedWritten);
+    int c = PatchPid(j->pid, j->target, rec, &nrec, &parsedWritten);
     ULONGLONG dur = GetTickCount64() - t0;
     if (dur >= 500)
         PinLog("scan slow pid=%lu ms=%llu", (unsigned long)j->pid, (unsigned long long)dur);
@@ -715,7 +697,7 @@ static DWORD WINAPI FullScanThread(LPVOID p) {
     for (int i = 0; i < g_targetCount; i++) {
         if (g_targets[i].pid == j->pid && g_targets[i].target == j->target) {
             for (int k = 0; k < nrec; k++)
-                RecAddr(g_targets[i].wrec, g_targets[i].wrecsz, &g_targets[i].wrecn, 48, rec[k], recsz[k]);
+                RecAddr(g_targets[i].wrec, &g_targets[i].wrecn, 48, rec[k]);
             if (parsedWritten > 0) g_targets[i].parsedDone = TRUE;
             if (c > 0) {
                 LogMsg(L"pid %lu: 已修改 %d 处 → 值 %d", (unsigned long)j->pid, c, j->target);
@@ -740,22 +722,15 @@ static int ScanNewRegions(int ti) {
     if (!h) return 0;
     BYTE *buf = malloc(4 * 1024 * 1024 + 0x220);
     if (!buf) { CloseHandle(h); return 0; }
-    int patched = 0, rawSeen = 0, parsedSeen = 0, parsedWritten = 0;
-    SIZE_T rec[48]; unsigned char recsz[48];
+    int patched = 0, parsedWritten = 0;
+    SIZE_T rec[48];
     MEMORY_BASIC_INFORMATION mbi;
     unsigned char *addr = NULL;
     while (VirtualQueryEx(h, addr, &mbi, sizeof(mbi))) {
         SIZE_T base = (SIZE_T)mbi.BaseAddress;
         SIZE_T size = mbi.RegionSize;
         addr = (unsigned char*)(base + size);
-        if (mbi.State != MEM_COMMIT) continue;
-        if (mbi.Type == MEM_PRIVATE) {
-            if (!(mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY))) continue;
-        } else if (mbi.Type == MEM_MAPPED) {
-            if (!(mbi.Protect & (PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY))) continue;
-        } else {
-            continue;
-        }
+        if (!WritableRegion(&mbi)) continue;
         BOOL known = FALSE;
         for (int k = 0; k < g_targets[ti].seenN; k++)
             if (g_targets[ti].seen[k] == base) { known = TRUE; break; }
@@ -767,10 +742,9 @@ static int ScanNewRegions(int ti) {
             SIZE_T read = 0;
             if (ReadProcessMemory(h, (BYTE*)(base + off), buf, want, &read) && read > 0) {
                 int nrec = 0;
-                patched += ScanRegion(h, buf, read, base + off, target, chunk, rec, recsz, &nrec, 48,
-                                      &rawSeen, &parsedSeen, &parsedWritten);
+                patched += ScanRegion(h, buf, read, base + off, target, chunk, rec, &nrec, 48, &parsedWritten);
                 for (int k = 0; k < nrec; k++)
-                    RecAddr(g_targets[ti].wrec, g_targets[ti].wrecsz, &g_targets[ti].wrecn, 48, rec[k], recsz[k]);
+                    RecAddr(g_targets[ti].wrec, &g_targets[ti].wrecn, 48, rec[k]);
             }
         }
     }
@@ -855,7 +829,8 @@ static BYTE *FindWowModuleBase(DWORD pid) {
 static FILE *g_pinLog = NULL;
 static void PinLog(const char *fmt, ...) {
     if (!g_pinLog) {
-        wchar_t wpath[MAX_PATH]; DWORD n = GetTempPathW(MAX_PATH, wpath);
+        wchar_t wpath[MAX_PATH];
+        GetTempPathW(MAX_PATH, wpath);
         wcscat(wpath, L"cnwow_pin.log");
         char path[MAX_PATH * 4];
         WideCharToMultiByte(CP_ACP, 0, wpath, -1, path, sizeof(path), NULL, NULL);
@@ -871,34 +846,26 @@ static void PinLog(const char *fmt, ...) {
 
 // ---- 偏移配置（exe 同目录 CN-WoW Patcher.ini） ----
 // 客户端更新后只需改 ini 里的 RVA，不用重新编译。缺失/非法值保留内置默认。
-static DWORD IniRva(const wchar_t *ini, const wchar_t *section, const wchar_t *key, DWORD def) {
+// 0 = 明确未配置（placeholder）；RVA 的 1..0xFFFF 视为写错，回退默认。
+static DWORD IniRead(const wchar_t *ini, const wchar_t *section, const wchar_t *key, DWORD def, BOOL small) {
     wchar_t buf[64] = L"";
     GetPrivateProfileStringW(section, key, L"", buf, 64, ini);
     if (!buf[0]) return def;
     wchar_t *end = NULL;
     unsigned long v = wcstoul(buf, &end, 0);
     while (end && (*end == L' ' || *end == L'\t' || *end == L'\r' || *end == L'\n')) end++;
-    // 0 = 明确未配置（placeholder）；1..0xFFFF 视为写错，回退默认
-    if (!end || *end || (v != 0 && v < 0x10000UL) || v >= 0x80000000UL) {
+    if (!end || *end || v >= 0x80000000UL || (!small && v != 0 && v < 0x10000UL)) {
         PinLog("ini ignore %ls/%ls=%ls", section, key, buf);
         return def;
     }
     return (DWORD)v;
 }
-
+static DWORD IniRva(const wchar_t *ini, const wchar_t *section, const wchar_t *key, DWORD def) {
+    return IniRead(ini, section, key, def, FALSE);
+}
 // svc_value_off 是对象内相对偏移，可以很小（如 0x120），不能套用 RVA 的最小值检查。
 static DWORD IniU32(const wchar_t *ini, const wchar_t *section, const wchar_t *key, DWORD def) {
-    wchar_t buf[64] = L"";
-    GetPrivateProfileStringW(section, key, L"", buf, 64, ini);
-    if (!buf[0]) return def;
-    wchar_t *end = NULL;
-    unsigned long v = wcstoul(buf, &end, 0);
-    while (end && (*end == L' ' || *end == L'\t' || *end == L'\r' || *end == L'\n')) end++;
-    if (!end || *end || v >= 0x80000000UL) {
-        PinLog("ini ignore %ls/%ls=%ls", section, key, buf);
-        return def;
-    }
-    return (DWORD)v;
+    return IniRead(ini, section, key, def, TRUE);
 }
 
 static void LoadOffsets(void) {
@@ -909,36 +876,22 @@ static void LoadOffsets(void) {
     if (!slash) return;
     wcscpy(slash + 1, L"CN-WoW Patcher.ini");
     if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return;
-    g_offRetail.uncensor_rva  = IniRva(path, L"retail",  L"uncensor_rva", 0);
-    g_offRetail.svc_rva       = IniRva(path, L"retail",  L"svc_rva",      0);
-    g_offRetail.region_rva    = IniRva(path, L"retail",  L"region_rva",   0);
-    g_offRetail.sig_rva       = IniRva(path, L"retail",  L"sig_rva",      0);
-    g_offRetail.svc_value_off = IniU32(path, L"retail",  L"svc_value_off", 0);
-    g_offForever.uncensor_rva  = IniRva(path, L"forever", L"uncensor_rva", 0);
-    g_offForever.svc_rva       = IniRva(path, L"forever", L"svc_rva",      0);
-    g_offForever.region_rva    = IniRva(path, L"forever", L"region_rva",   0);
-    g_offForever.sig_rva       = IniRva(path, L"forever", L"sig_rva",      0);
-    g_offForever.svc_value_off = IniU32(path, L"forever", L"svc_value_off", 0);
-    g_offClassicEra.uncensor_rva   = IniRva(path, L"classic_era",   L"uncensor_rva", 0);
-    g_offClassicEra.svc_rva        = IniRva(path, L"classic_era",   L"svc_rva",      0);
-    g_offClassicEra.region_rva     = IniRva(path, L"classic_era",   L"region_rva",   0);
-    g_offClassicEra.sig_rva        = IniRva(path, L"classic_era",   L"sig_rva",      0);
-    g_offClassicEra.svc_value_off  = IniU32(path, L"classic_era",   L"svc_value_off", 0);
-    g_offAnniversary.uncensor_rva  = IniRva(path, L"anniversary",   L"uncensor_rva", 0);
-    g_offAnniversary.svc_rva       = IniRva(path, L"anniversary",   L"svc_rva",      0);
-    g_offAnniversary.region_rva    = IniRva(path, L"anniversary",   L"region_rva",   0);
-    g_offAnniversary.sig_rva       = IniRva(path, L"anniversary",   L"sig_rva",      0);
-    g_offAnniversary.svc_value_off = IniU32(path, L"anniversary",   L"svc_value_off", 0);
-    g_offClassicTitan.uncensor_rva  = IniRva(path, L"classic_titan", L"uncensor_rva", 0);
-    g_offClassicTitan.svc_rva       = IniRva(path, L"classic_titan", L"svc_rva",      0);
-    g_offClassicTitan.region_rva    = IniRva(path, L"classic_titan", L"region_rva",   0);
-    g_offClassicTitan.sig_rva       = IniRva(path, L"classic_titan", L"sig_rva",      0);
-    g_offClassicTitan.svc_value_off = IniU32(path, L"classic_titan", L"svc_value_off", 0);
-    g_offClassic.uncensor_rva  = IniRva(path, L"classic", L"uncensor_rva", 0);
-    g_offClassic.svc_rva       = IniRva(path, L"classic", L"svc_rva",      0);
-    g_offClassic.region_rva    = IniRva(path, L"classic", L"region_rva",   0);
-    g_offClassic.sig_rva       = IniRva(path, L"classic", L"sig_rva",      0);
-    g_offClassic.svc_value_off = IniU32(path, L"classic", L"svc_value_off", 0);
+    static const struct { const wchar_t *sec; ClientOffsets *off; } sections[] = {
+        { L"retail",        &g_offRetail },
+        { L"forever",       &g_offForever },
+        { L"classic_era",   &g_offClassicEra },
+        { L"anniversary",   &g_offAnniversary },
+        { L"classic_titan", &g_offClassicTitan },
+        { L"classic",       &g_offClassic },
+    };
+    for (int i = 0; i < (int)(sizeof(sections) / sizeof(sections[0])); i++) {
+        ClientOffsets *o = sections[i].off;
+        o->uncensor_rva  = IniRva(path, sections[i].sec, L"uncensor_rva", 0);
+        o->svc_rva       = IniRva(path, sections[i].sec, L"svc_rva", 0);
+        o->region_rva    = IniRva(path, sections[i].sec, L"region_rva", 0);
+        o->sig_rva       = IniRva(path, sections[i].sec, L"sig_rva", 0);
+        o->svc_value_off = IniU32(path, sections[i].sec, L"svc_value_off", 0);
+    }
     PinLog("ini loaded retail(u=0x%lX svc=0x%lX region=0x%lX sig=0x%lX) forever(u=0x%lX svc=0x%lX region=0x%lX sig=0x%lX)",
            (unsigned long)g_offRetail.uncensor_rva, (unsigned long)g_offRetail.svc_rva,
            (unsigned long)g_offRetail.region_rva, (unsigned long)g_offRetail.sig_rva,
@@ -1361,9 +1314,8 @@ static void SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
 // 正式服只做默认值字节锁定（v1.11 行为）：注册代码在 +759ms 把默认值写成 1，
 // StartupService 随即读走。反汇编证实存 1（0x3138C9）与读走（0x312F2C）之间
 // 只隔几条调用，且服务对象出生后客户端很快就把材质状态烘焙进去（事后改值
-// 来不及，实测会缺件）。观察式策略：微秒级轮询默认值字节，发现游戏写入 1
-// 的瞬间立刻压回 0 并保持 3ms，平时只读不写——CPU 和跨进程写入量都很低，
-// 多开不拖慢客户端。不压 region（用户明确要求）。
+// 来不及，实测会缺件）。观察式轮询抢不进 1~2µs 的存-读窗口，改为单线程
+// 持续盲写覆盖。不压 region。
 #define PIN_WRITERS 2
 
 // 直写 ntdll：WriteProcessMemory 的 kernel32 包装带参数检查，热路径上省一点
@@ -1714,7 +1666,6 @@ static BOOL PinOnce(DWORD pid) {
     // 按 pid + 进程启动时间去重：pid 复用时新进程仍会被重新锁定
     ULONGLONG st = GetProcStartTime(pid);
     if (!st) return FALSE;  // 拿不到启动时间（刚退出/权限不足）：下一轮再看，避免 0 与有效值不匹配导致重复 pin
-    ULONGLONG now = GetTickCount64();
     EnterCriticalSection(&g_pinCS);
     for (int i = 0; i < g_pinN; i++) {
         if (g_pinPids[i].pid == pid && g_pinPids[i].start == st) { LeaveCriticalSection(&g_pinCS); return FALSE; }
@@ -1725,7 +1676,7 @@ static BOOL PinOnce(DWORD pid) {
         LeaveCriticalSection(&g_pinCS);
         return FALSE;
     }
-    g_pinPids[g_pinN].pid = pid; g_pinPids[g_pinN].start = st; g_pinPids[g_pinN].added = now; g_pinN++;
+    g_pinPids[g_pinN].pid = pid; g_pinPids[g_pinN].start = st; g_pinN++;
     LeaveCriticalSection(&g_pinCS);
     HANDLE t = CreateThread(NULL, 0, UncensorPinThread, (LPVOID)(ULONG_PTR)pid, 0, NULL);
     if (t) CloseHandle(t);
@@ -1766,6 +1717,22 @@ static void ExpirePending(void) {
         if (now - g_pending[i].time < 60000) g_pending[w++] = g_pending[i];
     }
     g_pendingN = w;
+}
+// 初始化/重置一个扫描目标（新进程或 pid 复用）。quiet = 非国服门户。
+static void ResetTarget(int slot, DWORD pid, ULONGLONG st) {
+    int pendingTarget;
+    g_targets[slot].pid = pid;
+    g_targets[slot].startTime = st;
+    g_targets[slot].target = TakePendingTarget(pid, &pendingTarget) ? pendingTarget : TargetForProcess(st);
+    g_targets[slot].lastScan = 0;
+    g_targets[slot].parsedDone = FALSE;
+    g_targets[slot].wrecn = 0;
+    g_targets[slot].seenN = 0;
+    g_targets[slot].fastAt = 0;
+    wchar_t pp[1024], po[32] = L"";
+    g_targets[slot].quiet = GetProcessPath(pid, pp, 1024) &&
+        ReadWtfPortal(pp, po, 32) && _wcsicmp(po, L"CN") != 0;
+    if (g_targets[slot].quiet) PinLog("locale quiet portal=%ls pid=%lu", po, (unsigned long)pid);
 }
 static void PatchAll(void) {
     EnterCriticalSection(&g_patchCS);
@@ -1861,40 +1828,12 @@ static void PatchAll(void) {
                 // pid 被新进程复用时清掉旧的 done 记录，否则新进程会被误跳过
                 for (int d = 0; d < g_doneN; d++) if (g_done[d] == pids[i]) { g_done[d] = g_done[--g_doneN]; break; }
                 LogMsg(L"检测到游戏进程 (pid %lu)", (unsigned long)pids[i]);
-                g_targets[g_targetCount].pid = pids[i];
-                g_targets[g_targetCount].startTime = st;
-                int pendingTarget;
-                g_targets[g_targetCount].target = TakePendingTarget(pids[i], &pendingTarget) ? pendingTarget : TargetForProcess(st);
-                g_targets[g_targetCount].lastScan = 0;
-                g_targets[g_targetCount].parsedDone = FALSE;
-                g_targets[g_targetCount].nrec = 0;
-                g_targets[g_targetCount].wrecn = 0;
-                g_targets[g_targetCount].seenN = 0;
-                g_targets[g_targetCount].fastAt = 0;
-                {
-                    wchar_t pp[1024], po[32] = L"";
-                    g_targets[g_targetCount].quiet = GetProcessPath(pids[i], pp, 1024) &&
-                        ReadWtfPortal(pp, po, 32) && _wcsicmp(po, L"CN") != 0;
-                    if (g_targets[g_targetCount].quiet) PinLog("locale quiet portal=%ls pid=%lu", po, (unsigned long)pids[i]);
-                }
+                ResetTarget(g_targetCount, pids[i], st);
                 g_targetCount++;
                 PinOnce(pids[i]);
             }
         } else if (g_targets[j].startTime != st) {
-            g_targets[j].startTime = st;
-            int pendingTarget;
-            g_targets[j].target = TakePendingTarget(pids[i], &pendingTarget) ? pendingTarget : TargetForProcess(st);
-            g_targets[j].lastScan = 0;
-            g_targets[j].parsedDone = FALSE;
-            g_targets[j].nrec = 0;
-            g_targets[j].wrecn = 0;
-            g_targets[j].seenN = 0;
-            g_targets[j].fastAt = 0;
-            {
-                wchar_t pp[1024], po[32] = L"";
-                g_targets[j].quiet = GetProcessPath(pids[i], pp, 1024) &&
-                    ReadWtfPortal(pp, po, 32) && _wcsicmp(po, L"CN") != 0;
-            }
+            ResetTarget(j, pids[i], st);
             PinOnce(pids[i]);
             for (int d = 0; d < g_doneN; d++) if (g_done[d] == pids[i]) { g_done[d] = g_done[--g_doneN]; break; }
         }
@@ -2147,6 +2086,16 @@ static void UpdateUI(void) {
 }
 
 static void OpenLogWindow(void);
+// 追加一个按键并维护序列前缀；凑满目标序列返回 TRUE（ci = 不区分大小写）。
+static BOOL FeedKey(wchar_t *buf, int *len, const wchar_t *want, wchar_t ch, BOOL ci) {
+    int n = (int)wcslen(want);
+    buf[(*len)++] = ch;
+    if (*len > n) { memmove(buf, buf + 1, (size_t)n * sizeof(wchar_t)); *len = n; }
+    int match = ci ? _wcsnicmp(buf, want, *len) : wcsncmp(buf, want, *len);
+    if (match != 0) *len = 0;
+    if (*len == n && (ci ? _wcsicmp(buf, want) : wcscmp(buf, want)) == 0) { *len = 0; return TRUE; }
+    return FALSE;
+}
 static void HandleKey(const wchar_t *k) {
     if (g_logOpen) return;
     static const wchar_t *KEY_WANT = L"uuddlrlrba";
@@ -2154,36 +2103,25 @@ static void HandleKey(const wchar_t *k) {
     BOOL isDir = (_wcsicmp(k, L"up") == 0 || _wcsicmp(k, L"down") == 0 ||
                   _wcsicmp(k, L"left") == 0 || _wcsicmp(k, L"right") == 0);
     if (isDir) {
-        g_keyBuf[g_keyBufLen++] = k[0];
-        if (g_keyBufLen > 10) { memmove(g_keyBuf, g_keyBuf + 1, 10 * sizeof(wchar_t)); g_keyBufLen = 10; }
-
-        if (wcsncmp(g_keyBuf, KEY_WANT, g_keyBufLen) != 0) g_keyBufLen = 0;
-        if (g_keyBufLen == 10 && wcsncmp(g_keyBuf, KEY_WANT, 10) == 0) {
-            g_keyBufLen = 0; g_wordBufLen = 0;
+        if (FeedKey(g_keyBuf, &g_keyBufLen, KEY_WANT, k[0], FALSE)) {
+            g_wordBufLen = 0;
             OpenLogWindow();
         }
         g_wordBufLen = 0;
-    } else {
-        if (k[0] == L'b' || k[0] == L'a') {
-            g_keyBuf[g_keyBufLen++] = k[0];
-            if (g_keyBufLen > 10) { memmove(g_keyBuf, g_keyBuf + 1, 10 * sizeof(wchar_t)); g_keyBufLen = 10; }
-            if (wcsncmp(g_keyBuf, KEY_WANT, g_keyBufLen) != 0) g_keyBufLen = 0;
-            if (g_keyBufLen == 10 && wcsncmp(g_keyBuf, KEY_WANT, 10) == 0) {
-                g_keyBufLen = 0; g_wordBufLen = 0;
-                OpenLogWindow();
-                return;
-            }
-        } else {
-            g_keyBufLen = 0;
-        }
-        g_wordBuf[g_wordBufLen++] = k[0];
-        if (g_wordBufLen > 13) { memmove(g_wordBuf, g_wordBuf + 1, 13 * sizeof(wchar_t)); g_wordBufLen = 13; }
-
-        if (_wcsnicmp(g_wordBuf, WORD_WANT, g_wordBufLen) != 0) g_wordBufLen = 0;
-        if (g_wordBufLen == 13 && _wcsicmp(g_wordBuf, WORD_WANT) == 0) {
-            g_keyBufLen = 0; g_wordBufLen = 0;
+        return;
+    }
+    if (k[0] == L'b' || k[0] == L'a') {
+        if (FeedKey(g_keyBuf, &g_keyBufLen, KEY_WANT, k[0], FALSE)) {
+            g_wordBufLen = 0;
             OpenLogWindow();
+            return;
         }
+    } else {
+        g_keyBufLen = 0;
+    }
+    if (FeedKey(g_wordBuf, &g_wordBufLen, WORD_WANT, k[0], TRUE)) {
+        g_keyBufLen = 0;
+        OpenLogWindow();
     }
 }
 
@@ -2201,24 +2139,22 @@ static wchar_t *BuildLogText(void) {
     LeaveCriticalSection(&g_logCS);
     return all;
 }
+// 深色标题栏（Win10 1809+ 的 DWMWA_USE_IMMERSIVE_DARK_MODE）。
+static void SetDarkTitle(HWND hwnd) {
+    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    if (!dwm) return;
+    HRESULT (WINAPI *dwa)(HWND, DWORD, const void*, DWORD) =
+        (HRESULT(WINAPI*)(HWND,DWORD,const void*,DWORD))(void*)GetProcAddress(dwm, "DwmSetWindowAttribute");
+    if (dwa) { int pref = 2; dwa(hwnd, 33, &pref, sizeof(pref)); }
+    FreeLibrary(dwm);
+}
 static void OpenLogWindow(void) {
     if (g_logOpen) return;
     g_logOpen = TRUE;
     g_hwndLog = CreateWindowExW(0, L"CNWoWPatcherLog", L"CN-WoW Patcher · Log",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 675, 525, NULL, NULL, GetModuleHandleW(NULL), NULL);
-    {
-        HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
-        if (dwm) {
-            HRESULT (WINAPI *dwa)(HWND, DWORD, const void*, DWORD) =
-                (HRESULT(WINAPI*)(HWND,DWORD,const void*,DWORD))(void*)GetProcAddress(dwm, "DwmSetWindowAttribute");
-            if (dwa) {
-                int pref = 2;
-                dwa(g_hwndLog, 33, &pref, sizeof(pref));
-            }
-            FreeLibrary(dwm);
-        }
-    }
+    SetDarkTitle(g_hwndLog);
     RECT cr; GetClientRect(g_hwndLog, &cr);
     g_logEdit = CreateWindowExW(0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL,
@@ -2582,9 +2518,6 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         UpdateUI();
         return 0;
-    case WM_PATCH_DONE:
-        UpdateUI();
-        return 0;
     case WM_COMMAND:
         if (LOWORD(wp) == IDC_START_BTN) {
             LaunchClient(g_launchTarget);
@@ -2729,18 +2662,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 720, 400, NULL, NULL, hInst, NULL);
     if (!hwnd) return 0;
-    {
-        HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
-        if (dwm) {
-            HRESULT (WINAPI *dwa)(HWND, DWORD, const void*, DWORD) =
-                (HRESULT(WINAPI*)(HWND,DWORD,const void*,DWORD))(void*)GetProcAddress(dwm, "DwmSetWindowAttribute");
-            if (dwa) {
-                int pref = 2;
-                dwa(hwnd, 33, &pref, sizeof(pref));
-            }
-            FreeLibrary(dwm);
-        }
-    }
+    SetDarkTitle(hwnd);
     ShowWindow(hwnd, SW_SHOW);
 
     {

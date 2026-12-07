@@ -7,9 +7,9 @@ import threading
 import time
 import subprocess
 import os
-import re
 import random
 import string
+import struct
 import tkinter as tk
 from tkinter import messagebox
 import pystray
@@ -26,13 +26,13 @@ k32.VirtualQueryEx.restype = ctypes.c_size_t
 k32.ReadProcessMemory.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
 k32.ReadProcessMemory.restype = wt.BOOL
 k32.WriteProcessMemory.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
-k32.VirtualAllocEx.restype = ctypes.c_void_p
-k32.VirtualAllocEx.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wt.DWORD, wt.DWORD]
 k32.WriteProcessMemory.restype = wt.BOOL
 k32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.c_void_p]
 k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.c_void_p]
 k32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, ctypes.c_wchar_p, ctypes.POINTER(wt.DWORD)]
 k32.QueryFullProcessImageNameW.restype = wt.BOOL
+k32.K32EnumProcesses.argtypes = [ctypes.POINTER(wt.DWORD), wt.DWORD, ctypes.POINTER(wt.DWORD)]
+k32.K32EnumProcesses.restype = wt.BOOL
 
 class FILETIME(ctypes.Structure):
     _fields_ = [("dwLowDateTime", wt.DWORD), ("dwHighDateTime", wt.DWORD)]
@@ -64,7 +64,7 @@ GRAY = "#5c6470"
 GOLD = "#ffd700"
 FONT = "Microsoft YaHei UI"
 _FONT_PATH = os.path.join(os.environ["WINDIR"], "Fonts", "segoeuib.ttf")
-APP_VER = "v1.21.0"
+APP_VER = "v1.22.0"
 APP_AUTHOR = "Adavak"
 RAW_CDE = b"\x06\x00\x00\x00\x06\x00\x00\x00\x09\x00\x00\x00\x01\x00\x00\x00\x10\x00\x00\x00\x01\x00\x00\x00"
 PAIR_6 = b"\x06\x00\x00\x00"
@@ -92,7 +92,7 @@ class PROCESSENTRY32(ctypes.Structure):
 def find_processes(names):
     pids = []
     snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
-    if snap in (0, -1):
+    if not snap or snap == ctypes.c_void_p(-1).value:
         return pids
     pe = PROCESSENTRY32()
     pe.dwSize = ctypes.sizeof(PROCESSENTRY32)
@@ -180,20 +180,17 @@ def _scan_siblings(known_path, product, exe="Wow.exe"):
         pass
     return None
 
-def detect_wow_path(no_fallback=False):
+def _find_running_path(kind):
     for pid in find_processes(WOW_EXE_NAMES):
-        h = k32.OpenProcess(PROCESS_QUERY_INFORMATION, False, pid)
-        if not h:
-            continue
-        try:
-            buf = ctypes.create_unicode_buffer(1024)
-            size = wt.DWORD(1024)
-            if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
-                p = buf.value
-                if client_kind(p) == "retail" and os.path.isfile(p):
-                    return p
-        finally:
-            k32.CloseHandle(h)
+        p = get_process_path(pid)
+        if p and client_kind(p) == kind and os.path.isfile(p):
+            return p
+    return None
+
+def detect_wow_path(no_fallback=False):
+    p = _find_running_path("retail")
+    if p:
+        return p
     p = _scan_installed_keys("_retail_")
     if p:
         return p
@@ -204,19 +201,9 @@ def detect_wow_path(no_fallback=False):
     return None
 
 def detect_wow_path_forever(no_fallback=False):
-    for pid in find_processes(WOW_EXE_NAMES):
-        h = k32.OpenProcess(PROCESS_QUERY_INFORMATION, False, pid)
-        if not h:
-            continue
-        try:
-            buf = ctypes.create_unicode_buffer(1024)
-            size = wt.DWORD(1024)
-            if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
-                p = buf.value
-                if client_kind(p) == "forever" and os.path.isfile(p):
-                    return p
-        finally:
-            k32.CloseHandle(h)
+    p = _find_running_path("forever")
+    if p:
+        return p
     p = _scan_installed_keys("_forever_")
     if p:
         return p
@@ -288,10 +275,11 @@ def scan_region(h, base, size, target):
                     continue
                 if i + len(tail) > len(data):
                     continue
-                val = ctypes.c_uint32(target)
-                bw = ctypes.c_size_t(0)
-                if k32.WriteProcessMemory(h, ctypes.c_void_p(base + off + i - 4), ctypes.byref(val), 4, ctypes.byref(bw)):
-                    patched += 1
+                if int.from_bytes(data[i - 4:i], "little") != target:
+                    val = ctypes.c_uint32(target)
+                    bw = ctypes.c_size_t(0)
+                    if k32.WriteProcessMemory(h, ctypes.c_void_p(base + off + i - 4), ctypes.byref(val), 4, ctypes.byref(bw)):
+                        patched += 1
             # Parsed common_data map entry for record 6: key 6 followed by the
             # 0xFFFFFFFE sentinel, with the Locale Cfg pairs (6,5) and (8,4)
             # nearby. Patch only the value.
@@ -309,10 +297,11 @@ def scan_region(h, base, size, target):
                 win = data[max(0, j - 0x100):min(len(data), j + 0x100)]
                 if PAIR_65 not in win or PAIR_84 not in win:
                     continue
-                val = ctypes.c_uint32(target)
-                bw = ctypes.c_size_t(0)
-                if k32.WriteProcessMemory(h, ctypes.c_void_p(base + off + j + 4), ctypes.byref(val), 4, ctypes.byref(bw)):
-                    patched += 1
+                if int.from_bytes(data[j + 4:j + 8], "little") != target:
+                    val = ctypes.c_uint32(target)
+                    bw = ctypes.c_size_t(0)
+                    if k32.WriteProcessMemory(h, ctypes.c_void_p(base + off + j + 4), ctypes.byref(val), 4, ctypes.byref(bw)):
+                        patched += 1
         off += chunk
     return patched
 
@@ -379,7 +368,8 @@ def client_kind(path):
 
 def offsets_ready(off):
     return bool(off and off.get("uncensor_rva") and off.get("svc_rva")
-                and off.get("region_rva") and off.get("sig_rva"))
+                and off.get("region_rva") and off.get("sig_rva")
+                and off.get("svc_value_off"))
 
 def load_offsets():
     import configparser
@@ -398,8 +388,12 @@ def load_offsets():
                 v = int(cp.get(sec, key).strip(), 0)
             except Exception:
                 continue
-            if v == 0 or 0x10000 <= v < 0x80000000:
-                offs[sec][key] = v
+            if v >= 0x80000000:
+                continue
+            # svc_value_off 是对象内偏移，可以很小；RVA 的 1..0xFFFF 视为写错
+            if key != "svc_value_off" and v != 0 and v < 0x10000:
+                continue
+            offs[sec][key] = v
     return offs
 
 OFFSETS = load_offsets()
@@ -416,22 +410,6 @@ CLIENT_META = {
     "classic_era":   {"dir": "_classic_era_",   "exe": "WowClassic.exe", "label": "经典旧世",   "product": "wow_classic_era"},
 }
 CLIENT_ALWAYS = ("retail", "forever")
-
-def detect_client_path(kind):
-    meta = CLIENT_META.get(kind)
-    if not meta:
-        return None
-    for pid in find_processes(WOW_EXE_NAMES):
-        path = get_process_path(pid)
-        if path and client_kind(path) == kind and os.path.isfile(path):
-            return path
-    p = _scan_installed_keys(meta["dir"], meta["exe"])
-    if p:
-        return p
-    base = detect_wow_path(True) or detect_wow_path_forever(True)
-    if base:
-        return _scan_siblings(base, meta["dir"], meta["exe"])
-    return None
 
 def proc_age(pid):
     ct = get_proc_start_time(pid)
@@ -506,7 +484,7 @@ def svc_normalize(h, base, off):
     if not svc_rva:
         return
     sp = rpm(h, base + svc_rva, 8)
-    if not sp:
+    if not sp or len(sp) != 8:
         return
     svc = struct.unpack("<Q", sp)[0]
     if not svc:
@@ -517,7 +495,7 @@ def svc_normalize(h, base, off):
     zero = 0
     for slot in (0x08, 0x50, 0x118, 0x160):
         q = rpm(h, svc + slot, 8)
-        if not q:
+        if not q or len(q) != 8:
             continue
         p = struct.unpack("<Q", q)[0]
         if p and rpm(h, p, 1) == b"1":
@@ -649,7 +627,7 @@ def uncensor_pin(pid, log):
     log("反和谐: overrideArchive 默认值已锁定 (pid %d, %d 次, rva 0x%X)" % (pid, n, rva))
 
 def find_battlenet_path():
-    for pid in find_processes(("battle.net.exe", "battle.net")):
+    for pid in find_processes(BATTLE_NET_NAMES):
         p = get_process_path(pid)
         if p and os.path.isfile(p):
             return p
@@ -660,8 +638,6 @@ def find_battlenet_path():
 
 def _enum_new_wow(seen):
     # 轻量新进程检测：K32EnumProcesses 只取 pid 数组，只对首次出现的 pid 查路径
-    k32.K32EnumProcesses.argtypes = [ctypes.POINTER(wt.DWORD), wt.DWORD,
-                                     ctypes.POINTER(wt.DWORD)]
     arr = (wt.DWORD * 1024)()
     need = wt.DWORD(0)
     if not k32.K32EnumProcesses(arr, ctypes.sizeof(arr), ctypes.byref(need)):
@@ -702,13 +678,7 @@ class App:
         self.log_data = []
         self.key_buf = []
         self.word_buf = []
-        self.patched_pids = set()
-        self.patch_deadline = {}
-        self.scan_deadline = {}
-        self.proc_start = {}
-        self.client_cache = {}
-        self.locale_cache = {}
-        self.patch_expired = set()
+        self._reset_scan_state()
         self.other_running = False
         self._probe_time = 0.0
         self._probe_bnet = False
@@ -748,6 +718,7 @@ class App:
                  bg=BG, fg=TEXT, anchor="w").place(x=60, y=201, width=600, height=30)
 
         self.chaos_fixed = 0
+        self.chaos_on = False  # 纯 Python 镜像：后台线程不碰 Tk 变量
         self.chaos_var = tk.BooleanVar(value=False)
         self.chaos_cb = tk.Checkbutton(root, text="混乱模式", variable=self.chaos_var,
                                        command=self.on_chaos_toggle,
@@ -812,23 +783,28 @@ class App:
         self.tray_icon.stop()
         self.root.after(0, self.root.destroy)
 
-    def launch_game(self):
-        path = detect_wow_path()
+    def _launch_via_bnet(self, path, product, label, missing):
+        # 战网 --exec 带登录会话；战网不可用时回退直启 exe
         if not path or not os.path.isfile(path):
-            messagebox.showwarning("错误", "找不到游戏，请先启动一次游戏。\n（未检测到运行中的游戏进程，注册表也无安装记录）")
+            messagebox.showwarning("错误", missing)
             return
         try:
             target = self.target_for_mode()
             bn = find_battlenet_path()
             if bn:
-                subprocess.Popen([bn, "--exec=launch WoW"])
-                self.append_log("已通过战网启动正式服")
+                subprocess.Popen([bn, "--exec=launch %s" % product])
+                self.append_log("已通过战网启动" + label)
             else:
                 proc = subprocess.Popen([path], cwd=os.path.dirname(path))
                 self.pending_targets[proc.pid] = (target, time.time())
-                self.append_log("启动正式服: %s" % path)
+                self.append_log("启动%s: %s" % (label, path))
         except Exception as e:
             messagebox.showerror("错误", "启动失败: " + str(e))
+
+    def launch_game(self):
+        self._launch_via_bnet(
+            detect_wow_path(), "WoW", "正式服",
+            "找不到游戏，请先启动一次游戏。\n（未检测到运行中的游戏进程，注册表也无安装记录）")
 
     def show_launch_menu(self, event):
         m = tk.Menu(self.root, tearoff=0)
@@ -866,68 +842,49 @@ class App:
         elif self.launch_target == "forever":
             self.launch_game_forever()
         else:
-            self.launch_client(self.launch_target)
+            self.launch_client()
 
-    def launch_client(self, kind):
-        meta = CLIENT_META[kind]
+    def launch_client(self):
         # 经典系共用 WoWC 启动名，它只切家族不启动具体版本，必须走战网界面
         self.append_log("请从战网启动（版本在战网启动器里选择）")
         messagebox.showinfo("提示", "请从战网启动。\n\n具体版本在战网启动器里选择后，点「进入游戏」。")
 
     def launch_game_forever(self):
-        path = detect_wow_path_forever()
-        if not path or not os.path.isfile(path):
-            messagebox.showwarning("错误", "找不到无限服，请先启动一次游戏。")
-            return
-        try:
-            target = self.target_for_mode()
-            # 战网启动名 WoWF（实测），带登录会话；战网不可用时回退直启
-            bn = find_battlenet_path()
-            if bn:
-                subprocess.Popen([bn, "--exec=launch WoWF"])
-                self.append_log("已通过战网启动无限服")
-            else:
-                proc = subprocess.Popen([path], cwd=os.path.dirname(path))
-                self.pending_targets[proc.pid] = (target, time.time())
-                self.append_log("启动无限服: %s" % path)
-        except Exception as e:
-            messagebox.showerror("错误", "启动失败: " + str(e))
+        self._launch_via_bnet(detect_wow_path_forever(), "WoWF", "无限服",
+                              "找不到无限服，请先启动一次游戏。")
+
+    @staticmethod
+    def _feed_key(buf, ch, target):
+        buf.append(ch)
+        if len(buf) > len(target):
+            buf.pop(0)
+        if tuple(buf) != tuple(target[:len(buf)]):
+            buf.clear()
+        if tuple(buf) == tuple(target):
+            buf.clear()
+            return True
+        return False
 
     def on_key(self, k):
         if self.log_open:
             return
         k = k.lower()
         if k in ("up", "down", "left", "right"):
-            self.key_buf.append(k)
-            if len(self.key_buf) > 10:
-                self.key_buf.pop(0)
-            if "".join(self.key_buf) != KEY_SEQ[:len(self.key_buf)]:
-                self.key_buf = []
-            if tuple(self.key_buf) == KEY_SEQ:
-                self.key_buf, self.word_buf = [], []
+            if self._feed_key(self.key_buf, k, KEY_SEQ):
+                self.word_buf = []
                 self.open_log_mode()
             self.word_buf = []
-        else:
-            if k in ("a", "b"):
-                self.key_buf.append(k)
-                if len(self.key_buf) > 10:
-                    self.key_buf.pop(0)
-                if "".join(self.key_buf) != KEY_SEQ[:len(self.key_buf)]:
-                    self.key_buf = []
-                if tuple(self.key_buf) == KEY_SEQ:
-                    self.key_buf, self.word_buf = [], []
-                    self.open_log_mode()
-                    return
-            else:
-                self.key_buf = []
-            self.word_buf.append(k)
-            if len(self.word_buf) > 13:
-                self.word_buf.pop(0)
-            if "".join(self.word_buf) != WORD_WANT[:len(self.word_buf)]:
+            return
+        if k in ("a", "b"):
+            if self._feed_key(self.key_buf, k, KEY_SEQ):
                 self.word_buf = []
-            if "".join(self.word_buf) == WORD_WANT:
-                self.key_buf, self.word_buf = [], []
                 self.open_log_mode()
+                return
+        else:
+            self.key_buf = []
+        if self._feed_key(self.word_buf, k, WORD_WANT):
+            self.key_buf = []
+            self.open_log_mode()
 
     def open_log_mode(self):
         self.log_open = True
@@ -944,6 +901,7 @@ class App:
         self.log_open = False
         self.log_win.destroy()
         self.log_win = None
+        self.log_text = None
 
     def append_log(self, msg):
         ts = time.strftime("%H:%M:%S")
@@ -951,11 +909,20 @@ class App:
         if len(self.log_data) > 200:
             self.log_data.pop(0)
         if self.log_open and self.log_text:
-            self.log_text.config(state="normal")
-            self.log_text.delete("1.0", "end")
-            self.log_text.insert("end", "\n".join(self.log_data))
-            self.log_text.see("end")
-            self.log_text.config(state="disabled")
+            # 后台线程只追加数据，界面刷新交给主线程
+            if threading.current_thread() is threading.main_thread():
+                self._refresh_log_text()
+            else:
+                self.root.after(0, self._refresh_log_text)
+
+    def _refresh_log_text(self):
+        if not (self.log_open and self.log_text):
+            return
+        self.log_text.config(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.insert("end", "\n".join(self.log_data))
+        self.log_text.see("end")
+        self.log_text.config(state="disabled")
 
     def record_mode(self):
         t = time.time_ns() // 100 + 116444736000000000
@@ -971,7 +938,7 @@ class App:
         return random.randint(0, 11)
 
     def target_for_mode(self):
-        return self.target_for_mode_state(self.chaos_var.get(), self.chaos_fixed)
+        return self.target_for_mode_state(self.chaos_on, self.chaos_fixed)
 
     def update_chaos_label(self):
         if self.chaos_var.get() and self.chaos_fixed:
@@ -980,11 +947,13 @@ class App:
             self.chaos_cb.config(text="混乱模式")
 
     def on_chaos_toggle(self):
+        self.chaos_on = self.chaos_var.get()
         self.update_chaos_label()
         self.record_mode()
 
     def apply_chaos_selection(self, version):
         self.chaos_fixed = version
+        self.chaos_on = True
         self.chaos_var.set(True)
         self.update_chaos_label()
         self.record_mode()
@@ -1165,17 +1134,23 @@ class App:
                 self.append_log("游戏进程已退出")
             self.last_pids = set()
             self.targets = {}
-            self.patched_pids = set()
-            self.patch_deadline = {}
-            self.scan_deadline = {}
-            self.proc_start = {}
-            self.client_cache = {}
-            self.locale_cache = {}
-            self.patch_expired = set()
+            self._reset_scan_state()
+
+    def _reset_scan_state(self):
+        self.patched_pids = set()
+        self.patch_deadline = {}
+        self.scan_deadline = {}
+        self.proc_start = {}
+        self.client_cache = {}
+        self.locale_cache = {}
+        self.patch_expired = set()
 
     def _start_pin(self, pid):
         def run():
-            uncensor_pin(pid, lambda m: self.root.after(0, self.append_log, m))
+            try:
+                uncensor_pin(pid, lambda m: self.root.after(0, self.append_log, m))
+            except Exception as e:
+                self.root.after(0, self.append_log, "pid %d: 反和谐异常: %s" % (pid, e))
         threading.Thread(target=run, daemon=True).start()
 
     def _uncensor_watch(self):

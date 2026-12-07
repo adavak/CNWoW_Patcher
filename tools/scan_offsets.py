@@ -12,6 +12,7 @@ Read-only on the game process; --write only edits CN-WoW Patcher.ini.
 Detection:
   - overrideArchive string -> registration function -> sete bl + store bl
   - svc pointer = uncensor byte - 0xB8 (same CVar block layout in 12.1.7/wowf)
+  - svc_value_off: offset inside the service object of the 1.0/1/1 value fields
   - region: tiny getter returning 5 (CN) that has direct callers
 """
 import argparse
@@ -21,7 +22,6 @@ import hashlib
 import os
 import re
 import struct
-import sys
 
 import pefile
 
@@ -34,10 +34,14 @@ k32.ReadProcessMemory.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
 k32.CloseHandle.argtypes = [wt.HANDLE]
 k32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR,
                                            ctypes.POINTER(wt.DWORD)]
+k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+ntdll.NtQueryInformationProcess.argtypes = [wt.HANDLE, wt.UINT, ctypes.c_void_p,
+                                            wt.ULONG, ctypes.POINTER(wt.ULONG)]
+ntdll.NtQueryInformationProcess.restype = wt.LONG
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_VM_READ = 0x0010
-PROCESS_VM_OPERATION = 0x0008
 TH32CS_SNAPPROCESS = 0x00000002
 
 
@@ -65,9 +69,6 @@ def rpm(h, addr, size):
 
 
 def find_module_base(h):
-    ntdll.NtQueryInformationProcess.argtypes = [wt.HANDLE, wt.UINT, ctypes.c_void_p,
-                                                wt.ULONG, ctypes.POINTER(wt.ULONG)]
-    ntdll.NtQueryInformationProcess.restype = wt.LONG
     pbi = PBI()
     if ntdll.NtQueryInformationProcess(h, 0, ctypes.byref(pbi), ctypes.sizeof(pbi), None) != 0:
         return None
@@ -79,7 +80,7 @@ def find_module_base(h):
 
 def list_processes():
     snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-    if snap in (0, ctypes.c_void_p(-1).value):
+    if not snap or snap == ctypes.c_void_p(-1).value:
         return []
     pe = PROCESSENTRY32W()
     pe.dwSize = ctypes.sizeof(pe)
@@ -178,12 +179,10 @@ def scan_offsets(exe_path, pid=None):
         # 1) find "overrideArchive\0" in read-only data sections
         needle = b"overrideArchive\x00"
         str_rva = None
-        data_blobs = {}
         for name, (va, size) in secs.items():
             if name not in (".rdata", ".data", ".rodata"):
                 continue
             blob = read_section(h, base, va, size)
-            data_blobs[name] = blob
             pos = blob.find(needle)
             if pos >= 0:
                 str_rva = va + pos
@@ -215,7 +214,7 @@ def scan_offsets(exe_path, pid=None):
             while sig_off >= 0:
                 after = win[sig_off: sig_off + 0x200]
                 j = after.find(b"\x88\x1d")
-                if j >= 0:
+                if 0 <= j <= len(after) - 6:
                     ins = ref + sig_off + j
                     disp = struct.unpack_from("<i", after, j + 2)[0]
                     sig_rva = ref + sig_off
@@ -227,8 +226,21 @@ def scan_offsets(exe_path, pid=None):
         if not sig_rva:
             raise SystemExit("registration signature (sete bl + store) not found")
 
-        # 3) svc pointer: same CVar block, 0xB8 before the default byte
+        # 3) svc pointer: same CVar block, 0xB8 before the default byte.
+        #    The service object holds the overrideArchive name at +0x88 and the
+        #    1.0/1/1 value trio right after it; svc_value_off is that offset.
         svc_rva = uncensor_rva - 0xB8
+        svc_value_off = 0
+        raw = rpm(h, base + svc_rva, 8)
+        svc_ptr = int.from_bytes(raw, "little") if raw and len(raw) == 8 else 0
+        if svc_ptr:
+            obj = rpm(h, svc_ptr, 0x400)
+            name_pos = obj.find(b"overrideArchive") if obj else -1
+            if name_pos >= 0:
+                for k in range(name_pos, len(obj) - 12 + 1):
+                    if struct.unpack_from("<III", obj, k) == (0x3F800000, 1, 1):
+                        svc_value_off = k
+                        break
 
         # 4) region getter: tiny "mov eax,[rip]; ret" returning 5 (CN), with callers
         call_targets = {}
@@ -259,8 +271,8 @@ def scan_offsets(exe_path, pid=None):
             "pid": pid, "base": base,
             "str_rva": str_rva, "refs": refs,
             "sig_rva": sig_rva, "uncensor_rva": uncensor_rva,
-            "svc_rva": svc_rva, "region_rva": region_rva,
-            "region_cands": region_cands,
+            "svc_rva": svc_rva, "svc_value_off": svc_value_off,
+            "region_rva": region_rva, "region_cands": region_cands,
         }
     finally:
         k32.CloseHandle(h)
@@ -293,26 +305,37 @@ def write_ini(path, section, values, version, sha):
     lines = text.splitlines(keepends=True)
     cur = None
     found = False
+    seen_svc = False
     out = []
+    eol_default = "\r\n" if b"\r\n" in raw else "\n"
     keys = {"uncensor_rva": "0x%X", "svc_rva": "0x%X",
-            "region_rva": "0x%X", "sig_rva": "0x%X"}
+            "region_rva": "0x%X", "sig_rva": "0x%X",
+            "svc_value_off": "0x%X"}
     for line in lines:
         s = line.strip()
         eol = "\r\n" if line.endswith("\r\n") else "\n"
         m = re.match(r"^\[(.+?)\]$", s)
         if m:
+            # 旧 ini 没有 svc_value_off 行时，在节末尾补上
+            if cur == section and not seen_svc:
+                out.append(f"svc_value_off = {keys['svc_value_off'] % values['svc_value_off']}{eol_default}")
+                seen_svc = True
             cur = m.group(1)
         if cur == section:
             found = True
-            m2 = re.match(r"^(\s*)(uncensor_rva|svc_rva|region_rva|sig_rva)(\s*=\s*)(\S+)", line)
+            m2 = re.match(r"^(\s*)(uncensor_rva|svc_rva|region_rva|sig_rva|svc_value_off)(\s*=\s*)(\S+)", line)
             if m2:
                 key = m2.group(2)
+                if key == "svc_value_off":
+                    seen_svc = True
                 line = f"{m2.group(1)}{key}{m2.group(3)}{keys[key] % values[key]}{eol}"
             elif re.match(r"^\s*;\s*version\s*=", line):
                 line = f"; version = {version}{eol}"
             elif re.match(r"^\s*;\s*sha256\s*=", line):
                 line = f"; sha256  = {sha}{eol}"
         out.append(line)
+    if cur == section and not seen_svc:
+        out.append(f"svc_value_off = {keys['svc_value_off'] % values['svc_value_off']}{eol_default}")
     if not found:
         raise SystemExit(f"section [{section}] not found in {path}")
     open(path, "wb").write("".join(out).encode(enc))
@@ -373,6 +396,7 @@ def main():
     print(f"sig_rva      = 0x{r['sig_rva']:X}")
     print(f"uncensor_rva = 0x{r['uncensor_rva']:X}")
     print(f"svc_rva      = 0x{r['svc_rva']:X}  (uncensor - 0xB8)")
+    print(f"svc_value_off = 0x{r['svc_value_off']:X}" if r["svc_value_off"] else "svc_value_off = ? (pattern not found)")
     if r["region_cands"]:
         print("region candidates (getter, data rva, direct callers):")
         for g, d, c in r["region_cands"][:6]:
@@ -384,9 +408,11 @@ def main():
     print("python dict:")
     print("  " + repr({k: (hex(v) if isinstance(v, int) else v)
                       for k, v in r.items() if k in
-                      ("sig_rva", "uncensor_rva", "svc_rva", "region_rva")}))
+                      ("sig_rva", "uncensor_rva", "svc_rva", "svc_value_off", "region_rva")}))
 
     if args.write:
+        if not r["svc_value_off"]:
+            raise SystemExit("refusing to write: svc_value_off not found")
         if r["region_rva"] is None:
             raise SystemExit("refusing to write without a region candidate")
         if not r["region_cands"] or r["region_cands"][0][2] == 0:
@@ -394,6 +420,7 @@ def main():
         write_ini(args.ini, section, {
             "uncensor_rva": r["uncensor_rva"], "svc_rva": r["svc_rva"],
             "region_rva": r["region_rva"], "sig_rva": r["sig_rva"],
+            "svc_value_off": r["svc_value_off"],
         }, file_version(exe) or "?", sha256(exe))
         print(f"\nwritten to {args.ini} [{section}]")
 
