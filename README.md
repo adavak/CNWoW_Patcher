@@ -8,22 +8,21 @@
 
 ## 使用
 
-运行 `CN-WoW Patcher.exe` 并保持后台运行（关闭窗口隐藏到托盘），之后从战网正常启动游戏，或点「进入游戏」由程序拉起。两种方式效果一致；「进入游戏」（正式服 `WoW`、无限服 `WoWF`）通过战网的 `--exec` 启动，带登录会话，战网不可用时回退直接启动。经典系（时光/熊猫人/周年/经典旧世）共用 `WoWC` 家族 ID，战网侧不提供命令行直接启动——在 patcher 里选中经典系时按钮置灰（仍可右击切换客户端），点击会提示从战网启动（具体版本在战网启动器里选择）。
+运行 `CN-WoW Patcher.exe` 并保持后台运行（关闭窗口隐藏到托盘），游戏一律从战网正常启动；本程序只负责在后台处理。界面上的「打开战网」按钮仅用于拉起战网启动器。
 
 - 反和谐按客户端 WTF 的 `SET portal` 判断区域，只有 `portal=CN` 才处理；处理前校验注册代码签名，版本不匹配自动跳过。
-- 「进入游戏」右键可切换客户端，路径自动侦测；支持多开，每个进程独立处理。
-- Python 版（参考）：需要 Python 3.8+、`pystray`、`pillow`，运行 `pythonw "CN-WoW Patcher.pyw"`。反和谐机制与启动方式与 C 版一致；不含客户端更新后的偏移自动扫描（更新后需手动跑 `tools/scan_offsets.py --write`）。
+- 支持多开，每个进程独立处理。
 - macOS 可用社区移植：[vecelli12/CNWoW-Patcher-Mac](https://github.com/vecelli12/CNWoW-Patcher-Mac)。
 
 ## 原理
 
-**反和谐**：客户端启动时会按区域把 `overrideArchive` 的默认值设成 1，而且马上就被读走存起来，几毫秒内就固定了，事后再改已经来不及（改了模型反而会缺材质）。工具在进程启动后的 2 分钟里一直高频把默认值字节写回 0，让这个值从一开始就是 0；服务对象里的字符串和数值也跟着改成 0（字符串只是把指针指到游戏里现成的 "0"，不改共享内容）。登录时客户端会再设一次默认值，同样会被盖掉。全程不碰 region。
+**反和谐**：客户端启动时会按区域把 `overrideArchive` 的默认值设成 1，而且马上就被读走存起来，几毫秒内就固定了，事后再改已经来不及（改了模型反而会缺材质）。工具在进程启动后的前 10 秒里一直满速把默认值字节写回 0，让这个值从一开始就是 0；服务对象里的字符串和数值也跟着改成 0（字符串只是把指针指到游戏里现成的 "0"，不改共享内容）。全程不碰 region。
 
-**载入界面**：仅正式服、且 WTF 的 `SET textLocale` 为 `zhCN` 时处理。修改 DB2 common_data 里的 `ClientDisplayExpansion` 6 → 11（同时补原始副本和运行时 map，不动行 ID）。启动后 2 分钟内持续扫描，运行时表出现并修正后放手；界面可切换固定版本或混乱模式。客户端解析 DB2 太晚（多开时可能拖到进世界前后）就来不及，本次载入界面保持原样。
+**载入界面**：仅正式服、且 WTF 的 `SET textLocale` 为 `zhCN` 时处理。修改 DB2 common_data 里的 `ClientDisplayExpansion` 6 → 11（同时补原始副本和运行时 map，不动行 ID）。只在进程启动后的前 10 秒扫描：全量扫描在客户端之间轮转；一旦发现原始副本，就在它附近的堆区高频复查，赶在载入界面生成前改到运行时表。10 秒后完全放手。界面可切换固定版本或混乱模式。客户端解析 DB2 太晚（多开时可能拖到进世界前后）就来不及，本次载入界面保持原样。
 
 ## 偏移配置
 
-`CN-WoW Patcher.ini` 与 exe / pyw 同目录，按客户端分 section。每个段 5 个键：
+`CN-WoW Patcher.ini` 与 exe 同目录，按客户端分 section。每个段 5 个键：
 
 | 键 | 含义 |
 |---|---|
@@ -66,4 +65,3 @@ gcc -O2 -s -municode -finput-charset=UTF-8 -o "CN-WoW Patcher.exe" src/patcher.c
 - `CN-WoW Patcher.exe` — Actions 构建，Releases 下载
 - `CN-WoW Patcher.ini` — 偏移配置
 - `tools/scan_offsets.py` — 偏移扫描（需 `pefile`）
-- `CN-WoW Patcher.pyw` — Python/tkinter 参考实现
