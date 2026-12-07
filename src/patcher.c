@@ -73,9 +73,9 @@ static BOOL g_thrRunning = TRUE;
 static CRITICAL_SECTION g_pinCS;
 
 #define MAX_PROC 16
-// Patch window: only the first 2 minutes after the process starts matter
-// (initial registration plus re-registration at login). After that we let go.
-#define PATCH_ACTIVE_MS 120000
+// Patch window: only the first 10 seconds after the process starts matter
+// (the registration store happens at ~759 ms). After that we let go.
+#define PATCH_ACTIVE_MS 10000
 static struct { DWORD pid; ULONGLONG start; } g_pinPids[MAX_PROC];
 static int g_pinN = 0;
 
@@ -343,11 +343,6 @@ static const ClientOffsets *OffForKind(ClientKind k) {
     default: return NULL;
     }
 }
-// Full-speed race window: the registration store happens at ~759 ms. Two
-// writer threads hammer the default byte for 10 s, then drop to low-frequency
-// maintenance for the rest of the 2-minute window (login re-registration).
-#define HARMONIZE_BURST_MS 10000
-
 static BYTE *FindWowModuleBaseFast(DWORD pid) {
     // Fast path: PEB->ImageBaseAddress, read the main module base directly.
     // A Toolhelp snapshot waits for the target loader lock, which can block for
@@ -892,7 +887,7 @@ static BOOL WriteFast(HANDLE h, PVOID addr, const void *buf, SIZE_T size) {
     return WriteProcessMemory(h, addr, buf, size, &wr);
 }
 
-typedef struct { DWORD pid; DWORD rva; BYTE *base; DWORD svcRva; DWORD svcValueOff; ULONGLONG oneStr; } PinArg;
+typedef struct { DWORD pid; DWORD rva; BYTE *base; ULONGLONG endTick; } PinArg;
 
 // Find a standalone NUL-terminated literal of `want` near `nearPtr`. The game
 // interns the "0"/"1" strings in one pool (about 0x88 apart in practice).
@@ -975,34 +970,24 @@ static void SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLO
     WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff + 8, &oneInt, 4, &written);
 }
 
-// Helper thread: joins the byte race as a second writer during the startup
-// window (better odds of winning the store-read gap), then switches to
-// low-frequency service normalization (every 10 ms) for login re-registration.
+// Helper thread: joins the byte race as a second writer during the first
+// 10 seconds (better odds of winning the store-read gap).
 // Normal priority; it does not steal CPU from the game.
 static DWORD WINAPI HarmonizeWriter(LPVOID param) {
     PinArg *a = (PinArg*)param;
     HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, a->pid);
     if (h) {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
-        ULONGLONG start = GetTickCount64();
-        ULONGLONG end = start + PATCH_ACTIVE_MS;
-        ULONGLONG burstEnd = start + HARMONIZE_BURST_MS;
         unsigned char one = 1;
         LONG fails = 0;
         LONG iters = 0;
-        while (g_thrRunning && GetTickCount64() < end) {
-            if (GetTickCount64() < burstEnd) {
-                if (WriteFast(h, a->base + a->rva, &one, 1)) {
-                    fails = 0;
-                } else if (++fails > 64) {
-                    break;
-                }
-                if ((++iters & 0xFFF) == 0 && WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
-                continue;
+        while (g_thrRunning && GetTickCount64() < a->endTick) {
+            if (WriteFast(h, a->base + a->rva, &one, 1)) {
+                fails = 0;
+            } else if (++fails > 64) {
+                break;
             }
-            SvcNormalize(h, a->base, a->svcRva, a->svcValueOff, &a->oneStr);
-            if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
-            Sleep(10);
+            if ((++iters & 0xFFF) == 0 && WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
         }
         CloseHandle(h);
     }
@@ -1121,8 +1106,8 @@ static DWORD WINAPI HarmonizePinThread(LPVOID param) {
         ULONGLONG now = ((ULONGLONG)nowft.dwHighDateTime << 32) | nowft.dwLowDateTime;
         ULONGLONG ageMs = ct ? (now - ct) / 10000 : 0;
         PinLog("pin start pid=%lu rva=0x%lX delta=%lldms", (unsigned long)pid, (unsigned long)rva, ct ? (long long)ageMs : -1LL);
-        // Two minutes after start the registration/login window is over; later
-        // writes are pointless, so let go.
+        // Ten seconds after start the registration is over; later writes are
+        // pointless, so let go.
         if (ct && ageMs >= PATCH_ACTIVE_MS) {
             SetKindState(kind, 5);
             PinLog("pin skip age=%lldms pid=%lu", (long long)ageMs, (unsigned long)pid);
@@ -1135,10 +1120,7 @@ static DWORD WINAPI HarmonizePinThread(LPVOID param) {
     for (int i = 1; i < PIN_WRITERS; i++) {
         PinArg *a = (PinArg*)malloc(sizeof(PinArg));
         if (!a) break;
-        a->pid = pid; a->rva = rva; a->base = base;
-        a->svcRva = off->svc_rva;
-        a->svcValueOff = off->svc_value_off;
-        a->oneStr = 0;
+        a->pid = pid; a->rva = rva; a->base = base; a->endTick = pinEnd;
         HANDLE t = CreateThread(NULL, 0, HarmonizeWriter, a, 0, NULL);
         if (t) CloseHandle(t); else free(a);
     }
@@ -1149,29 +1131,11 @@ static DWORD WINAPI HarmonizePinThread(LPVOID param) {
     unsigned char one = 1;
     LONG writes = 0;
     LONG fails = 0;
-    ULONGLONG start = GetTickCount64();
-    ULONGLONG burstEnd = start + HARMONIZE_BURST_MS;
-    if (burstEnd > pinEnd) burstEnd = pinEnd;
-    BOOL burstLogged = FALSE;
     ULONGLONG oneStr = 0;
-    // Main thread: full-speed blind write of the default byte during the
-    // startup registration window (the helper joins as a second writer), then
-    // 5 ms maintenance for the rest of the 2-minute window. Region is never
+    // Main thread: full-speed blind write of the default byte during the first
+    // 10 seconds (the helper joins as a second writer). Region is never
     // touched. Observer polling cannot win the 1~2 us store-read window.
     while (g_thrRunning && GetTickCount64() < pinEnd) {
-        ULONGLONG now = GetTickCount64();
-        if (now >= burstEnd) {
-            if (!burstLogged) {
-                burstLogged = TRUE;
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
-                LogMsg(L"Harmonized: overrideArchive default pinned (pid %lu, %ld writes, rva 0x%lX)", (unsigned long)pid, writes, (unsigned long)rva);
-            }
-            WriteFast(h, base + rva, &one, 1);
-            SvcNormalize(h, base, off->svc_rva, off->svc_value_off, &oneStr);
-            if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
-            Sleep(5);
-            continue;
-        }
         if (WriteFast(h, base + rva, &one, 1)) {
             fails = 0;
             writes++;
@@ -1182,6 +1146,9 @@ static DWORD WINAPI HarmonizePinThread(LPVOID param) {
             break;  // target exited or is inaccessible; stop spinning
         }
     }
+    SvcNormalize(h, base, off->svc_rva, off->svc_value_off, &oneStr);
+    if (writes > 0)
+        LogMsg(L"Harmonized: overrideArchive default pinned (pid %lu, %ld writes, rva 0x%lX)", (unsigned long)pid, writes, (unsigned long)rva);
     CloseHandle(h);
     return 0;
 }
@@ -1279,7 +1246,7 @@ static void SetTextIfChanged(HWND h, const wchar_t *s) {
     GetWindowTextW(h, cur, 256);
     if (wcscmp(cur, s) != 0) SetWindowTextW(h, s);
 }
-// The game is only patched during the first 2 minutes after process start;
+// The game is only patched during the first 10 seconds after process start;
 // after that the pin thread simply lets go. There is no periodic patching.
 static const wchar_t *StateText(LONG st) {
     if (st == 2) return L"offsets saved, restart the game";

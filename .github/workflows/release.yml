@@ -53,7 +53,7 @@ jobs:
           body: |
             **WoW Harmonizer.exe**  SHA256: `${{ steps.checksums.outputs.exe_sha }}`
 
-            ## 更新
+            ## Changes
             ${{ steps.checksums.outputs.changelog }}
           generate_release_notes: true
           files: |

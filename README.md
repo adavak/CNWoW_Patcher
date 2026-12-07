@@ -15,7 +15,7 @@ Run `WoW Harmonizer.exe` and leave it in the background (closing the window hide
 
 ## How it works
 
-The client writes the `overrideArchive` default according to the region at startup (1 on CN clients, 0 elsewhere), and StartupService reads it back immediately — within milliseconds, so changing it afterwards is too late. For the first 2 minutes after the process starts the tool keeps writing the default byte back to 1, so it is already 1 when it is read; the service object's string, float and integer views are normalized to 1 as well (the strings are only repointed to an existing "1" literal; shared contents are never modified). The client re-registers the default at login, and those writes are overridden too. Region is never touched.
+The client writes the `overrideArchive` default according to the region at startup (1 on CN clients, 0 elsewhere), and StartupService reads it back immediately — within milliseconds, so changing it afterwards is too late. For the first 10 seconds after the process starts the tool keeps writing the default byte back to 1, so it is already 1 when it is read; the service object's string, float and integer views are normalized to 1 as well (the strings are only repointed to an existing "1" literal; shared contents are never modified). Region is never touched.
 
 The code section is Warden-protected, so only data can be changed. If the client reads the default before the write lands, that session stays uncensored — restart the game.
 
