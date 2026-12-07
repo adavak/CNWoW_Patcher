@@ -8,11 +8,10 @@ Retail, Classic Era (Classic Era / Hardcore / Season of Discovery), Anniversary,
 
 ## Usage
 
-Run `WoW Harmonizer.exe` and leave it in the background (closing the window hides it to the tray), then start the game normally through Battle.net, or click "Launch Game". Both paths work the same; "Launch Game" (Retail `WoW`, Forever `WoWF`) starts through the Battle.net `--exec` command, which carries the login session, and falls back to a direct launch when Battle.net is unavailable. The classic family (Classic / Anniversary / Classic Era) shares the `WoWC` family id, and Battle.net does not offer a command-line launch for it — when a classic client is selected the button is drawn disabled (right-click still switches clients) and clicking it shows a prompt to launch from Battle.net instead (choose the version in the Battle.net app).
+Run `WoW Harmonizer.exe` and leave it in the background (closing the window hides it to the tray). Start the game from Battle.net; the tool only runs in the background. The "Open Battle.net" button just brings up the Battle.net app.
 
 - The tool checks the registration code signature before touching a client and skips unknown versions automatically.
-- Right-click "Launch Game" to switch clients; paths are auto-detected. Multiple clients can run at once; each process is handled independently.
-- Python reference (`WoW Harmonizer.pyw`): Python 3.8+, `pystray`, `pillow`; run `pythonw "WoW Harmonizer.pyw"`. Same pinning and launch behavior as the C version; no automatic offset scan (run `tools/scan_offsets.py --write` after a client update).
+- Multiple clients can run at once; each process is handled independently.
 
 ## How it works
 
@@ -22,7 +21,7 @@ The code section is Warden-protected, so only data can be changed. If the client
 
 ## Offsets
 
-`WoW Harmonizer.ini` lives next to the exe / pyw and is split into per-client sections. Each section has five keys:
+`WoW Harmonizer.ini` lives next to the exe and is split into per-client sections. Each section has five keys:
 
 | Key | Meaning |
 |---|---|
@@ -65,4 +64,3 @@ gcc -O2 -s -municode -finput-charset=UTF-8 -o "WoW Harmonizer.exe" src/patcher.c
 - `WoW Harmonizer.exe` — built by Actions, downloaded from Releases
 - `WoW Harmonizer.ini` — offset config
 - `tools/scan_offsets.py` — offset scanner (requires `pefile`)
-- `WoW Harmonizer.pyw` — Python/tkinter reference implementation

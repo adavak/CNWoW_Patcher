@@ -42,7 +42,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.0.0"
+#define APP_VER  L"v1.1.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -52,7 +52,6 @@
 #define IDC_STATUS_LBL 1005
 #define IDC_HINT_LBL   1007
 #define IDC_TOP_LBL    1008
-#define IDM_LAUNCH_BASE  2001   // + index into g_metaClients
 
 #define WM_TRAYICON  (WM_APP + 1)
 #define WM_APP_LOG   (WM_APP + 3)
@@ -141,31 +140,20 @@ static ClientKind KindFromPath(const wchar_t *path) {
 typedef struct {
     ClientKind kind;
     const wchar_t *dir;      // install directory name
-    const wchar_t *exe;      // executable file name
     const wchar_t *label;    // UI / log label
     const wchar_t *product;  // Battle.net product id (agent/catalog)
-    const wchar_t *bnLaunch; // Battle.net --exec="launch X" name (only verified ones)
-    BOOL always;             // always show in the launch menu
 } ClientMeta;
 static const ClientMeta g_metaClients[] = {
-    { CK_RETAIL,        L"_retail_",        L"Wow.exe",        L"Retail",      L"wow",               L"WoW",  TRUE },
-    { CK_FOREVER,       L"_forever_",       L"Wow.exe",        L"Forever",      L"wowf",              L"WoWF", TRUE },
-    // The classic family shares the Battle.net launch id WoWC; it only selects
-    // the family, and the concrete version is chosen in the Battle.net app.
-    { CK_CLASSIC,       L"_classic_",       L"WowClassic.exe", L"Classic",     L"wow_classic",       L"WoWC", FALSE },
-    { CK_ANNIVERSARY,   L"_anniversary_",   L"WowClassic.exe", L"Anniversary", L"wow_anniversary",   L"WoWC", FALSE },
-    { CK_CLASSIC_ERA,   L"_classic_era_",   L"WowClassic.exe", L"Classic Era / SoD", L"wow_classic_era", L"WoWC", FALSE },
+    { CK_RETAIL,        L"_retail_",        L"Retail",            L"wow" },
+    { CK_FOREVER,       L"_forever_",       L"Forever",           L"wowf" },
+    { CK_CLASSIC,       L"_classic_",       L"Classic",           L"wow_classic" },
+    { CK_ANNIVERSARY,   L"_anniversary_",   L"Anniversary",       L"wow_anniversary" },
+    { CK_CLASSIC_ERA,   L"_classic_era_",   L"Classic Era / SoD", L"wow_classic_era" },
 };
 static const ClientMeta *MetaForKind(ClientKind k) {
     for (int i = 0; i < (int)(sizeof(g_metaClients) / sizeof(g_metaClients[0])); i++)
         if (g_metaClients[i].kind == k) return &g_metaClients[i];
     return NULL;
-}
-// Classic family (WoWC): Battle.net's --exec launch only switches the family,
-// it does not start a concrete version; the user must pick the version in the
-// Battle.net app and click Play there.
-static BOOL IsClassicFamily(ClientKind k) {
-    return k == CK_CLASSIC || k == CK_ANNIVERSARY || k == CK_CLASSIC_ERA;
 }
 
 // Fast process enumeration: one NtQuerySystemInformation(SystemProcessInformation)
@@ -323,142 +311,6 @@ static int GetProcessPath(DWORD pid, wchar_t *buf, int cap) {
     return ok ? (int)sz : 0;
 }
 
-static wchar_t g_wowPath[1024] = L"";
-static wchar_t g_wowPathForever[1024] = L"";
-static ClientKind g_launchTarget = CK_RETAIL;  // currently selected client in the launch menu
-
-static BOOL TryWowUnder(const wchar_t *dir, const wchar_t *product, const wchar_t *exe, wchar_t *out) {
-    wchar_t cand[1200];
-    swprintf(cand, 1200, L"%ls\\%ls\\%ls", dir, product, exe);
-    if (GetFileAttributesW(cand) != INVALID_FILE_ATTRIBUTES) {
-        wcscpy(out, cand);
-        return TRUE;
-    }
-    return FALSE;
-}
-
-static BOOL ScanInstalledKeysFor(HKEY root, const wchar_t *sub, const wchar_t *product, const wchar_t *exe, wchar_t *out) {
-    HKEY k;
-    if (RegOpenKeyExW(root, sub, 0, KEY_READ | KEY_ENUMERATE_SUB_KEYS, &k) != ERROR_SUCCESS) return FALSE;
-    wchar_t name[256];
-    DWORD idx = 0;
-    for (;;) {
-        DWORD sz = 256;
-        if (RegEnumKeyExW(k, idx++, name, &sz, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) break;
-        HKEY sk;
-        if (RegOpenKeyExW(k, name, 0, KEY_READ, &sk) != ERROR_SUCCESS) continue;
-        wchar_t inst[1024] = L"";
-        DWORD isz = sizeof(inst);
-        if (RegQueryValueExW(sk, L"InstallLocation", NULL, NULL, (BYTE*)inst, &isz) == ERROR_SUCCESS && inst[0]) {
-            if (TryWowUnder(inst, product, exe, out)) { RegCloseKey(sk); RegCloseKey(k); return TRUE; }
-        }
-        isz = sizeof(inst);
-        if (RegQueryValueExW(sk, L"InstallPath", NULL, NULL, (BYTE*)inst, &isz) == ERROR_SUCCESS && inst[0]) {
-            if (TryWowUnder(inst, product, exe, out)) { RegCloseKey(sk); RegCloseKey(k); return TRUE; }
-        }
-        RegCloseKey(sk);
-    }
-    RegCloseKey(k);
-    return FALSE;
-}
-
-static BOOL ScanSiblingsFor(const wchar_t *knownWowPath, const wchar_t *product, const wchar_t *exe, wchar_t *out) {
-    wchar_t dir[1024];
-    wcscpy(dir, knownWowPath);
-    wchar_t *s = wcsrchr(dir, L'\\'); if (!s) return FALSE; *s = 0;
-    s = wcsrchr(dir, L'\\'); if (!s) return FALSE; *s = 0;
-    s = wcsrchr(dir, L'\\'); if (!s) return FALSE; *s = 0;
-    wchar_t pat[1300];
-    swprintf(pat, 1300, L"%ls\\*", dir);
-    WIN32_FIND_DATAW fd;
-    HANDLE hf = FindFirstFileW(pat, &fd);
-    if (hf == INVALID_HANDLE_VALUE) return FALSE;
-    BOOL found = FALSE;
-    do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            wchar_t sub[1400];
-            swprintf(sub, 1400, L"%ls\\%ls", dir, fd.cFileName);
-            if (TryWowUnder(sub, product, exe, out)) { found = TRUE; break; }
-        }
-    } while (FindNextFileW(hf, &fd));
-    FindClose(hf);
-    return found;
-}
-
-static void DetectWowPath(void) {
-    g_wowPath[0] = 0;
-    DWORD pids[16];
-    int n = FindProcesses(IsWowName, pids, 16);
-    for (int i = 0; i < n; i++) {
-        wchar_t buf[1024];
-        if (GetProcessPath(pids[i], buf, 1024) && KindFromPath(buf) == CK_RETAIL && GetFileAttributesW(buf) != INVALID_FILE_ATTRIBUTES) {
-            wcscpy(g_wowPath, buf);
-            return;
-        }
-    }
-    if (ScanInstalledKeysFor(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall", L"_retail_", L"Wow.exe", g_wowPath) ||
-        ScanInstalledKeysFor(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", L"_retail_", L"Wow.exe", g_wowPath) ||
-        ScanInstalledKeysFor(HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", L"_retail_", L"Wow.exe", g_wowPath) ||
-        ScanInstalledKeysFor(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Blizzard Entertainment", L"_retail_", L"Wow.exe", g_wowPath) ||
-        ScanInstalledKeysFor(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Blizzard Entertainment", L"_retail_", L"Wow.exe", g_wowPath)) {
-        return;
-    }
-    if (g_wowPathForever[0]) ScanSiblingsFor(g_wowPathForever, L"_retail_", L"Wow.exe", g_wowPath);
-}
-
-static void DetectWowPathForever(void) {
-    g_wowPathForever[0] = 0;
-    DWORD pids[16];
-    int n = FindProcesses(IsWowName, pids, 16);
-    for (int i = 0; i < n; i++) {
-        wchar_t buf[1024];
-        if (GetProcessPath(pids[i], buf, 1024) && KindFromPath(buf) == CK_FOREVER && GetFileAttributesW(buf) != INVALID_FILE_ATTRIBUTES) {
-            wcscpy(g_wowPathForever, buf);
-            return;
-        }
-    }
-    if (ScanInstalledKeysFor(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall", L"_forever_", L"Wow.exe", g_wowPathForever) ||
-        ScanInstalledKeysFor(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", L"_forever_", L"Wow.exe", g_wowPathForever) ||
-        ScanInstalledKeysFor(HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", L"_forever_", L"Wow.exe", g_wowPathForever) ||
-        ScanInstalledKeysFor(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Blizzard Entertainment", L"_forever_", L"Wow.exe", g_wowPathForever) ||
-        ScanInstalledKeysFor(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Blizzard Entertainment", L"_forever_", L"Wow.exe", g_wowPathForever)) {
-        return;
-    }
-    DetectWowPath();
-    if (g_wowPath[0]) ScanSiblingsFor(g_wowPath, L"_forever_", L"Wow.exe", g_wowPathForever);
-}
-
-// Generic client path detection (Classic Era / Anniversary / Classic):
-// running process -> registry -> sibling install directory
-static BOOL DetectClientPath(ClientKind kind, wchar_t *out, int cap) {
-    const ClientMeta *cm = MetaForKind(kind);
-    out[0] = 0;
-    if (!cm) return FALSE;
-    DWORD pids[16];
-    int n = FindProcesses(IsWowName, pids, 16);
-    for (int i = 0; i < n; i++) {
-        wchar_t buf[1024];
-        if (GetProcessPath(pids[i], buf, 1024) && KindFromPath(buf) == kind && GetFileAttributesW(buf) != INVALID_FILE_ATTRIBUTES) {
-            wcsncpy(out, buf, cap - 1); out[cap - 1] = 0;
-            return TRUE;
-        }
-    }
-    if (ScanInstalledKeysFor(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall", cm->dir, cm->exe, out) ||
-        ScanInstalledKeysFor(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", cm->dir, cm->exe, out) ||
-        ScanInstalledKeysFor(HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", cm->dir, cm->exe, out) ||
-        ScanInstalledKeysFor(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Blizzard Entertainment", cm->dir, cm->exe, out) ||
-        ScanInstalledKeysFor(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Blizzard Entertainment", cm->dir, cm->exe, out)) {
-        return TRUE;
-    }
-    wchar_t base[1024] = L"";
-    DetectWowPath();
-    if (g_wowPath[0]) wcscpy(base, g_wowPath);
-    if (!base[0]) {
-        DetectWowPathForever();
-        if (g_wowPathForever[0]) wcscpy(base, g_wowPathForever);
-    }
-    return base[0] && ScanSiblingsFor(base, cm->dir, cm->exe, out);
-}
 
 static void PinLog(const char *fmt, ...);
 
@@ -491,7 +343,10 @@ static const ClientOffsets *OffForKind(ClientKind k) {
     default: return NULL;
     }
 }
-#define HARMONIZE_WRITE_MS 30000
+// Full-speed race window: the registration store happens at ~759 ms. Two
+// writer threads hammer the default byte for 10 s, then drop to low-frequency
+// maintenance for the rest of the 2-minute window (login re-registration).
+#define HARMONIZE_BURST_MS 10000
 
 static BYTE *FindWowModuleBaseFast(DWORD pid) {
     // Fast path: PEB->ImageBaseAddress, read the main module base directly.
@@ -1120,16 +975,31 @@ static void SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLO
     WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff + 8, &oneInt, 4, &written);
 }
 
-// Helper thread: low-frequency service-object normalization (every 10 ms) to
-// cover re-registration at login. It never races on the byte (the main thread
-// does the blind writes), runs at normal priority, and does not steal CPU.
+// Helper thread: joins the byte race as a second writer during the startup
+// window (better odds of winning the store-read gap), then switches to
+// low-frequency service normalization (every 10 ms) for login re-registration.
+// Normal priority; it does not steal CPU from the game.
 static DWORD WINAPI HarmonizeWriter(LPVOID param) {
     PinArg *a = (PinArg*)param;
     HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, a->pid);
     if (h) {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
-        ULONGLONG end = GetTickCount64() + PATCH_ACTIVE_MS;
+        ULONGLONG start = GetTickCount64();
+        ULONGLONG end = start + PATCH_ACTIVE_MS;
+        ULONGLONG burstEnd = start + HARMONIZE_BURST_MS;
+        unsigned char one = 1;
+        LONG fails = 0;
+        LONG iters = 0;
         while (g_thrRunning && GetTickCount64() < end) {
+            if (GetTickCount64() < burstEnd) {
+                if (WriteFast(h, a->base + a->rva, &one, 1)) {
+                    fails = 0;
+                } else if (++fails > 64) {
+                    break;
+                }
+                if ((++iters & 0xFFF) == 0 && WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
+                continue;
+            }
             SvcNormalize(h, a->base, a->svcRva, a->svcValueOff, &a->oneStr);
             if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
             Sleep(10);
@@ -1280,14 +1150,28 @@ static DWORD WINAPI HarmonizePinThread(LPVOID param) {
     LONG writes = 0;
     LONG fails = 0;
     ULONGLONG start = GetTickCount64();
-    ULONGLONG burstEnd = start + HARMONIZE_WRITE_MS;
+    ULONGLONG burstEnd = start + HARMONIZE_BURST_MS;
     if (burstEnd > pinEnd) burstEnd = pinEnd;
     BOOL burstLogged = FALSE;
     ULONGLONG oneStr = 0;
-    // Main thread: single-thread microsecond blind write of the default byte
-    // (direct ntdll) until the 2-minute window ends. Region is never touched.
-    // Observer polling cannot win the 1~2 us store-read window.
+    // Main thread: full-speed blind write of the default byte during the
+    // startup registration window (the helper joins as a second writer), then
+    // 5 ms maintenance for the rest of the 2-minute window. Region is never
+    // touched. Observer polling cannot win the 1~2 us store-read window.
     while (g_thrRunning && GetTickCount64() < pinEnd) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= burstEnd) {
+            if (!burstLogged) {
+                burstLogged = TRUE;
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+                LogMsg(L"Harmonized: overrideArchive default pinned (pid %lu, %ld writes, rva 0x%lX)", (unsigned long)pid, writes, (unsigned long)rva);
+            }
+            WriteFast(h, base + rva, &one, 1);
+            SvcNormalize(h, base, off->svc_rva, off->svc_value_off, &oneStr);
+            if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
+            Sleep(5);
+            continue;
+        }
         if (WriteFast(h, base + rva, &one, 1)) {
             fails = 0;
             writes++;
@@ -1296,10 +1180,6 @@ static DWORD WINAPI HarmonizePinThread(LPVOID param) {
             if ((writes & 0xFFF) == 0 && WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
         } else if (++fails > 64) {
             break;  // target exited or is inaccessible; stop spinning
-        }
-        if (!burstLogged && GetTickCount64() >= burstEnd) {
-            burstLogged = TRUE;
-            LogMsg(L"Harmonized: overrideArchive default pinned (pid %lu, %ld writes, rva 0x%lX)", (unsigned long)pid, writes, (unsigned long)rva);
         }
     }
     CloseHandle(h);
@@ -1421,17 +1301,11 @@ static void UpdateUI(void) {
     }
     SetTextIfChanged(g_lblBnet, bnetCached ? L"Battle.net: running" : L"Battle.net: not running");
     SetDot(g_dotBnet, &g_bnetColor, bnetCached ? COL_GREEN : COL_GRAY);
-    // Classic-family clients can only be started from the Battle.net app: the
-    // button is drawn as disabled, but stays enabled at the Win32 level so the
-    // right-click client menu still works.
-    if (IsClassicFamily(g_launchTarget)) {
-        SetTextIfChanged(g_lblHint, L"Please launch from Battle.net (select the version there)");
-        g_hintColor = COL_GOLD;
-    } else if (bnetCached) {
+    if (bnetCached) {
         SetTextIfChanged(g_lblHint, L"Tip: close and relaunch the game if it did not apply");
         g_hintColor = COL_GOLD;
     } else {
-        SetTextIfChanged(g_lblHint, L"⚠ Battle.net is not running, login screen only");
+        SetTextIfChanged(g_lblHint, L"⚠ Battle.net is not running");
         g_hintColor = COL_ORANGE;
     }
     // Refresh the running-client list every second (cheap: a few processes).
@@ -1567,15 +1441,9 @@ static void RefreshLog(void) {
     SendMessageW(g_logEdit, EM_SETSEL, -1, -1);
 }
 
-static void ShowLaunchMenu(void);
-
 static LRESULT CALLBACK FwdProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     WNDPROC old = (WNDPROC)GetPropW(h, L"OLDPROC");
     if (h == g_btnStart) {
-        if (m == WM_RBUTTONUP || m == WM_CONTEXTMENU) {
-            ShowLaunchMenu();
-            return 0;
-        }
         if (m == WM_MOUSEMOVE) {
             if (!g_btnHover) {
                 g_btnHover = TRUE;
@@ -1614,103 +1482,17 @@ static BOOL FindBattleNetPath(wchar_t *out, int cap) {
     }
     return FALSE;
 }
-// Launch through the Battle.net command line (--exec="launch <product>"),
-// which carries the login session. TRUE on success; FALSE lets the caller
-// fall back to launching the exe directly.
-static BOOL LaunchViaBattleNet(const wchar_t *product, const wchar_t *label) {
+// Open the Battle.net launcher; the game is always started from Battle.net.
+static void OpenBattleNet(void) {
     wchar_t bn[1024];
-    if (!FindBattleNetPath(bn, 1024)) return FALSE;
-    wchar_t cmd[1200];
-    swprintf(cmd, 1200, L"\"%ls\" --exec=\"launch %ls\"", bn, product);
-    STARTUPINFOW si;
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi;
-    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
-        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
-        LogMsg(L"Launched %ls through Battle.net", label);
-        return TRUE;
-    }
-    LogMsg(L"Battle.net launch failed; falling back to direct launch");
-    return FALSE;
-}
-static void LaunchGameEx(const wchar_t *path, const wchar_t *label) {
-    if (path[0] == 0) {
-        MessageBoxW(g_hwnd, L"Could not find the game. Start it once first.\n(No running Wow.exe and no install entry in the registry.)", L"Error", MB_ICONWARNING);
+    if (!FindBattleNetPath(bn, 1024)) {
+        MessageBoxW(g_hwnd, L"Battle.net was not found. Please install the Battle.net app first.", L"Error", MB_ICONWARNING);
         return;
     }
-    wchar_t cmd[1100];
-    swprintf(cmd, 1100, L"\"%ls\"", path);
-    wchar_t dir[1024]; wcscpy(dir, path);
-    wchar_t *slash = wcsrchr(dir, L'\\'); if (slash) *slash = 0;
-    STARTUPINFOW si;
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi;
-    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, dir, &si, &pi)) {
-        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
-        LogMsg(L"Launched %ls: %ls", label, path);
-    } else {
-        MessageBoxW(g_hwnd, L"Launch failed", L"Error", MB_ICONERROR);
-    }
-}
-static void LaunchGame(void) {
-    DetectWowPath();
-    // Prefer Battle.net --exec (it carries the login session). The product name
-    // is capitalized "WoW"; lowercase "wow" is not recognized and only opens
-    // Battle.net without starting the game.
-    if (LaunchViaBattleNet(L"WoW", L"Retail")) return;
-    LaunchGameEx(g_wowPath, L"Retail");
-}
-static void LaunchClient(ClientKind kind) {
-    const ClientMeta *cm = MetaForKind(kind);
-    if (!cm) return;
-    if (kind == CK_RETAIL) { LaunchGame(); return; }
-    if (IsClassicFamily(kind)) {
-        // The classic family shares WoWC; it only switches the family and does
-        // not start a concrete version, so the user must use the Battle.net app.
-        MessageBoxW(g_hwnd, L"Please launch from Battle.net.\n\nSelect the version in the Battle.net app, then click Play there.", L"WoW Harmonizer", MB_OK | MB_ICONINFORMATION);
-        return;
-    }
-    wchar_t path[1024] = L"";
-    if (kind == CK_FOREVER) {
-        DetectWowPathForever();
-        wcscpy(path, g_wowPathForever);
-    } else {
-        DetectClientPath(kind, path, 1024);
-    }
-    // Clients with a verified Battle.net launch id (WoWF) go through --exec and
-    // carry the login session; others fall back to direct exe launch.
-    if (cm->bnLaunch && LaunchViaBattleNet(cm->bnLaunch, cm->label)) return;
-    if (!path[0]) {
-        wchar_t msg[256];
-        swprintf(msg, 256, L"Could not find %ls. Start it once first.", cm->label);
-        MessageBoxW(g_hwnd, msg, L"Error", MB_ICONWARNING);
-        return;
-    }
-    LaunchGameEx(path, cm->label);
-}
-static void ShowLaunchMenu(void) {
-    POINT pt;
-    GetCursorPos(&pt);
-    HMENU m = CreatePopupMenu();
-    int count = (int)(sizeof(g_metaClients) / sizeof(g_metaClients[0]));
-    for (int i = 0; i < count; i++) {
-        const ClientMeta *cm = &g_metaClients[i];
-        // Always show adapted clients; others only once their offsets are in the ini.
-        if (!cm->always && !OffReady(OffForKind(cm->kind))) continue;
-        UINT f = MF_STRING;
-        if ((ClientKind)g_launchTarget == cm->kind) f |= MF_CHECKED;
-        AppendMenuW(m, f, IDM_LAUNCH_BASE + i, cm->label);
-    }
-    SetForegroundWindow(g_hwnd);
-    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hwnd, NULL);
-    DestroyMenu(m);
-    if (cmd >= IDM_LAUNCH_BASE && cmd < IDM_LAUNCH_BASE + count) {
-        ClientKind k = g_metaClients[cmd - IDM_LAUNCH_BASE].kind;
-        g_launchTarget = k;
-        InvalidateRect(g_btnStart, NULL, TRUE);
-    }
+    if ((INT_PTR)ShellExecuteW(g_hwnd, L"open", bn, NULL, NULL, SW_SHOWNORMAL) > 32)
+        LogMsg(L"Opened Battle.net");
+    else
+        MessageBoxW(g_hwnd, L"Failed to open Battle.net", L"Error", MB_ICONERROR);
 }
 
 static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1729,7 +1511,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int W = cr.right;
 
 
-        CreateWindowExW(0, L"STATIC", L"Start the game through Battle.net or the button below",
+        CreateWindowExW(0, L"STATIC", L"Start the game from Battle.net; keep this tool running in the background",
             WS_CHILD | WS_VISIBLE | SS_CENTER, 0, 21, W, 30, hwnd, (HMENU)IDC_TOP_LBL, NULL, NULL);
         HWND topLbl = GetDlgItem(hwnd, IDC_TOP_LBL);
         SendMessageW(topLbl, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
@@ -1744,7 +1526,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         int bx = (W - 600) / 2;
         if (bx < 10) bx = 10;
-        g_btnStart = CreateWindowExW(0, L"BUTTON", L"▶  Launch Game",
+        g_btnStart = CreateWindowExW(0, L"BUTTON", L"▶  Open Battle.net",
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, bx, 114, 600, 69, hwnd, (HMENU)IDC_START_BTN, NULL, NULL);
         SendMessageW(g_btnStart, WM_SETFONT, (WPARAM)g_fontTitle, TRUE);
         SetClassLongPtrW(g_btnStart, GCLP_HCURSOR, (LONG_PTR)LoadCursorW(NULL, IDC_HAND));
@@ -1796,19 +1578,14 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (di->CtlType == ODT_BUTTON && di->CtlID == IDC_START_BTN) {
             HDC hdc = di->hDC;
             RECT r = di->rcItem;
-            // Classic family: draw as disabled (still enabled at the Win32 level
-            // so the right-click client menu keeps working).
-            BOOL disabled = IsClassicFamily(g_launchTarget) || (di->itemState & ODS_DISABLED) != 0;
+            BOOL disabled = (di->itemState & ODS_DISABLED) != 0;
             BOOL down = !disabled && (di->itemState & ODS_SELECTED) != 0;
             HBRUSH br = CreateSolidBrush(disabled ? COL_PANEL : (down ? COL_ACCENT_H : (g_btnHover ? COL_ACCENT_HV : COL_ACCENT)));
             FillRect(hdc, &r, br);
             DeleteObject(br);
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, disabled ? COL_MUTED : RGB(255,255,255));
-            const ClientMeta *lcm = MetaForKind(g_launchTarget);
-            wchar_t btnText[96];
-            swprintf(btnText, 96, L"▶  Launch Game (%ls)", lcm ? lcm->label : L"Retail");
-            DrawTextW(hdc, btnText, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(hdc, L"▶  Open Battle.net", -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             return TRUE;
         }
         if (di->CtlType == ODT_STATIC && (di->CtlID == IDC_BNET_DOT || di->CtlID == IDC_STATUS_DOT)) {
@@ -1839,7 +1616,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_COMMAND:
         if (LOWORD(wp) == IDC_START_BTN) {
-            LaunchClient(g_launchTarget);
+            OpenBattleNet();
             return 0;
         }
         return 0;
