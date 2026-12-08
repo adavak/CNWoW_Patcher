@@ -42,7 +42,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.1.2"
+#define APP_VER  L"v1.1.3"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -995,6 +995,21 @@ static void SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLO
     ULONGLONG svcObj = RealSvcPtr(h, base, svcRva);
     SIZE_T written = 0;
     if (!svcObj) return;
+    // Pre-filled offsets can start the writer before the service object exists.
+    // Validate that svcObj is the overrideArchive CVar and that +voff holds a
+    // value triple (0.0/0/0 or 1.0/1/1) before writing; a wrong object can
+    // contain pointers there (5.5.4 crash at 1 s).
+    BYTE obj[0x400];
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj, obj, sizeof(obj), &got) || got < 12) return;
+    DWORD namePos = 0;
+    if (!MemFind(obj, (DWORD)got, "overrideArchive", &namePos)) return;
+    if (!voff) voff = 0x120;
+    DWORD cur[3] = {0};
+    if (!ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff, cur, sizeof(cur), &got) || got != sizeof(cur)) return;
+    BOOL atZero = (cur[0] == 0 && cur[1] == 0 && cur[2] == 0);
+    BOOL atOne = (cur[0] == 0x3F800000 && cur[1] == 1 && cur[2] == 1);
+    if (!atZero && !atOne) return;
     DWORD oneInt = 1;
     DWORD oneFloat = 0x3F800000;  // 1.0f
     if (fullViews) {
@@ -1027,7 +1042,6 @@ static void SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLO
         WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + 0x14, &oneInt, 4, &written);
         WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + 0x18, &oneInt, 4, &written);
     }
-    if (!voff) voff = 0x120;
     WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff, &oneFloat, 4, &written);
     WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff + 4, &oneInt, 4, &written);
     WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff + 8, &oneInt, 4, &written);
