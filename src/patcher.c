@@ -42,7 +42,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.1.3"
+#define APP_VER  L"v1.2.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -55,6 +55,7 @@
 
 #define WM_TRAYICON  (WM_APP + 1)
 #define WM_APP_LOG   (WM_APP + 3)
+#define WM_SHOW_EXISTING (WM_APP + 4)
 
 static HWND g_hwnd, g_hwndLog;
 static HWND g_btnStart, g_lblStatus, g_dotStatus, g_lblBnet, g_dotBnet, g_lblHint;
@@ -76,7 +77,16 @@ static CRITICAL_SECTION g_pinCS;
 // Patch window: only the first 10 seconds after the process starts matter
 // (the registration store happens at ~759 ms). After that we let go.
 #define PATCH_ACTIVE_MS 10000
-static struct { DWORD pid; ULONGLONG start; } g_pinPids[MAX_PROC];
+typedef struct {
+    DWORD pid;
+    ULONGLONG start;
+    int kind;       // ClientKind, -1 unknown
+    int vDefault;   // 0 pending, 1 pass, 2 wrong value, 3 unread, 4 skipped
+    int vCvar;      // same
+    int state;      // 0 pending, 1 applicable, 2 skipped
+    int code;       // skip reason when state=2: 2 saved, 4 unsupported, 5 window passed
+} PinRec;
+static PinRec g_pinPids[MAX_PROC];
 static int g_pinN = 0;
 
 static wchar_t g_keyBuf[16];
@@ -115,10 +125,6 @@ static BOOL IsBnetName(const wchar_t *n) {
 // (Classic Era / Anniversary / Classic) run WowClassic.exe; Retail and
 // Forever run Wow.exe.
 typedef enum { CK_RETAIL, CK_FOREVER, CK_CLASSIC_ERA, CK_ANNIVERSARY, CK_CLASSIC, CK_NONE } ClientKind;
-// Pin state per client type: 0=unknown/in progress, 1=active, 2=offsets saved
-// (restart the game), 4=unsupported build, 5=window already passed.
-static volatile LONG g_kindState[8];
-static void SetKindState(ClientKind k, LONG st) { if ((int)k >= 0 && (int)k < 8) g_kindState[k] = st; }
 // Case-insensitive substring search: install directories may be _Retail_,
 // _Classic_Era_, etc. Windows paths are case-insensitive, so wcsstr is not safe.
 static BOOL ContainsNoCase(const wchar_t *hay, const wchar_t *needle) {
@@ -313,6 +319,21 @@ static int GetProcessPath(DWORD pid, wchar_t *buf, int cap) {
 
 
 static void PinLog(const char *fmt, ...);
+
+// Verification state: 0 pending, 1 pass, 2 wrong value, 3 unread, 4 skipped.
+static void VerifyUpdate(DWORD pid, int kind, int state, int code, int vDefault, int vCvar) {
+    EnterCriticalSection(&g_pinCS);
+    for (int i = 0; i < g_pinN; i++) {
+        if (g_pinPids[i].pid != pid) continue;
+        if (kind >= 0) g_pinPids[i].kind = kind;
+        if (state >= 0) g_pinPids[i].state = state;
+        if (code >= 0) g_pinPids[i].code = code;
+        if (vDefault >= 0) g_pinPids[i].vDefault = vDefault;
+        if (vCvar >= 0) g_pinPids[i].vCvar = vCvar;
+        break;
+    }
+    LeaveCriticalSection(&g_pinCS);
+}
 
 // ---- Harmonize: lock the overrideArchive default byte ----
 // Around 759 ms after start the client writes the CVar default according to
@@ -548,6 +569,31 @@ static BOOL GetPeSection(HANDLE h, BYTE *base, const char *want, PeSection *out)
         }
     }
     return FALSE;
+}
+
+// [rva, rva+len) in a writable PE section: 1 yes, 0 no, -1 headers unreadable.
+static int RvaWritable(HANDLE h, BYTE *base, DWORD rva, DWORD len) {
+    IMAGE_DOS_HEADER dos;
+    if (!ReadProcessMemory(h, base, &dos, sizeof(dos), NULL)) return -1;
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0 || dos.e_lfanew > 0x1000) return -1;
+    BYTE hdr[4 + 20];
+    if (!ReadProcessMemory(h, base + dos.e_lfanew, hdr, sizeof(hdr), NULL)) return -1;
+    if (*(DWORD*)hdr != IMAGE_NT_SIGNATURE) return -1;
+    WORD num = *(WORD*)(hdr + 4 + 2);
+    WORD opt = *(WORD*)(hdr + 4 + 16);
+    if (!num || num > 64) return -1;
+    BYTE secs[64 * 40];
+    if (!ReadProcessMemory(h, base + dos.e_lfanew + 4 + 20 + opt, secs, num * 40, NULL)) return -1;
+    for (WORD i = 0; i < num; i++) {
+        IMAGE_SECTION_HEADER *s = (IMAGE_SECTION_HEADER*)(secs + i * 40);
+        DWORD va = s->VirtualAddress;
+        DWORD vs = s->Misc.VirtualSize ? s->Misc.VirtualSize : s->SizeOfRawData;
+        if (rva < va) continue;
+        DWORD off = rva - va;
+        if (off > vs || len > vs - off) continue;
+        return (s->Characteristics & IMAGE_SCN_MEM_WRITE) ? 1 : 0;
+    }
+    return 0;
 }
 
 static BYTE *ReadSection(HANDLE h, BYTE *base, const PeSection *s) {
@@ -924,6 +970,25 @@ static void SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
     free(data);
 }
 
+// Rescan and write the ini back; TRUE on success.
+static BOOL ScanAndSaveOffsets(HANDLE h, BYTE *base, ClientKind kind, const wchar_t *path, BOOL havePath, ClientOffsets *off) {
+    ClientOffsets sc;
+    BOOL scanOk = FALSE;
+    ULONGLONG scanEnd = GetTickCount64() + 5000;
+    while (!scanOk && GetTickCount64() < scanEnd) {
+        scanOk = ScanWowOffsets(h, base, &sc);
+        if (!scanOk) {
+            if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
+            Sleep(100);
+        }
+    }
+    if (scanOk) {
+        SaveOffsets(kind, &sc, havePath ? path : NULL);
+        *off = sc;
+    }
+    return scanOk;
+}
+
 // Pin the overrideArchive default byte. At about +759 ms the registration code
 // writes the CVar default; StartupService reads it right away, only a few calls
 // later, and the client bakes the material state into the service object in the
@@ -972,15 +1037,67 @@ static ULONGLONG FindLiteral(HANDLE h, ULONGLONG nearPtr, char want) {
     return best;
 }
 
-// Confirm a real service object via the "overrideArchive" name at +0x88; the
-// global pointer can be transiently non-zero early in startup.
+static BOOL IsIdentByte(BYTE b) {
+    return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') ||
+           (b >= '0' && b <= '9') || b == '_';
+}
+// Read an object prefix; if it crosses into an unmapped page, retry up to the
+// end of the committed region instead of failing the whole 0x400 read.
+static SIZE_T ReadObjPrefix(HANDLE h, ULONGLONG addr, BYTE *buf, SIZE_T cap) {
+    SIZE_T got = 0;
+    if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)addr, buf, cap, &got) && got > 0) return got;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQueryEx(h, (BYTE*)(ULONG_PTR)addr, &mbi, sizeof(mbi))) return 0;
+    if (mbi.State != MEM_COMMIT) return 0;
+    ULONGLONG end = (ULONGLONG)(ULONG_PTR)mbi.BaseAddress + mbi.RegionSize;
+    if (end <= addr) return 0;
+    SIZE_T avail = (SIZE_T)(end - addr);
+    if (avail > cap) avail = cap;
+    if (avail < 0x20) return 0;
+    got = 0;
+    if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)addr, buf, avail, &got) && got > 0) return got;
+    return 0;
+}
+// Find overrideArchive anywhere in the first 0x400 bytes (with identifier
+// boundaries), and follow out-of-line string pointers in the first 0x200.
+static BOOL ObjHasName(HANDLE h, const BYTE *buf, SIZE_T got) {
+    static const char name[] = "overrideArchive";
+    const SIZE_T n = sizeof(name) - 1;
+    for (SIZE_T i = 0; i + n <= got; i++) {
+        if (buf[i] != 'o') continue;
+        if (i > 0 && IsIdentByte(buf[i - 1])) continue;
+        if (memcmp(buf + i, name, n) != 0) continue;
+        if (i + n < got && buf[i + n] != 0) continue;
+        return TRUE;
+    }
+    SIZE_T pe = got < 0x200 ? got : 0x200;
+    pe &= ~(SIZE_T)7;
+    for (SIZE_T off = 0; off + 8 <= pe; off += 8) {
+        ULONGLONG p = 0;
+        memcpy(&p, buf + off, 8);
+        if (p < 0x10000ULL || p >= 0x0001000000000000ULL || (p & 7)) continue;
+        BOOL dup = FALSE;
+        for (SIZE_T prev = 0; prev < off; prev += 8) {
+            ULONGLONG q = 0;
+            memcpy(&q, buf + prev, 8);
+            if (q == p) { dup = TRUE; break; }
+        }
+        if (dup) continue;
+        char sb[16];
+        if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)p, sb, sizeof(sb), NULL) &&
+            memcmp(sb, "overrideArchive\0", 16) == 0) return TRUE;
+    }
+    return FALSE;
+}
+// Confirm a real service object via the "overrideArchive" name; the global
+// pointer can be transiently non-zero early in startup.
 static ULONGLONG RealSvcPtr(HANDLE h, BYTE *base, DWORD svcRva) {
     ULONGLONG svc = 0;
-    char name[0x10] = {0};
     if (!svcRva) return 0;
     if (!ReadProcessMemory(h, base + svcRva, &svc, 8, NULL) || !svc) return 0;
-    if (!ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svc + 0x88, name, 0x10, NULL)) return 0;
-    if (memcmp(name, "overrideArchive", 15) != 0) return 0;
+    BYTE obj[0x400];
+    SIZE_T got = ReadObjPrefix(h, svc, obj, sizeof(obj));
+    if (got < 0x18 || !ObjHasName(h, obj, got)) return 0;
     return svc;
 }
 
@@ -1000,13 +1117,17 @@ static void SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLO
     // value triple (0.0/0/0 or 1.0/1/1) before writing; a wrong object can
     // contain pointers there (5.5.4 crash at 1 s).
     BYTE obj[0x400];
-    SIZE_T got = 0;
-    if (!ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj, obj, sizeof(obj), &got) || got < 12) return;
-    DWORD namePos = 0;
-    if (!MemFind(obj, (DWORD)got, "overrideArchive", &namePos)) return;
+    SIZE_T got = ReadObjPrefix(h, svcObj, obj, sizeof(obj));
+    if (got < 12 || !ObjHasName(h, obj, got)) return;
     if (!voff) voff = 0x120;
     DWORD cur[3] = {0};
-    if (!ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff, cur, sizeof(cur), &got) || got != sizeof(cur)) return;
+    BYTE *curPtr = (BYTE*)(ULONG_PTR)svcObj + voff;
+    if (!ReadProcessMemory(h, curPtr, cur, sizeof(cur), &got) || got != sizeof(cur)) {
+        BYTE tmp[12];
+        SIZE_T g2 = ReadObjPrefix(h, (ULONGLONG)(ULONG_PTR)curPtr, tmp, sizeof(tmp));
+        if (g2 != sizeof(tmp)) return;
+        memcpy(cur, tmp, sizeof(cur));
+    }
     BOOL atZero = (cur[0] == 0 && cur[1] == 0 && cur[2] == 0);
     BOOL atOne = (cur[0] == 0x3F800000 && cur[1] == 1 && cur[2] == 1);
     if (!atZero && !atOne) return;
@@ -1087,33 +1208,23 @@ static DWORD WINAPI HarmonizePinThread(LPVOID param) {
     DWORD psz = 1024;
     BOOL havePath = QueryFullProcessImageNameW(h, 0, path, &psz);
     ClientKind kind = havePath ? KindFromPath(path) : CK_RETAIL;
+    VerifyUpdate(pid, (int)kind, 0, 0, 0, 0);  // register type while checks are pending
     const ClientOffsets *off = OffForKind(kind);
     if (!off) {
         // Unknown install directory: skip instead of risking a null deref.
         PinLog("skip unknown client pid=%lu", (unsigned long)pid);
+        VerifyUpdate(pid, (int)kind, 2, 4, 4, 4);
         CloseHandle(h);
         return 0;
     }
     // Empty offsets: first run. Scan the running client and save to the ini.
     if (!OffReady(off)) {
-        ClientOffsets sc;
-        BOOL scanOk = FALSE;
-        ULONGLONG scanEnd = GetTickCount64() + 5000;
         PinLog("scan begin kind=%d pid=%lu", (int)kind, (unsigned long)pid);
         // .text is encrypted early in startup (~190 ms), so a scan right after
         // pinning fails; retry for 5 s until .text is decrypted and the
         // registration code and service object are ready.
-        while (!scanOk && GetTickCount64() < scanEnd) {
-            scanOk = ScanWowOffsets(h, base, &sc);
-            if (!scanOk) {
-                if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
-                Sleep(100);
-            }
-        }
+        BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off);
         if (scanOk) {
-            SaveOffsets(kind, &sc, havePath ? path : NULL);
-            *((ClientOffsets*)off) = sc;
-            SetKindState(kind, 2);
             PinLog("scan saved kind=%d", (int)kind);
             LogMsg(L"Client offsets captured. Please exit the game normally and start it again.");
             MessageBoxW(NULL, L"Client offsets captured.\n\nPlease exit the game normally and start it again.", L"WoW Harmonizer", MB_OK | MB_ICONINFORMATION);
@@ -1121,6 +1232,7 @@ static DWORD WINAPI HarmonizePinThread(LPVOID param) {
             PinLog("scan failed kind=%d pid=%lu", (int)kind, (unsigned long)pid);
             LogMsg(L"Offset scan failed. Make sure the game reached the login screen and try again.");
         }
+        VerifyUpdate(pid, (int)kind, 2, scanOk ? 2 : 6, 4, 4);
         CloseHandle(h);
         return 0;
     }
@@ -1144,28 +1256,19 @@ static DWORD WINAPI HarmonizePinThread(LPVOID param) {
         }
         if (!ok) {
             // Stale offsets after a client update: rescan and write the ini back.
-            ClientOffsets sc;
-            BOOL scanOk = FALSE;
-            ULONGLONG scanEnd = GetTickCount64() + 5000;
-            while (!scanOk && GetTickCount64() < scanEnd) {
-                scanOk = ScanWowOffsets(h, base, &sc);
-                if (!scanOk) {
-                    if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
-                    Sleep(100);
-                }
-            }
+            PinLog("rescan begin kind=%d pid=%lu", (int)kind, (unsigned long)pid);
+            BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off);
             if (scanOk) {
-                SaveOffsets(kind, &sc, havePath ? path : NULL);
-                *((ClientOffsets*)off) = sc;
                 PinLog("rescan saved kind=%d (build changed)", (int)kind);
                 LogMsg(L"Client updated; offsets re-captured. Please exit the game normally and start it again.");
                 MessageBoxW(NULL, L"Client updated; offsets re-captured.\n\nPlease exit the game normally and start it again.", L"WoW Harmonizer", MB_OK | MB_ICONINFORMATION);
+                VerifyUpdate(pid, (int)kind, 2, 2, 4, 4);
                 CloseHandle(h);
                 return 0;
             }
-            SetKindState(kind, 4);
             PinLog("skip unsupported build pid=%lu", (unsigned long)pid);
             LogMsg(L"pid %lu: unsupported client version, skipped", (unsigned long)pid);
+            VerifyUpdate(pid, (int)kind, 2, 4, 4, 4);
             CloseHandle(h);
             return 0;
         }
@@ -1186,14 +1289,36 @@ static DWORD WINAPI HarmonizePinThread(LPVOID param) {
         // Ten seconds after start the registration is over; later writes are
         // pointless, so let go.
         if (ct && ageMs >= PATCH_ACTIVE_MS) {
-            SetKindState(kind, 5);
             PinLog("pin skip age=%lldms pid=%lu", (long long)ageMs, (unsigned long)pid);
+            VerifyUpdate(pid, (int)kind, 2, 5, 4, 4);
             CloseHandle(h);
             return 0;
         }
         pinEnd = GetTickCount64() + (ct ? (PATCH_ACTIVE_MS - ageMs) : PATCH_ACTIVE_MS);
     }
-    SetKindState(kind, 1);
+    // Write-time address guard: the default byte and the service-object pointer
+    // slot must be in writable PE sections. Unknown headers fail open.
+    int uW = RvaWritable(h, base, off->uncensor_rva, 1);
+    int sW = off->svc_rva ? RvaWritable(h, base, off->svc_rva, (DWORD)sizeof(ULONGLONG)) : 1;
+    if (uW < 0 || sW < 0)
+        PinLog("guard unknown pid=%lu u=%d svc=%d", (unsigned long)pid, uW, sW);
+    if (uW == 0 || sW == 0) {
+        PinLog("guard fail pid=%lu u=0x%lX svc=0x%lX", (unsigned long)pid,
+               (unsigned long)off->uncensor_rva, (unsigned long)off->svc_rva);
+        BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off);
+        if (scanOk) {
+            LogMsg(L"Client offsets captured. Please exit the game normally and start it again.");
+            MessageBoxW(NULL, L"Client offsets captured.\n\nPlease exit the game normally and start it again.", L"WoW Harmonizer", MB_OK | MB_ICONINFORMATION);
+            VerifyUpdate(pid, (int)kind, 2, 2, 4, 4);
+        } else {
+            PinLog("guard rescan failed pid=%lu", (unsigned long)pid);
+            LogMsg(L"Offset validation failed. Make sure the game reached the login screen and try again.");
+            VerifyUpdate(pid, (int)kind, 2, 6, 4, 4);
+        }
+        CloseHandle(h);
+        return 0;
+    }
+    VerifyUpdate(pid, (int)kind, 1, 0, 0, 0);
     for (int i = 1; i < PIN_WRITERS; i++) {
         PinArg *a = (PinArg*)malloc(sizeof(PinArg));
         if (!a) break;
@@ -1227,8 +1352,28 @@ static DWORD WINAPI HarmonizePinThread(LPVOID param) {
         }
     }
     SvcNormalize(h, base, off->svc_rva, off->svc_value_off, &oneStr, fullViews);
-    if (writes > 0)
-        LogMsg(L"Harmonized: overrideArchive default pinned (pid %lu, %ld writes, rva 0x%lX)", (unsigned long)pid, writes, (unsigned long)rva);
+    // Read back: default byte and the service-object value triple.
+    DWORD voff = off->svc_value_off ? off->svc_value_off : 0x120;
+    int vDefault = 3, vCvar = 3;
+    unsigned char db = 0;
+    if (ReadProcessMemory(h, base + rva, &db, 1, NULL))
+        vDefault = (db == 1) ? 1 : 2;
+    DWORD cur[3] = {0};
+    ULONGLONG svcObj = RealSvcPtr(h, base, off->svc_rva);
+    if (svcObj) {
+        SIZE_T got = 0;
+        if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff, cur, sizeof(cur), &got) && got == sizeof(cur))
+            vCvar = (cur[0] == 0x3F800000 && cur[1] == 1 && cur[2] == 1) ? 1 : 2;
+    }
+    PinLog("verify pid=%lu default=%d cvar=%d val=%u/%u/%u",
+           (unsigned long)pid, vDefault, vCvar, cur[0], cur[1], cur[2]);
+    VerifyUpdate(pid, (int)kind, 1, 0, vDefault, vCvar);
+    if (writes > 0) {
+        if (vDefault == 1 && vCvar == 1)
+            LogMsg(L"Harmonized: overrideArchive verified (pid %lu, %ld writes, rva 0x%lX)", (unsigned long)pid, writes, (unsigned long)rva);
+        else
+            LogMsg(L"Harmonized: written, read-back failed (pid %lu, default=%d cvar=%d)", (unsigned long)pid, vDefault, vCvar);
+    }
     CloseHandle(h);
     return 0;
 }
@@ -1276,7 +1421,17 @@ static BOOL PinOnce(DWORD pid) {
         LeaveCriticalSection(&g_pinCS);
         return FALSE;
     }
-    g_pinPids[g_pinN].pid = pid; g_pinPids[g_pinN].start = st; g_pinN++;
+    for (int i = 0; i < g_pinN; i++) {
+        if (g_pinPids[i].pid == pid) { g_pinPids[i] = g_pinPids[--g_pinN]; break; }
+    }
+    g_pinPids[g_pinN].pid = pid;
+    g_pinPids[g_pinN].start = st;
+    g_pinPids[g_pinN].kind = -1;
+    g_pinPids[g_pinN].vDefault = 0;
+    g_pinPids[g_pinN].vCvar = 0;
+    g_pinPids[g_pinN].state = 0;
+    g_pinPids[g_pinN].code = 0;
+    g_pinN++;
     LeaveCriticalSection(&g_pinCS);
     HANDLE t = CreateThread(NULL, 0, HarmonizePinThread, (LPVOID)(ULONG_PTR)pid, 0, NULL);
     if (t) CloseHandle(t);
@@ -1328,18 +1483,73 @@ static void SetTextIfChanged(HWND h, const wchar_t *s) {
 }
 // The game is only patched during the first 10 seconds after process start;
 // after that the pin thread simply lets go. There is no periodic patching.
-static const wchar_t *StateText(LONG st) {
-    if (st == 2) return L"offsets saved, restart the game";
-    if (st == 4) return L"unsupported client version";
-    if (st == 5) return L"patch window already passed";
-    return L"harmonizing…";
+static const wchar_t *SkipText(int code) {
+    if (code == 2) return L"offsets saved, restart the game";
+    if (code == 4) return L"unsupported client version";
+    if (code == 5) return L"patch window already passed";
+    return L"offset scan failed";
+}
+// Show only the newest client, one line. No transient "processing" text.
+static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor) {
+    PinRec recs[MAX_PROC];
+    int nrec = 0;
+    EnterCriticalSection(&g_pinCS);
+    for (int i = 0; i < g_pinN && nrec < MAX_PROC; i++) recs[nrec++] = g_pinPids[i];
+    LeaveCriticalSection(&g_pinCS);
+    int best = -1;
+    for (int i = 0; i < nrec; i++) {
+        if (recs[i].kind < 0) continue;
+        if (best < 0 || recs[i].start > recs[best].start) best = i;
+    }
+    if (best < 0) {
+        wcscpy(out, L"Game running");
+        *outColor = COL_GRAY;
+        return;
+    }
+    PinRec *r = &recs[best];
+    const ClientMeta *cm = MetaForKind((ClientKind)r->kind);
+    const wchar_t *label = cm ? cm->label : L"client";
+    if (r->state == 0) {
+        swprintf(out, cap, L"%ls · active", label);
+        *outColor = COL_GREEN;
+        return;
+    }
+    if (r->state == 2) {
+        swprintf(out, cap, L"%ls · %ls", label, SkipText(r->code));
+        *outColor = COL_ORANGE;
+        return;
+    }
+    int a = r->vDefault, b = r->vCvar;
+    if (a == 1 && b == 1) {
+        swprintf(out, cap, L"%ls · harmonized", label);
+        *outColor = COL_GREEN;
+    } else if (a != 0 && b != 0) {
+        int ok = (a == 1) + (b == 1);
+        if (ok > 0) {
+            swprintf(out, cap, L"%ls · partial (%d/2)", label, ok);
+            *outColor = COL_ORANGE;
+        } else if (a == 2 || b == 2) {
+            swprintf(out, cap, L"%ls · value mismatch", label);
+            *outColor = COL_ORANGE;
+        } else {
+            swprintf(out, cap, L"%ls · unread", label);
+            *outColor = COL_GRAY;
+        }
+    } else if (a == 2 || b == 2) {
+        swprintf(out, cap, L"%ls · value mismatch", label);
+        *outColor = COL_ORANGE;
+    } else if (a == 3 || b == 3) {
+        swprintf(out, cap, L"%ls · unread", label);
+        *outColor = COL_GRAY;
+    } else {
+        swprintf(out, cap, L"%ls · active", label);
+        *outColor = COL_GREEN;
+    }
 }
 static void UpdateUI(void) {
     if (!g_hwnd) return;
     static ULONGLONG lastProbe = 0;
     static BOOL bnetCached = FALSE;
-    static ClientKind wowKinds[16];
-    static int wowCount = 0;
     static ULONGLONG probeAt = 0;
     ULONGLONG now = GetTickCount64();
     if (now - lastProbe >= 5000) {
@@ -1358,43 +1568,19 @@ static void UpdateUI(void) {
     // Refresh the running-client list every second (cheap: a few processes).
     if (now - probeAt >= 1000) {
         probeAt = now;
-        wowCount = 0;
         DWORD pids[16];
-        int n = FindProcesses(IsWowName, pids, 16);
-        for (int i = 0; i < n && wowCount < 16; i++) {
-            wchar_t path[1024];
-            if (!GetProcessPath(pids[i], path, 1024)) continue;
-            wowKinds[wowCount++] = KindFromPath(path);
-        }
-        g_gameRunning = wowCount > 0;
+        g_gameRunning = FindProcesses(IsWowName, pids, 16) > 0;
     }
     if (!g_gameRunning) {
         SetTextIfChanged(g_lblStatus, L"Waiting for the game…");
         SetDot(g_dotStatus, &g_statusColor, COL_GRAY);
         return;
     }
-    // Pick the best pin state among running clients.
-    LONG best = 0;
-    ClientKind bestKind = wowCount ? wowKinds[0] : CK_RETAIL;
-    for (int i = 0; i < wowCount; i++) {
-        LONG st = g_kindState[wowKinds[i]];
-        if (st == 1) { best = 1; bestKind = wowKinds[i]; break; }
-        if (best == 0 && (st == 2 || st == 4 || st == 5)) { best = st; bestKind = wowKinds[i]; }
-    }
-    const ClientMeta *cm = MetaForKind(bestKind);
-    const wchar_t *label = cm ? cm->label : L"client";
-    wchar_t buf[128];
-    if (best == 1) {
-        swprintf(buf, 128, L"Harmonized · %ls", label);
-        SetDot(g_dotStatus, &g_statusColor, COL_GREEN);
-    } else if (best == 0) {
-        swprintf(buf, 128, L"Game running · %ls · waiting", label);
-        SetDot(g_dotStatus, &g_statusColor, COL_GRAY);
-    } else {
-        swprintf(buf, 128, L"Game running · %ls · %ls", label, StateText(best));
-        SetDot(g_dotStatus, &g_statusColor, COL_GRAY);
-    }
+    wchar_t buf[192];
+    COLORREF dot = COL_GRAY;
+    BuildLatestClientStatus(buf, 192, &dot);
     SetTextIfChanged(g_lblStatus, buf);
+    SetDot(g_dotStatus, &g_statusColor, dot);
 }
 
 static void OpenLogWindow(void);
@@ -1716,6 +1902,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ShowWindow(hwnd, SW_SHOW); SetForegroundWindow(hwnd); TrayHide();
         }
         return 0;
+    case WM_SHOW_EXISTING:
+        ShowWindow(hwnd, SW_SHOW);
+        ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+        TrayHide();
+        return 0;
     case WM_CLOSE:
 
         ShowWindow(hwnd, SW_HIDE);
@@ -1767,6 +1959,23 @@ static LRESULT CALLBACK LogWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
+    // Single instance: a second launch just brings the existing window forward.
+    HANDLE instMutex = CreateMutexW(NULL, TRUE, L"Local\\WoWHarmonizer_SingleInstance");
+    if (instMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND existing = NULL;
+        for (int i = 0; i < 20 && !existing; i++) {
+            existing = FindWindowW(L"WoWHarmonizerMain", NULL);
+            if (!existing) Sleep(50);
+        }
+        if (existing) {
+            ShowWindow(existing, SW_SHOW);
+            ShowWindow(existing, SW_RESTORE);
+            SetForegroundWindow(existing);
+            PostMessageW(existing, WM_SHOW_EXISTING, 0, 0);
+        }
+        CloseHandle(instMutex);
+        return 0;
+    }
     PinLog("session start pid=%lu", (unsigned long)GetCurrentProcessId());
 
     HMODULE u32 = GetModuleHandleW(L"user32.dll");

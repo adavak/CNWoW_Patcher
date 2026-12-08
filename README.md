@@ -12,12 +12,14 @@ Run `WoW Harmonizer.exe` and leave it in the background (closing the window hide
 
 - The tool checks the registration code signature before touching a client and skips unknown versions automatically.
 - Multiple clients can run at once; each process is handled independently.
+- Only one instance can run at a time; launching it again brings the existing window forward.
+- The status line shows the newest running client and its read-back result (harmonized / partial / unread); details go to `%TEMP%\wowharmonizer_pin.log`.
 
 ## How it works
 
 The client writes the `overrideArchive` default according to the region at startup (1 on CN clients, 0 elsewhere), and StartupService reads it back immediately — within milliseconds, so changing it afterwards is too late. For the first 10 seconds after the process starts the tool keeps writing the default byte back to 1, so it is already 1 when it is read; the service object's string, float and integer views are normalized to 1 as well (the strings are only repointed to an existing "1" literal; shared contents are never modified). On Classic-family clients (Classic, Classic Era / SoD, Anniversary) the object layout differs: only the numeric value fields at the default-value offset are written; the retail float/integer/string views are skipped. Region is never touched.
 
-The code section is Warden-protected, so only data can be changed. If the client reads the default before the write lands, that session stays uncensored — restart the game.
+The code section is Warden-protected, so only data can be changed. Before writing, the tool verifies that the target addresses are inside writable PE sections and rescans the offsets if they are not. After the window it reads the default byte and the value triple back and reports the result. If the client reads the default before the write lands, that session stays uncensored — restart the game.
 
 ## Offsets
 
