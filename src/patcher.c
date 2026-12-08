@@ -16,6 +16,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <emmintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+#define CNWOW_SSE2 1
+#endif
 
 #ifndef min
 #define min(a, b) ((a) < (b) ? (a) : (b))
@@ -42,7 +49,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.25.0"
+#define APP_VER  L"v1.26.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -183,11 +190,11 @@ typedef struct {
     DWORD pid;
     ULONGLONG start;
     int kind;       // ClientKind，-1 未知
-    int vLocale;    // 0 处理中，1 通过，2 值不对，3 未读回，4 不适用
+    int vLocale;    // 0 处理中，1 通过，2 值不对，3 未读回，4 不适用，5 写入失败
     int vDefault;   // 同上
     int vCvar;      // 同上
     int antiState;  // 0 处理中，1 适用，2 非国服，3 跳过/失败
-    int antiCode;   // antiState=2/3 时的原因：2 未配置，3 非国服，4 签名不符，5 窗口已过
+    int antiCode;   // antiState=2/3 时的原因：2 已抓取，3 非国服，4 未适配，5 窗口已过，6 抓取失败
 } PinRec;
 static PinRec g_pinPids[MAX_PROC];
 static int g_pinN = 0;
@@ -456,7 +463,8 @@ static void VerifySetLocale(DWORD pid, int state) {
     }
     LeaveCriticalSection(&g_pinCS);
 }
-// 写 4 字节 Locale 值并打日志；写后回读一致返回 2，写入但回读不一致返回 1，失败返回 0。
+// 写 4 字节 Locale 值并打日志；写后回读一致返回 2，回读不一致返回 1，
+// 写入但回读不可读返回 3，写入失败返回 0。
 static int WriteLocaleDword(HANDLE h, SIZE_T addr, unsigned cur, unsigned want, const char *tag) {
     SIZE_T written = 0;
     if (!WriteProcessMemory(h, (BYTE*)addr, &want, 4, &written) || written != 4) return 0;
@@ -468,88 +476,248 @@ static int WriteLocaleDword(HANDLE h, SIZE_T addr, unsigned cur, unsigned want, 
     }
     unsigned back = 0;
     SIZE_T got = 0;
-    BOOL verified = ReadProcessMemory(h, (BYTE*)addr, &back, 4, &got) && got == 4 && back == want;
-    PinLog("loc write %s addr=%llx old=%u new=%u back=%u verified=%d rbase=%llx rsize=%llx",
-           tag, (unsigned long long)addr, cur, want, back, (int)verified, rb, rs);
-    return verified ? 2 : 1;
+    BOOL readOk = ReadProcessMemory(h, (BYTE*)addr, &back, 4, &got) && got == 4;
+    BOOL verified = readOk && back == want;
+    PinLog("loc write %s addr=%llx old=%u new=%u back=%u read=%d verified=%d rbase=%llx rsize=%llx",
+           tag, (unsigned long long)addr, cur, want, back, (int)readOk, (int)verified, rb, rs);
+    if (!readOk) return 3;  // written, read-back unreadable
+    return verified ? 2 : 1;  // 2 verified, 1 read back a different value
 }
-static int ScanRegion(HANDLE h, unsigned char *buf, SIZE_T size, SIZE_T baseAddr, int target, SIZE_T limit,
-                      int *parsedWritten, int *parsedVerified, SIZE_T *t2rec, int *t2n, int t2cap) {
-    int patched = 0;
-    SIZE_T end = (limit < size) ? limit : size;
-    // 用 memchr 预筛首字节再逐个核对，避免逐字节多分支比较：整内存扫描快一个
-    // 数量级，运行时解析表出现后几百毫秒内就能改到（载入界面的关键时序）。
-    // 只认 12.1.7 的 t2/t3 严格签名；旧的 5 字节记录匹配太宽松，在 12.1.7
-    // 的堆上会误中随机数据写坏内存（实测导致 ACCESS_VIOLATION），已废弃。
-    for (SIZE_T i = 0; i < end; ) {
-        unsigned char *p = memchr(buf + i, 0x06, end - i);
-        if (!p) break;
-        SIZE_T j = (SIZE_T)(p - buf);
-        if (j + 24 <= size && buf[j+1] == 0 && buf[j+2] == 0 && buf[j+3] == 0) {
-            // 12.1.7+: the zhCN Locale row is 8 bytes = 4-byte Name_lang + packed
-            // ID | WowLocale<<6 | FontFileDataID<<10. ClientDisplayExpansion moved
-            // out of the row into the DB2 common_data map (ID 6 -> 6, Legion).
-            // Patch the raw common_data copy first (harmless; the client may keep
-            // several copies), then the parsed runtime map.
-            if (memcmp(buf + j + 8, RAW_CDE + 8, 16) == 0) {
-                unsigned int want = (unsigned int)target;
-                unsigned int cur = 0;
-                memcpy(&cur, buf + j + 4, 4);
-                // ClientDisplayExpansion is an enum 0..11. Anything else means
-                // this is a false positive in unrelated heap data (a pointer
-                // half or metadata); never write it.
-                if (cur <= 11) {
-                    // 即使已经是目标值也记下地址：运行时表可能还没出现，T2 近窗扫描要用它。
-                    if (t2rec) RecAddr(t2rec, t2n, t2cap, baseAddr + j + 4);
-                    if (cur != want && WriteLocaleDword(h, baseAddr + j + 4, cur, want, "t2"))
-                        patched++;
-                }
-            }
-            // Parsed common_data map entry for record 6: key (6, any) followed by
-            // the 0xFFFFFFFE sentinel; the Locale Cfg pairs (6,5) and (8,4) are
-            // nearby. The value can be any expansion (chaos mode), so match the key
-            // only. Patch the value, leaving the row ID and WowLocale untouched.
-            if (j + 12 <= size && memcmp(buf + j + 8, SENTINEL, 4) == 0) {
-                int parsedOk = 0;
-                SIZE_T lo = j > 0x100 ? j - 0x100 : 0;
-                SIZE_T hi = j + 0x100; if (hi > size) hi = size;
-                if (ContainsBytes(buf + lo, hi - lo, PAIR_65, 8) &&
-                    ContainsBytes(buf + lo, hi - lo, PAIR_84, 8))
-                    parsedOk = 1;
-                // 堆碎片化后 t3 的兄弟槽可能漂到 ±0x100 之外：用精确 8 槽表 +
-                // ±16KB 范围找 (16,1)/(9,1) 或 (8,4)/(6,5) 集群。
-                if (!parsedOk && ExactB1TableAt(buf, size, j)) {
-                    SIZE_T wlo = j > RETAIL_WIDE_RADIUS ? j - RETAIL_WIDE_RADIUS : 0;
-                    SIZE_T whi = j + RETAIL_WIDE_RADIUS; if (whi > size) whi = size;
-                    if (HasHashPairCluster(buf, wlo, whi, PAIR_161, PAIR_91) ||
-                        HasHashPairCluster(buf, wlo, whi, PAIR_84, PAIR_65))
-                        parsedOk = 1;
-                }
-                if (parsedOk) {
-                    unsigned int want = (unsigned int)target;
-                    unsigned int cur = 0;
-                    memcpy(&cur, buf + j + 4, 4);
-                    if (cur <= 11) {
-                        if (cur == want) {
-                            // 已经是目标值也算验证通过，避免上一轮写后回读失败后
-                            // 后续扫描因“值已正确”而永远不再计入验证。
-                            if (parsedWritten) (*parsedWritten)++;
-                            if (parsedVerified) (*parsedVerified)++;
-                        } else {
-                            int wr = WriteLocaleDword(h, baseAddr + j + 4, cur, want, "t3");
-                            if (wr) {
-                                patched++;
-                                if (parsedWritten) (*parsedWritten)++;
-                                if (wr == 2 && parsedVerified) (*parsedVerified)++;
-                            }
-                        }
+static int IsValidMapCap(ULONGLONG cap) {
+    return cap >= 4ULL && cap <= 64ULL && (cap & (cap - 1ULL)) == 0ULL;
+}
+static SIZE_T MapCountEmpty(const unsigned char *buckets, SIZE_T cap) {
+    SIZE_T n = 0;
+    for (SIZE_T s = 0; s < cap; s++)
+        if (IsEmpty8(buckets + s * 8)) n++;
+    return n;
+}
+static int MapHasSlotPair(const unsigned char *buckets, SIZE_T cap, const unsigned char *pair) {
+    for (SIZE_T s = 0; s < cap; s++)
+        if (memcmp(buckets + s * 8, pair, 8) == 0) return 1;
+    return 0;
+}
+static int IsValidUserPtr(ULONGLONG p) {
+    return p >= 0x10000ULL && p < 0x0001000000000000ULL && (p & 7) == 0;
+}
+// 12.1.7+: three contiguous 0x28 map descriptors for Locale common_data.
+// They stay adjacent even when their bucket tables are megabytes apart, so
+// this path finds the runtime map without depending on t2 distance.
+static int CheckRetailDescAt(HANDLE h, const unsigned char *buf, SIZE_T size, int target, SIZE_T p,
+                             int *parsedWritten, int *parsedVerified, int *parsedWriteFailed, int *parsedUnread) {
+    if (p + 0x70 > size) return 0;
+    DWORD lf[3];
+    memcpy(&lf[0], buf + p, 4);
+    memcpy(&lf[1], buf + p + 0x28, 4);
+    memcpy(&lf[2], buf + p + 0x50, 4);
+    if (lf[0] != 0x3F400000 || lf[1] != 0x3F400000 || lf[2] != 0x3F400000) return 0;
+    ULONGLONG cap[3], ptr[3], cnt[3];
+    for (int i = 0; i < 3; i++) {
+        memcpy(&cap[i], buf + p + i * 0x28 + 0x08, 8);
+        memcpy(&ptr[i], buf + p + i * 0x28 + 0x10, 8);
+        memcpy(&cnt[i], buf + p + i * 0x28 + 0x18, 8);
+    }
+    if (!IsValidMapCap(cap[0]) || !IsValidMapCap(cap[1]) || !IsValidMapCap(cap[2])) return 0;
+    if (cnt[0] < 1 || cnt[0] > cap[0] || cnt[1] < 2 || cnt[1] > cap[1] ||
+        cnt[2] < 2 || cnt[2] > cap[2]) return 0;
+    if (!IsValidUserPtr(ptr[0]) || !IsValidUserPtr(ptr[1]) || !IsValidUserPtr(ptr[2])) return 0;
+    if (ptr[0] == ptr[1] || ptr[0] == ptr[2] || ptr[1] == ptr[2]) return 0;
+
+    unsigned char b[3][64 * 8];
+    SIZE_T got = 0;
+    for (int i = 0; i < 3; i++) {
+        SIZE_T want = (SIZE_T)cap[i] * 8;
+        if (!ReadProcessMemory(h, (BYTE*)(ULONG_PTR)ptr[i], b[i], want, &got) || got != want)
+            return 0;
+        if (MapCountEmpty(b[i], (SIZE_T)cap[i]) != (SIZE_T)(cap[i] - cnt[i])) return 0;
+    }
+    int hit = -1;
+    unsigned int cur = 0;
+    for (SIZE_T s = 0; s < (SIZE_T)cap[0]; s++) {
+        if (IsEmpty8(b[0] + s * 8)) continue;
+        DWORD k = 0, v = 0;
+        memcpy(&k, b[0] + s * 8, 4);
+        memcpy(&v, b[0] + s * 8 + 4, 4);
+        if (k == 6 && v <= 11) {
+            if (hit >= 0) return 0;  // duplicate key 6: ambiguous
+            hit = (int)s;
+            cur = v;
+        }
+    }
+    if (hit < 0) return 0;
+    if (!MapHasSlotPair(b[1], (SIZE_T)cap[1], PAIR_161) ||
+        !MapHasSlotPair(b[1], (SIZE_T)cap[1], PAIR_91)) return 0;
+    if (!MapHasSlotPair(b[2], (SIZE_T)cap[2], PAIR_84) ||
+        !MapHasSlotPair(b[2], (SIZE_T)cap[2], PAIR_65)) return 0;
+
+    SIZE_T addr = (SIZE_T)ptr[0] + (SIZE_T)hit * 8 + 4;
+    if (cur == (unsigned int)target) {
+        if (parsedWritten) (*parsedWritten)++;
+        if (parsedVerified) (*parsedVerified)++;
+        return 0;  // already correct; no write
+    }
+    int wr = WriteLocaleDword(h, addr, cur, (unsigned int)target, "t3d");
+    if (wr == 0) {
+        if (parsedWriteFailed) (*parsedWriteFailed)++;
+    } else {
+        if (parsedWritten) (*parsedWritten)++;
+        if (wr == 2 && parsedVerified) (*parsedVerified)++;
+        if (wr == 3 && parsedUnread) (*parsedUnread)++;
+    }
+    return wr ? 1 : 0;
+}
+typedef struct {
+    HANDLE h;
+    unsigned char *buf;
+    SIZE_T size;
+    int target;
+    SIZE_T baseAddr;
+    int patched;
+    int *parsedWritten;
+    int *parsedVerified;
+    int *parsedWriteFailed;
+    int *parsedUnread;
+    SIZE_T *t2rec;
+    int *t2n;
+    int t2cap;
+} ScanCtx;
+
+static void ProcessTag6(ScanCtx *c, SIZE_T j) {
+    if (j + 24 > c->size || c->buf[j+1] != 0 || c->buf[j+2] != 0 || c->buf[j+3] != 0)
+        return;
+    // 12.1.7+: the zhCN Locale row is 8 bytes = 4-byte Name_lang + packed
+    // ID | WowLocale<<6 | FontFileDataID<<10. ClientDisplayExpansion moved
+    // out of the row into the DB2 common_data map (ID 6 -> 6, Legion).
+    // Patch the raw common_data copy first (harmless; the client may keep
+    // several copies), then the parsed runtime map.
+    if (memcmp(c->buf + j + 8, RAW_CDE + 8, 16) == 0) {
+        unsigned int want = (unsigned int)c->target;
+        unsigned int cur = 0;
+        memcpy(&cur, c->buf + j + 4, 4);
+        // ClientDisplayExpansion is an enum 0..11. Anything else means
+        // this is a false positive in unrelated heap data (a pointer
+        // half or metadata); never write it.
+        if (cur <= 11) {
+            // 即使已经是目标值也记下地址：运行时表可能还没出现，T2 近窗扫描要用它。
+            if (c->t2rec) RecAddr(c->t2rec, c->t2n, c->t2cap, c->baseAddr + j + 4);
+            if (cur != want && WriteLocaleDword(c->h, c->baseAddr + j + 4, cur, want, "t2"))
+                c->patched++;
+        }
+    }
+    // Parsed common_data map entry for record 6: key (6, any) followed by
+    // the 0xFFFFFFFE sentinel; the Locale Cfg pairs (6,5) and (8,4) are
+    // nearby. The value can be any expansion (chaos mode), so match the key
+    // only. Patch the value, leaving the row ID and WowLocale untouched.
+    if (j + 12 <= c->size && memcmp(c->buf + j + 8, SENTINEL, 4) == 0) {
+        int parsedOk = 0;
+        SIZE_T lo = j > 0x100 ? j - 0x100 : 0;
+        SIZE_T hi = j + 0x100; if (hi > c->size) hi = c->size;
+        if (ContainsBytes(c->buf + lo, hi - lo, PAIR_65, 8) &&
+            ContainsBytes(c->buf + lo, hi - lo, PAIR_84, 8))
+            parsedOk = 1;
+        // 堆碎片化后 t3 的兄弟槽可能漂到 ±0x100 之外：用精确 8 槽表 +
+        // ±16KB 范围找 (16,1)/(9,1) 或 (8,4)/(6,5) 集群。
+        if (!parsedOk && ExactB1TableAt(c->buf, c->size, j)) {
+            SIZE_T wlo = j > RETAIL_WIDE_RADIUS ? j - RETAIL_WIDE_RADIUS : 0;
+            SIZE_T whi = j + RETAIL_WIDE_RADIUS; if (whi > c->size) whi = c->size;
+            if (HasHashPairCluster(c->buf, wlo, whi, PAIR_161, PAIR_91) ||
+                HasHashPairCluster(c->buf, wlo, whi, PAIR_84, PAIR_65))
+                parsedOk = 1;
+        }
+        if (parsedOk) {
+            unsigned int want = (unsigned int)c->target;
+            unsigned int cur = 0;
+            memcpy(&cur, c->buf + j + 4, 4);
+            if (cur <= 11) {
+                if (cur == want) {
+                    // 已经是目标值也算验证通过，避免上一轮写后回读失败后
+                    // 后续扫描因“值已正确”而永远不再计入验证。
+                    if (c->parsedWritten) (*c->parsedWritten)++;
+                    if (c->parsedVerified) (*c->parsedVerified)++;
+                } else {
+                    int wr = WriteLocaleDword(c->h, c->baseAddr + j + 4, cur, want, "t3");
+                    if (wr == 0) {
+                        if (c->parsedWriteFailed) (*c->parsedWriteFailed)++;
+                    } else {
+                        c->patched++;
+                        if (c->parsedWritten) (*c->parsedWritten)++;
+                        if (wr == 2 && c->parsedVerified) (*c->parsedVerified)++;
+                        if (wr == 3 && c->parsedUnread) (*c->parsedUnread)++;
                     }
                 }
             }
         }
-        i = j + 1;
     }
-    return patched;
+}
+
+static void ProcessTag40(ScanCtx *c, SIZE_T k, SIZE_T end) {
+    // 第三条路径：0.75f 描述符数组，不依赖 t2 距离。
+    if (k + 2 > end || k < 2 || k + 1 >= c->size || c->buf[k + 1] != 0x3F)
+        return;
+    c->patched += CheckRetailDescAt(c->h, c->buf, c->size, c->target, k - 2,
+                                    c->parsedWritten, c->parsedVerified,
+                                    c->parsedWriteFailed, c->parsedUnread);
+}
+
+#if defined(CNWOW_SSE2)
+static int Ctz32(unsigned m) {
+#if defined(_MSC_VER)
+    unsigned long idx;
+    _BitScanForward(&idx, m);
+    return (int)idx;
+#else
+    return __builtin_ctz(m);
+#endif
+}
+#endif
+
+static int ScanRegion(HANDLE h, unsigned char *buf, SIZE_T size, SIZE_T baseAddr, int target, SIZE_T limit,
+                      int *parsedWritten, int *parsedVerified, int *parsedWriteFailed, int *parsedUnread,
+                      SIZE_T *t2rec, int *t2n, int t2cap) {
+    ScanCtx c;
+    c.h = h;
+    c.buf = buf;
+    c.size = size;
+    c.target = target;
+    c.baseAddr = baseAddr;
+    c.patched = 0;
+    c.parsedWritten = parsedWritten;
+    c.parsedVerified = parsedVerified;
+    c.parsedWriteFailed = parsedWriteFailed;
+    c.parsedUnread = parsedUnread;
+    c.t2rec = t2rec;
+    c.t2n = t2n;
+    c.t2cap = t2cap;
+
+    SIZE_T end = (limit < size) ? limit : size;
+    SIZE_T i = 0;
+#if defined(CNWOW_SSE2)
+    // 一次向量扫描同时找 0x06（DB2 行/运行时表）和 0x40（0.75f 描述符），
+    // 替代原来两遍 memchr。SSE2 是 x64 基线，无需运行时检测。
+    const __m128i six = _mm_set1_epi8(0x06);
+    const __m128i forty = _mm_set1_epi8(0x40);
+    for (; i + 16 <= end; i += 16) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(buf + i));
+        unsigned m6 = (unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(v, six));
+        unsigned m40 = (unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(v, forty));
+        while (m6 || m40) {
+            int b6 = m6 ? Ctz32(m6) : 16;
+            int b40 = m40 ? Ctz32(m40) : 16;
+            if (b6 <= b40) {
+                ProcessTag6(&c, i + (SIZE_T)b6);
+                m6 &= m6 - 1;
+            } else {
+                ProcessTag40(&c, i + (SIZE_T)b40, end);
+                m40 &= m40 - 1;
+            }
+        }
+    }
+#endif
+    for (; i < end; i++) {
+        if (buf[i] == 0x06) ProcessTag6(&c, i);
+        else if (buf[i] == 0x40) ProcessTag40(&c, i, end);
+    }
+    return c.patched;
 }
 
 // 可写内存区域：私有可写页 + 映射文件的可写时复制页（DB2 源数据可能在这里；
@@ -563,75 +731,138 @@ static int WritableRegion(const MEMORY_BASIC_INFORMATION *m) {
     return 0;
 }
 
-typedef struct { HANDLE h; unsigned char *base; SIZE_T size; int target; int result; int parsedWritten;
-                 int parsedVerified; SIZE_T t2rec[4]; int t2n; } ScanJob;
+typedef struct { HANDLE h; unsigned char *base; SIZE_T size; SIZE_T scan; int target; int result;
+                 int parsedWritten; int parsedVerified; int parsedWriteFailed; int parsedUnread;
+                 SIZE_T t2rec[4]; int t2n; } ScanJob;
 static DWORD WINAPI ScanWorker(LPVOID p) {
     ScanJob *job = (ScanJob*)p;
     job->result = 0;
     job->parsedWritten = 0;
     job->parsedVerified = 0;
+    job->parsedWriteFailed = 0;
+    job->parsedUnread = 0;
     job->t2n = 0;
     SIZE_T maxChunk = min(4*1024*1024 + 0x220, job->size);
     unsigned char *buf = malloc(maxChunk);
     if (!buf) return 0;
-    for (SIZE_T off = 0; off < job->size; off += 4*1024*1024) {
-        SIZE_T chunk = min(4*1024*1024, job->size - off);
+    // size 是读取跨度（含 0x220 尾部重叠），scan 是实际扫描长度。
+    // 尾部重叠用来抓住跨 4MB 边界的签名。
+    for (SIZE_T off = 0; off < job->scan; off += 4*1024*1024) {
+        SIZE_T chunk = min(4*1024*1024, job->scan - off);
         SIZE_T want = min(chunk + 0x220, job->size - off);
         SIZE_T read = 0;
         if (ReadProcessMemory(job->h, job->base + off, buf, want, &read) && read > 0)
             job->result += ScanRegion(job->h, buf, read, (SIZE_T)(job->base + off), job->target, chunk,
-                                      &job->parsedWritten, &job->parsedVerified, job->t2rec, &job->t2n, 4);
+                                      &job->parsedWritten, &job->parsedVerified, &job->parsedWriteFailed,
+                                      &job->parsedUnread, job->t2rec, &job->t2n, 4);
     }
     free(buf);
     return 0;
 }
-static int PatchPid(DWORD pid, int target, int *outParsedWritten, int *outParsedVerified, SIZE_T *outT2, int *outT2N) {
+// 全局任务队列：大内存区分成 8MB 片段，线程做完一个再取下一个，避免某个
+// 超大区域把其余线程晾在一边（原先按区一任务，8 线程批处理要等最慢的）。
+typedef struct { ScanJob *jobs; const int *idx; int count; volatile LONG next; } ScanQueue;
+static DWORD WINAPI ScanQueueWorker(LPVOID p) {
+    ScanQueue *q = (ScanQueue*)p;
+    for (;;) {
+        LONG i = InterlockedIncrement(&q->next) - 1;
+        if (i >= q->count) break;
+        ScanWorker(&q->jobs[q->idx[i]]);
+    }
+    return 0;
+}
+static int RunScanJobs(ScanJob *jobs, const int *idx, int count) {
+    if (count <= 0) return 0;
+    ScanQueue q;
+    q.jobs = jobs; q.idx = idx; q.count = count; q.next = 0;
+    const int NT = 8;
+    int nt = count < NT ? count : NT;
+    HANDLE th[NT];
+    int made = 0;
+    for (int t = 0; t < nt; t++) {
+        HANDLE h = CreateThread(NULL, 0, ScanQueueWorker, &q, 0, NULL);
+        if (h) th[made++] = h;
+    }
+    if (made) WaitForMultipleObjects(made, th, TRUE, INFINITE);
+    for (int t = 0; t < made; t++) CloseHandle(th[t]);
+    int total = 0;
+    for (int i = 0; i < count; i++) total += jobs[idx[i]].result;
+    return total;
+}
+static int PatchPid(DWORD pid, int target, int *outParsedWritten, int *outParsedVerified,
+                    int *outParsedWriteFailed, int *outParsedUnread, SIZE_T *outT2, int *outT2N) {
     *outParsedWritten = 0;
     *outParsedVerified = 0;
+    *outParsedWriteFailed = 0;
+    *outParsedUnread = 0;
     *outT2N = 0;
     HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, pid);
     if (!h) return 0;
     int cap = 256;
     ScanJob *jobs = malloc(sizeof(ScanJob) * cap);
-    if (!jobs) { CloseHandle(h); return 0; }
-    int nj = 0;
+    int *idxP = malloc(sizeof(int) * cap);
+    int *idxM = malloc(sizeof(int) * cap);
+    if (!jobs || !idxP || !idxM) {
+        free(jobs); free(idxP); free(idxM);
+        CloseHandle(h);
+        return 0;
+    }
+    int nj = 0, nP = 0, nM = 0;
     unsigned char *addr = NULL;
     MEMORY_BASIC_INFORMATION mbi;
+    const SIZE_T SEG = 8 * 1024 * 1024;
     while (VirtualQueryEx(h, addr, &mbi, sizeof(mbi))) {
         SIZE_T base = (SIZE_T)mbi.BaseAddress;
         SIZE_T size = mbi.RegionSize;
         addr = (unsigned char*)(base + size);
         if (!WritableRegion(&mbi)) continue;
-        if (nj == cap) {
-            cap *= 2;
-            ScanJob *njobs = realloc(jobs, sizeof(ScanJob) * cap);
-            if (!njobs) break;
-            jobs = njobs;
+        int nseg = (int)((size + SEG - 1) / SEG);
+        if (nseg <= 0) continue;
+        if (nj + nseg > cap) {
+            int ncap = cap;
+            while (ncap < nj + nseg) ncap *= 2;
+            ScanJob *njobs = malloc(sizeof(ScanJob) * ncap);
+            int *np = malloc(sizeof(int) * ncap);
+            int *nm = malloc(sizeof(int) * ncap);
+            if (!njobs || !np || !nm) {
+                free(njobs); free(np); free(nm);
+                break;
+            }
+            memcpy(njobs, jobs, sizeof(ScanJob) * nj);
+            memcpy(np, idxP, sizeof(int) * nP);
+            memcpy(nm, idxM, sizeof(int) * nM);
+            free(jobs); free(idxP); free(idxM);
+            jobs = njobs; idxP = np; idxM = nm; cap = ncap;
         }
-        jobs[nj].h = h;
-        jobs[nj].base = (unsigned char*)base;
-        jobs[nj].size = size;
-        jobs[nj].target = target;
-        jobs[nj].result = 0;
-        nj++;
+        for (SIZE_T so = 0; so < size; so += SEG) {
+            SIZE_T scanLen = min(SEG, size - so);
+            SIZE_T readLen = min(scanLen + 0x220, size - so);
+            jobs[nj].h = h;
+            jobs[nj].base = (unsigned char*)(base + so);
+            jobs[nj].size = readLen;
+            jobs[nj].scan = scanLen;
+            jobs[nj].target = target;
+            jobs[nj].result = 0;
+            if (mbi.Type == MEM_PRIVATE) idxP[nP++] = nj;
+            else idxM[nM++] = nj;
+            nj++;
+        }
     }
-    int total = 0;
-    const int NT = 8;
-    for (int i = 0; i < nj; i += NT) {
-        HANDLE th[NT];
-        int nt = 0;
-        for (int t = 0; t < NT && i + t < nj; t++)
-            th[nt++] = CreateThread(NULL, 0, ScanWorker, &jobs[i + t], 0, NULL);
-        WaitForMultipleObjects(nt, th, TRUE, INFINITE);
-        for (int t = 0; t < nt; t++) { CloseHandle(th[t]); total += jobs[i + t].result; }
-    }
+    // 先扫私有堆；找到 t2/t3 就不再扫文件映射的 COW 页。
+    int total = RunScanJobs(jobs, idxP, nP);
+    BOOL found = total > 0;
+    for (int i = 0; i < nP && !found; i++)
+        if (jobs[idxP[i]].parsedWritten > 0 || jobs[idxP[i]].t2n > 0) found = TRUE;
+    if (!found) total += RunScanJobs(jobs, idxM, nM);
     for (int j = 0; j < nj; j++) {
         *outParsedWritten += jobs[j].parsedWritten;
         *outParsedVerified += jobs[j].parsedVerified;
+        *outParsedWriteFailed += jobs[j].parsedWriteFailed;
+        *outParsedUnread += jobs[j].parsedUnread;
         for (int k = 0; k < jobs[j].t2n; k++)
             RecAddr(outT2, outT2N, 4, jobs[j].t2rec[k]);
     }
-    free(jobs);
+    free(jobs); free(idxP); free(idxM);
     CloseHandle(h);
     return total;
 }
@@ -641,7 +872,8 @@ static int PatchPid(DWORD pid, int target, int *outParsedWritten, int *outParsed
 // 一个 ±16 MB 的高频窗口，每 20 ms 扫一轮，直到抓到 t3 或窗口结束。
 #define T2_SCAN_RADIUS 0x1000000
 typedef struct { DWORD pid; int target; SIZE_T center[4]; int n; ULONGLONG endTick; } T2ScanJob;
-static int ScanWindow(HANDLE h, unsigned char *buf, SIZE_T lo, SIZE_T hi, int target, int *parsedWritten, int *parsedVerified) {
+static int ScanWindow(HANDLE h, unsigned char *buf, SIZE_T lo, SIZE_T hi, int target,
+                      int *parsedWritten, int *parsedVerified, int *parsedWriteFailed, int *parsedUnread) {
     int patched = 0;
     unsigned char *addr = (unsigned char*)lo;
     MEMORY_BASIC_INFORMATION mbi;
@@ -656,7 +888,8 @@ static int ScanWindow(HANDLE h, unsigned char *buf, SIZE_T lo, SIZE_T hi, int ta
                 SIZE_T want = min(chunk + 0x220, e - off);
                 SIZE_T read = 0;
                 if (ReadProcessMemory(h, (BYTE*)off, buf, want, &read) && read > 0)
-                    patched += ScanRegion(h, buf, read, off, target, chunk, parsedWritten, parsedVerified, NULL, NULL, 0);
+                    patched += ScanRegion(h, buf, read, off, target, chunk, parsedWritten, parsedVerified,
+                                          parsedWriteFailed, parsedUnread, NULL, NULL, 0);
             }
         }
         if (next <= (SIZE_T)addr) break;
@@ -668,23 +901,42 @@ static DWORD WINAPI T2ScanThread(LPVOID p) {
     T2ScanJob *j = (T2ScanJob*)p;
     HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, j->pid);
     BOOL done = FALSE;
+    ULONGLONG verifyAt = 0;
     if (h) {
         unsigned char *buf = malloc(4 * 1024 * 1024 + 0x220);
         if (buf) {
             while (g_thrRunning && GetTickCount64() < j->endTick) {
-                int parsed = 0, parsedVerified = 0;
-                for (int c = 0; c < j->n && !parsedVerified; c++) {
+                int parsed = 0, parsedVerified = 0, parsedWriteFailed = 0, parsedUnread = 0;
+                for (int c = 0; c < j->n; c++) {
                     SIZE_T lo = j->center[c] > T2_SCAN_RADIUS ? j->center[c] - T2_SCAN_RADIUS : 0;
-                    ScanWindow(h, buf, lo, j->center[c] + T2_SCAN_RADIUS, j->target, &parsed, &parsedVerified);
+                    ScanWindow(h, buf, lo, j->center[c] + T2_SCAN_RADIUS, j->target,
+                               &parsed, &parsedVerified, &parsedWriteFailed, &parsedUnread);
                 }
                 if (parsedVerified > 0) {
                     VerifySetLocale(j->pid, 1);
-                    done = TRUE;
-                    break;
+                    if (!done) {
+                        done = TRUE;
+                        verifyAt = GetTickCount64();
+                        EnterCriticalSection(&g_patchCS);
+                        for (int i = 0; i < g_targetCount; i++)
+                            if (g_targets[i].pid == j->pid && g_targets[i].target == j->target) {
+                                g_targets[i].parsedDone = TRUE;
+                                break;
+                            }
+                        LeaveCriticalSection(&g_patchCS);
+                    }
+                } else if (parsedWriteFailed > 0) {
+                    VerifySetLocale(j->pid, 5);
+                } else if (parsedUnread > 0) {
+                    VerifySetLocale(j->pid, 3);
+                } else if (parsed > 0) {
+                    VerifySetLocale(j->pid, 2);
                 }
-                if (parsed > 0) VerifySetLocale(j->pid, 2);
+                // Keep sweeping briefly after the first hit so later copies are
+                // patched too, then stop; mirrors the 1.5 s stabilization pass.
+                if (done && GetTickCount64() - verifyAt >= 1500) break;
                 if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
-                Sleep(20);
+                Sleep(done ? 50 : 20);
             }
             free(buf);
         }
@@ -710,14 +962,17 @@ static volatile LONG g_fullScanBusy = 0;
 static int g_scanTurn = 0;
 static DWORD WINAPI FullScanThread(LPVOID p) {
     FullScanJob *j = (FullScanJob*)p;
-    int parsedWritten = 0, parsedVerified = 0;
+    int parsedWritten = 0, parsedVerified = 0, parsedWriteFailed = 0, parsedUnread = 0;
     SIZE_T t2[4]; int t2n = 0;
     ULONGLONG t0 = GetTickCount64();
-    int c = PatchPid(j->pid, j->target, &parsedWritten, &parsedVerified, t2, &t2n);
+    int c = PatchPid(j->pid, j->target, &parsedWritten, &parsedVerified, &parsedWriteFailed,
+                     &parsedUnread, t2, &t2n);
     ULONGLONG dur = GetTickCount64() - t0;
     if (dur >= 500)
         PinLog("scan slow pid=%lu ms=%llu", (unsigned long)j->pid, (unsigned long long)dur);
     if (parsedVerified > 0) VerifySetLocale(j->pid, 1);
+    else if (parsedWriteFailed > 0) VerifySetLocale(j->pid, 5);
+    else if (parsedUnread > 0) VerifySetLocale(j->pid, 3);
     else if (parsedWritten > 0) VerifySetLocale(j->pid, 2);
     EnterCriticalSection(&g_patchCS);
     for (int i = 0; i < g_targetCount; i++) {
@@ -771,7 +1026,8 @@ static ClientOffsets g_offAnniversary  = { 0, 0, 0, 0, 0 };  // _anniversary_  �
 static ClientOffsets g_offClassicTitan = { 0, 0, 0, 0, 0 };  // _classic_titan_ 时光服
 static ClientOffsets g_offClassic      = { 0, 0, 0, 0, 0 };  // _classic_      熊猫人怀旧
 static BOOL OffReady(const ClientOffsets *o) {
-    return o && o->uncensor_rva && o->svc_rva && o->region_rva && o->sig_rva && o->svc_value_off;
+    // region_rva 只用于日志探测，不参与写入；缺它不应阻止已有偏移生效。
+    return o && o->uncensor_rva && o->svc_rva && o->sig_rva && o->svc_value_off;
 }
 static const ClientOffsets *OffForKind(ClientKind k) {
     switch (k) {
@@ -1183,7 +1439,8 @@ static BOOL ScanWowOffsets(HANDLE h, BYTE *base, ClientOffsets *out) {
            (unsigned long)out->uncensor_rva, (unsigned long)out->svc_rva,
            (unsigned long)out->region_rva, (unsigned long)out->sig_rva,
            (unsigned long)out->svc_value_off, (unsigned long long)svcPtr, (int)nameFound, (int)tripleFound);
-    return out->uncensor_rva && out->region_rva && out->sig_rva && out->svc_value_off;
+    // region 只是诊断信息；新版本找不到 getter 时仍应保存可用的其余偏移。
+    return out->uncensor_rva && out->svc_rva && out->sig_rva && out->svc_value_off;
 }
 
 static void GetIniPath(wchar_t *path, DWORD cap) {
@@ -1206,9 +1463,25 @@ static const wchar_t *SectionForKind(ClientKind k) {
     }
 }
 
+static const char *BuildToken(char *line, int idx) {
+    char *p = line;
+    for (int i = 0; i < idx; i++) {
+        p = strchr(p, '|');
+        if (!p) return NULL;
+        p++;
+    }
+    return p;
+}
+static BOOL BuildTokenIs(const char *tok, const char *want) {
+    size_t n = strlen(want);
+    if (_strnicmp(tok, want, n) != 0) return FALSE;
+    char c = tok[n];
+    return c == '|' || c == '\r' || c == '\n' || c == 0;
+}
 static void GetExeVersion(const wchar_t *path, wchar_t *out, DWORD cap) {
     out[0] = 0;
-    // 优先读安装根的 .build.info：Version!STRING:0 字段就是 12.1.7.71319
+    // 优先读安装根的 .build.info：Version!STRING:0 字段就是 12.1.7.71319。
+    // 一个安装可能有多行产品，按客户端类型（Product 列）选对应行，不能只取第一行。
     {
         wchar_t root[1200];
         wcsncpy(root, path, 1199);
@@ -1222,18 +1495,45 @@ static void GetExeVersion(const wchar_t *path, wchar_t *out, DWORD cap) {
             FILE *bf = _wfopen(root, L"rb");
             if (bf) {
                 char head[4096] = "", line[4096] = "";
-                if (fgets(head, sizeof(head), bf) && fgets(line, sizeof(line), bf)) {
-                    int idx = -1, i = 0;
-                    for (char *tok = strtok(head, "|\r\n"); tok; tok = strtok(NULL, "|\r\n"), i++)
-                        if (strncmp(tok, "Version", 7) == 0) { idx = i; break; }
-                    if (idx >= 0) {
-                        i = 0;
-                        for (char *tok = strtok(line, "|\r\n"); tok; tok = strtok(NULL, "|\r\n"), i++)
-                            if (i == idx) {
-                                MultiByteToWideChar(CP_UTF8, 0, tok, -1, out, cap);
-                                break;
-                            }
+                const ClientMeta *meta = MetaForKind(KindFromPath(path));
+                char want[32] = "";
+                if (meta) {
+                    size_t wl = wcslen(meta->product);
+                    if (wl < sizeof(want)) {
+                        for (size_t wi = 0; wi < wl; wi++) want[wi] = (char)meta->product[wi];
+                        want[wl] = 0;
                     }
+                }
+                if (fgets(head, sizeof(head), bf)) {
+                    int idxVer = -1, idxProd = -1, i = 0;
+                    // 手动按 '|' 数空列，不能直接用 strtok（它会跳过空字段，列号会错位）。
+                    for (char *hp = head;; i++) {
+                        char *bar = strchr(hp, '|');
+                        size_t hl = bar ? (size_t)(bar - hp) : strlen(hp);
+                        while (hl && (hp[hl - 1] == '\r' || hp[hl - 1] == '\n')) hl--;
+                        if (hl >= 7 && strncmp(hp, "Version", 7) == 0) idxVer = i;
+                        else if (hl >= 7 && strncmp(hp, "Product", 7) == 0) idxProd = i;
+                        if (!bar) break;
+                        hp = bar + 1;
+                    }
+                    char ver[64] = "";
+                    BOOL needMatch = (idxProd >= 0 && want[0]);
+                    while (idxVer >= 0 && fgets(line, sizeof(line), bf)) {
+                        const char *vt = BuildToken(line, idxVer);
+                        if (!vt) continue;
+                        if (needMatch) {
+                            const char *pt = BuildToken(line, idxProd);
+                            // 多产品安装里找不到对应产品行时宁可跳过版本校验，
+                            // 也不能拿第一行（可能是正式服）去比另一个客户端。
+                            if (!pt || !BuildTokenIs(pt, want)) continue;
+                        }
+                        size_t vn = 0;
+                        while (vt[vn] && vt[vn] != '|' && vt[vn] != '\r' && vt[vn] != '\n' && vn < sizeof(ver) - 1)
+                            ver[vn] = vt[vn], vn++;
+                        ver[vn] = 0;
+                        break;
+                    }
+                    if (ver[0]) MultiByteToWideChar(CP_UTF8, 0, ver, -1, out, cap);
                 }
                 fclose(bf);
             }
@@ -1711,7 +2011,7 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
     if (!off) {
         // 无法识别的安装目录（不在已知客户端列表里）：不处理，避免后续空指针。
         PinLog("skip unknown client pid=%lu", (unsigned long)pid);
-        VerifyUpdate(pid, (int)kind, 3, 2, 4, 4);
+        VerifyUpdate(pid, (int)kind, 3, 4, 4, 4);
         VerifyMarkLocale(pid, kind, path, havePath, FALSE);
         CloseHandle(h);
         return 0;
@@ -1730,7 +2030,7 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
             PinLog("scan failed kind=%d pid=%lu", (int)kind, (unsigned long)pid);
             LogMsg(L"偏移扫描失败，请确认游戏已到登录界面后重试");
         }
-        VerifyUpdate(pid, (int)kind, 3, 2, 4, 4);
+        VerifyUpdate(pid, (int)kind, 3, scanOk ? 2 : 6, 4, 4);
         VerifyMarkLocale(pid, kind, path, havePath, FALSE);
         CloseHandle(h);
         return 0;
@@ -2066,7 +2366,6 @@ static void PatchAll(void) {
             for (int d = 0; d < g_doneN; d++) if (g_done[d] == pids[i]) { g_done[d] = g_done[--g_doneN]; break; }
         }
     }
-    int jackpot = 0;
     FILETIME nowft; GetSystemTimeAsFileTime(&nowft);
     ULONGLONG nowFile = ((ULONGLONG)nowft.dwHighDateTime << 32) | nowft.dwLowDateTime;
     BOOL canScan[MAX_PROC] = { FALSE };
@@ -2086,9 +2385,6 @@ static void PatchAll(void) {
                 canScan[i] = TRUE;  // 还没写进运行时解析表：参与全量扫描轮转
             }
         }
-        if (g_targets[i].target == 6) jackpot = 1;
-        else if (g_targets[i].target == 2) jackpot = 2;
-        else if (g_targets[i].target == 1) jackpot = 3;
     }
     // 全量扫描慢（实测可达 25 秒），同一时间只跑一个；按 g_scanTurn 轮转，
     // 多开时每个客户端在启动窗口内都能轮到，避免第一个进程一直占着扫描槽。
@@ -2111,9 +2407,6 @@ static void PatchAll(void) {
             break;
         }
     }
-    if (jackpot == 1) LogMsg(L"你中奖了！扎昆守护着你！");
-    if (jackpot == 2) LogMsg(L"龙飞走了，堡垒化了…");
-    if (jackpot == 3) LogMsg(L"光源远征了…");
     LeaveCriticalSection(&g_patchCS);
 }
 static void TrayShow(void) { Shell_NotifyIconW(NIM_ADD, &g_nid); }
@@ -2156,9 +2449,11 @@ static DWORD WINAPI PollThread(LPVOID) {
     return 0;
 }
 static const wchar_t *VerifySkipText(int code) {
+    if (code == 2) return L"已抓取，重启游戏";
     if (code == 3) return L"非国服";
     if (code == 4) return L"未适配";
     if (code == 5) return L"窗口已过";
+    if (code == 6) return L"抓取失败";
     return L"未配置";
 }
 // 只显示最新启动的客户端，一行。处理中的短窗口不显示文案，只报最终回读结果。
@@ -2199,12 +2494,13 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor) {
         applicable++;
         if (r->vLocale == 1) {
             ok++;
-            int tv = 0;
+            int tv = -1;
             for (int k = 0; k < ntgt; k++) if (tPid[k] == r->pid) { tv = tVal[k]; break; }
-            if (tv) swprintf(loc, 40, L"界面√ %d.0", tv);
+            if (tv >= 0) swprintf(loc, 40, L"界面√ %d.0", tv + 1);
             else wcscpy(loc, L"界面√");
         } else if (r->vLocale == 2) { bad++; wcscpy(loc, L"界面值不对"); }
         else if (r->vLocale == 3) { unread++; wcscpy(loc, L"界面未读回"); }
+        else if (r->vLocale == 5) { bad++; wcscpy(loc, L"界面写入失败"); }
         else pending++;
     }
 
