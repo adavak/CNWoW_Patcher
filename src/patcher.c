@@ -42,7 +42,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.23.0"
+#define APP_VER  L"v1.24.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -713,12 +713,70 @@ static BYTE *FindWowModuleBase(DWORD pid) {
     return base;
 }
 
+// 日志只保留最近 20 次运行（含当前；每次启动先写 "session start"），
+// 另有 4 MB 上限兜底，避免 %TEMP%\cnwow_pin.log 无限增长。
+#define PIN_LOG_MAX_SESSIONS 20
+#define PIN_LOG_MAX_BYTES (4 * 1024 * 1024)
+
+static void TrimPinLog(const wchar_t *path) {
+    FILE *f = _wfopen(path, L"rb");
+    if (!f) return;
+    if (_fseeki64(f, 0, SEEK_END) != 0) { fclose(f); return; }
+    long long sz = _ftelli64(f);
+    if (sz <= 0) { fclose(f); return; }
+    long long readStart = sz > PIN_LOG_MAX_BYTES ? sz - PIN_LOG_MAX_BYTES : 0;
+    size_t len = (size_t)(sz - readStart);
+    if (_fseeki64(f, readStart, SEEK_SET) != 0) { fclose(f); return; }
+    char *buf = (char*)malloc(len + 1);
+    if (!buf) { fclose(f); return; }
+    size_t got = fread(buf, 1, len, f);
+    fclose(f);
+    buf[got] = 0;
+    size_t base = 0;
+    if (readStart > 0) {
+        // 从中间读起时，丢掉第一行残片，只按完整行判断会话。
+        char *nl = (char*)memchr(buf, '\n', got);
+        if (!nl) { free(buf); return; }
+        base = (size_t)(nl - buf) + 1;
+    }
+    const char *marker = "session start";
+    size_t mlen = strlen(marker);
+    size_t keep = base;
+    int found = 0;
+    size_t end = got;
+    while (end > base) {
+        while (end > base && buf[end - 1] == '\n') end--;  // 跳过行尾换行（含 CRLF）
+        if (end <= base) break;
+        size_t start = end;
+        while (start > base && buf[start - 1] != '\n') start--;
+        if (end - start >= mlen && memcmp(buf + start, marker, mlen) == 0) {
+            // 当前会话的 session start 还没写：保留 19 个旧会话，加上当前共 20。
+            if (++found == PIN_LOG_MAX_SESSIONS - 1) { keep = start; break; }
+        }
+        end = start;
+    }
+    if (got - keep > PIN_LOG_MAX_BYTES) {
+        size_t target = got - PIN_LOG_MAX_BYTES;
+        if (target > keep) {
+            char *nl = (char*)memchr(buf + target, '\n', got - target);
+            keep = nl ? (size_t)(nl - buf) + 1 : got;
+        }
+    }
+    if (readStart == 0 && keep == 0) { free(buf); return; }
+    FILE *w = _wfopen(path, L"wb");
+    if (!w) { free(buf); return; }
+    fwrite(buf + keep, 1, got - keep, w);
+    fclose(w);
+    free(buf);
+}
+
 static FILE *g_pinLog = NULL;
 static void PinLog(const char *fmt, ...) {
     if (!g_pinLog) {
         wchar_t wpath[MAX_PATH];
         GetTempPathW(MAX_PATH, wpath);
         wcscat(wpath, L"cnwow_pin.log");
+        TrimPinLog(wpath);
         char path[MAX_PATH * 4];
         WideCharToMultiByte(CP_ACP, 0, wpath, -1, path, sizeof(path), NULL, NULL);
         g_pinLog = fopen(path, "a");
@@ -962,17 +1020,20 @@ static BOOL ScanWowOffsets(HANDLE h, BYTE *base, ClientOffsets *out) {
 
     DWORD svcValueOff = 0;
     ULONGLONG svcPtr = 0;
+    BOOL nameFound = FALSE, tripleFound = FALSE;
     if (ReadProcessMemory(h, base + (uncRva - 0xB8), &svcPtr, 8, NULL) && svcPtr) {
         BYTE obj[0x400];
         SIZE_T got = 0;
         if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcPtr, obj, sizeof(obj), &got)) {
             DWORD namePos = 0;
             if (MemFind(obj, (DWORD)got, "overrideArchive", &namePos)) {
+                nameFound = TRUE;
                 for (DWORD k = namePos; k + 12 <= got; k++) {
                     if (*(DWORD*)(obj + k) == 0x3F800000 &&
                         *(DWORD*)(obj + k + 4) == 1 &&
                         *(DWORD*)(obj + k + 8) == 1) {
                         svcValueOff = k;
+                        tripleFound = TRUE;
                         break;
                     }
                 }
@@ -985,10 +1046,10 @@ static BOOL ScanWowOffsets(HANDLE h, BYTE *base, ClientOffsets *out) {
     out->sig_rva = sigRva;
     out->region_rva = regionRva;
     out->svc_value_off = svcValueOff;
-    PinLog("scan: u=0x%lX svc=0x%lX region=0x%lX sig=0x%lX voff=0x%lX",
+    PinLog("scan: u=0x%lX svc=0x%lX region=0x%lX sig=0x%lX voff=0x%lX svcptr=0x%llX name=%d triple=%d",
            (unsigned long)out->uncensor_rva, (unsigned long)out->svc_rva,
            (unsigned long)out->region_rva, (unsigned long)out->sig_rva,
-           (unsigned long)out->svc_value_off);
+           (unsigned long)out->svc_value_off, (unsigned long long)svcPtr, (int)nameFound, (int)tripleFound);
     return out->uncensor_rva && out->region_rva && out->sig_rva && out->svc_value_off;
 }
 
@@ -1291,36 +1352,41 @@ static ULONGLONG RealSvcPtr(HANDLE h, BYTE *base, DWORD svcRva) {
     return svc;
 }
 
-static void SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLONG *zeroStr) {
+static void SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLONG *zeroStr, BOOL fullViews) {
     ULONGLONG svcObj = RealSvcPtr(h, base, svcRva);
     SIZE_T written = 0;
     if (!svcObj) return;
     ULONGLONG zero4 = 0;
-    if (!*zeroStr) {
-        ULONGLONG one = 0;
-        const DWORD slots[4] = { 0x08, 0x50, 0x118, 0x160 };
-        for (int i = 0; i < 4 && !one; i++) {
-            ULONGLONG q = 0;
-            if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + slots[i], &q, 8, NULL) && q) {
-                BYTE sb = 0;
-                if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)q, &sb, 1, NULL) && sb == '1') one = q;
+    // 12.x 正式服/无限服的服务对象布局：0x08/0x50/0x118/0x160 是字符串视图，
+    // 0x10/0x14/0x18 是浮点/整数视图。经典系（5.5/1.15 等）布局不同，这些
+    // 偏移可能是指针；只写扫描验证过的数值三元组（voff），避免写坏指针。
+    if (fullViews) {
+        if (!*zeroStr) {
+            ULONGLONG one = 0;
+            const DWORD slots[4] = { 0x08, 0x50, 0x118, 0x160 };
+            for (int i = 0; i < 4 && !one; i++) {
+                ULONGLONG q = 0;
+                if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + slots[i], &q, 8, NULL) && q) {
+                    BYTE sb = 0;
+                    if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)q, &sb, 1, NULL) && sb == '1') one = q;
+                }
+            }
+            *zeroStr = FindZeroLiteral(h, one);
+            if (!*zeroStr && one) {
+                BYTE *p = (BYTE*)VirtualAllocEx(h, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                const char z[2] = { '0', 0 };
+                if (p && WriteProcessMemory(h, p, z, 2, &written)) *zeroStr = (ULONGLONG)(ULONG_PTR)p;
             }
         }
-        *zeroStr = FindZeroLiteral(h, one);
-        if (!*zeroStr && one) {
-            BYTE *p = (BYTE*)VirtualAllocEx(h, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-            const char z[2] = { '0', 0 };
-            if (p && WriteProcessMemory(h, p, z, 2, &written)) *zeroStr = (ULONGLONG)(ULONG_PTR)p;
+        if (*zeroStr) {
+            const DWORD slots[4] = { 0x08, 0x50, 0x118, 0x160 };
+            for (int i = 0; i < 4; i++)
+                WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + slots[i], zeroStr, 8, &written);
         }
+        WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + 0x10, &zero4, 4, &written);
+        WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + 0x14, &zero4, 4, &written);
+        WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + 0x18, &zero4, 4, &written);
     }
-    if (*zeroStr) {
-        const DWORD slots[4] = { 0x08, 0x50, 0x118, 0x160 };
-        for (int i = 0; i < 4; i++)
-            WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + slots[i], zeroStr, 8, &written);
-    }
-    WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + 0x10, &zero4, 4, &written);
-    WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + 0x14, &zero4, 4, &written);
-    WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + 0x18, &zero4, 4, &written);
     if (!voff) voff = 0x120;
     WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff, &zero4, 4, &written);
     WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff + 4, &zero4, 4, &written);
@@ -1436,6 +1502,7 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
             ClientOffsets sc;
             BOOL scanOk = FALSE;
             ULONGLONG scanEnd = GetTickCount64() + 5000;
+            PinLog("rescan begin kind=%d pid=%lu", (int)kind, (unsigned long)pid);
             while (!scanOk && GetTickCount64() < scanEnd) {
                 scanOk = ScanWowOffsets(h, base, &sc);
                 if (!scanOk) {
@@ -1498,6 +1565,9 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
     LONG writes = 0;
     LONG fails = 0;
     ULONGLONG zeroStr = 0;
+    // 只有 12.x 正式服/无限服使用完整的服务对象视图；经典系只写扫描验证过的
+    // 数值三元组，避免把不同布局里的指针写坏（5.5.4 实测崩溃）。
+    BOOL fullViews = (kind == CK_RETAIL || kind == CK_FOREVER);
     // 主线程：启动 10 秒内满速盲写默认值字节（ntdll 直写，另一个写线程
     // 同时参与）。不压 region，游戏正常上报 CN。观察式实测抢不进 1~2µs
     // 的存-读窗口，只能写覆盖。
@@ -1506,13 +1576,13 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
             fails = 0;
             writes++;
             if ((writes & 0xFF) == 0)
-                SvcNormalize(h, base, off->svc_rva, off->svc_value_off, &zeroStr);
+                SvcNormalize(h, base, off->svc_rva, off->svc_value_off, &zeroStr, fullViews);
             if ((writes & 0xFFF) == 0 && WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
         } else if (++fails > 64) {
             break;  // 目标已退出或不可访问，线程不再空转
         }
     }
-    SvcNormalize(h, base, off->svc_rva, off->svc_value_off, &zeroStr);
+    SvcNormalize(h, base, off->svc_rva, off->svc_value_off, &zeroStr, fullViews);
     if (writes > 0)
         LogMsg(L"反和谐: overrideArchive 默认值已锁定 (pid %lu, %ld 次, rva 0x%lX)", (unsigned long)pid, writes, (unsigned long)rva);
     CloseHandle(h);
@@ -2355,6 +2425,7 @@ static LRESULT CALLBACK LogWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
+    PinLog("session start pid=%lu", (unsigned long)GetCurrentProcessId());
 
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
     if (u32) {
