@@ -42,7 +42,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.24.0"
+#define APP_VER  L"v1.24.1"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -1356,6 +1356,21 @@ static void SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLO
     ULONGLONG svcObj = RealSvcPtr(h, base, svcRva);
     SIZE_T written = 0;
     if (!svcObj) return;
+    // 偏移可能来自 ini（本次不扫描），写入线程会在服务对象就绪前启动。
+    // 写之前必须确认 svcObj 真的是 overrideArchive 的 CVar，并且 +voff 是
+    // 数值三元组（1.0/1/1 或 0/0/0）；对象不对时那里可能是指针，清零会崩
+    // （5.5.4 实测启动 1 秒闪退）。
+    BYTE obj[0x400];
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj, obj, sizeof(obj), &got) || got < 12) return;
+    DWORD namePos = 0;
+    if (!MemFind(obj, (DWORD)got, "overrideArchive", &namePos)) return;
+    if (!voff) voff = 0x120;
+    DWORD cur[3] = {0};
+    if (!ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff, cur, sizeof(cur), &got) || got != sizeof(cur)) return;
+    BOOL atOne = (cur[0] == 0x3F800000 && cur[1] == 1 && cur[2] == 1);
+    BOOL atZero = (cur[0] == 0 && cur[1] == 0 && cur[2] == 0);
+    if (!atOne && !atZero) return;
     ULONGLONG zero4 = 0;
     // 12.x 正式服/无限服的服务对象布局：0x08/0x50/0x118/0x160 是字符串视图，
     // 0x10/0x14/0x18 是浮点/整数视图。经典系（5.5/1.15 等）布局不同，这些
@@ -1387,7 +1402,6 @@ static void SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLO
         WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + 0x14, &zero4, 4, &written);
         WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + 0x18, &zero4, 4, &written);
     }
-    if (!voff) voff = 0x120;
     WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff, &zero4, 4, &written);
     WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff + 4, &zero4, 4, &written);
     WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff + 8, &zero4, 4, &written);
