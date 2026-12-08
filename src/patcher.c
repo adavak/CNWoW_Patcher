@@ -42,7 +42,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.2.0"
+#define APP_VER  L"v1.2.1"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -784,9 +784,27 @@ static const wchar_t *SectionForKind(ClientKind k) {
     }
 }
 
+static const char *BuildToken(char *line, int idx) {
+    char *p = line;
+    for (int i = 0; i < idx; i++) {
+        p = strchr(p, '|');
+        if (!p) return NULL;
+        p++;
+    }
+    return p;
+}
+static BOOL BuildTokenIs(const char *tok, const char *want) {
+    size_t n = strlen(want);
+    if (_strnicmp(tok, want, n) != 0) return FALSE;
+    char c = tok[n];
+    return c == '|' || c == '\r' || c == '\n' || c == 0;
+}
 static void GetExeVersion(const wchar_t *path, wchar_t *out, DWORD cap) {
     out[0] = 0;
-    // Prefer the install root .build.info: the Version!STRING:0 field is e.g. 12.1.7.71319
+    // Prefer the install root .build.info: the Version!STRING:0 field is e.g. 12.1.7.71319.
+    // A shared install may have one row per product, so pick the row matching this
+    // client's Product instead of blindly taking the first data row.
+    // Only SaveOffsets calls this, to fill ini comment lines; startup never reads it.
     {
         wchar_t root[1200];
         wcsncpy(root, path, 1199);
@@ -800,18 +818,45 @@ static void GetExeVersion(const wchar_t *path, wchar_t *out, DWORD cap) {
             FILE *bf = _wfopen(root, L"rb");
             if (bf) {
                 char head[4096] = "", line[4096] = "";
-                if (fgets(head, sizeof(head), bf) && fgets(line, sizeof(line), bf)) {
-                    int idx = -1, i = 0;
-                    for (char *tok = strtok(head, "|\r\n"); tok; tok = strtok(NULL, "|\r\n"), i++)
-                        if (strncmp(tok, "Version", 7) == 0) { idx = i; break; }
-                    if (idx >= 0) {
-                        i = 0;
-                        for (char *tok = strtok(line, "|\r\n"); tok; tok = strtok(NULL, "|\r\n"), i++)
-                            if (i == idx) {
-                                MultiByteToWideChar(CP_UTF8, 0, tok, -1, out, cap);
-                                break;
-                            }
+                const ClientMeta *meta = MetaForKind(KindFromPath(path));
+                char want[32] = "";
+                if (meta) {
+                    size_t wl = wcslen(meta->product);
+                    if (wl < sizeof(want)) {
+                        for (size_t wi = 0; wi < wl; wi++) want[wi] = (char)meta->product[wi];
+                        want[wl] = 0;
                     }
+                }
+                if (fgets(head, sizeof(head), bf)) {
+                    int idxVer = -1, idxProd = -1, i = 0;
+                    // Count empty columns manually: strtok skips them and shifts indices.
+                    for (char *hp = head;; i++) {
+                        char *bar = strchr(hp, '|');
+                        size_t hl = bar ? (size_t)(bar - hp) : strlen(hp);
+                        while (hl && (hp[hl - 1] == '\r' || hp[hl - 1] == '\n')) hl--;
+                        if (hl >= 7 && strncmp(hp, "Version", 7) == 0) idxVer = i;
+                        else if (hl >= 7 && strncmp(hp, "Product", 7) == 0) idxProd = i;
+                        if (!bar) break;
+                        hp = bar + 1;
+                    }
+                    char ver[64] = "";
+                    BOOL needMatch = (idxProd >= 0 && want[0]);
+                    while (idxVer >= 0 && fgets(line, sizeof(line), bf)) {
+                        const char *vt = BuildToken(line, idxVer);
+                        if (!vt) continue;
+                        if (needMatch) {
+                            const char *pt = BuildToken(line, idxProd);
+                            // In a multi-product install, skip rows for other products;
+                            // never write another client's version.
+                            if (!pt || !BuildTokenIs(pt, want)) continue;
+                        }
+                        size_t vn = 0;
+                        while (vt[vn] && vt[vn] != '|' && vt[vn] != '\r' && vt[vn] != '\n' && vn < sizeof(ver) - 1)
+                            ver[vn] = vt[vn], vn++;
+                        ver[vn] = 0;
+                        break;
+                    }
+                    if (ver[0]) MultiByteToWideChar(CP_UTF8, 0, ver, -1, out, cap);
                 }
                 fclose(bf);
             }

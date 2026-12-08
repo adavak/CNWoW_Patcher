@@ -13,7 +13,7 @@ Detection:
   - overrideArchive string -> registration function -> sete bl + store bl
   - svc pointer = uncensor byte - 0xB8 (same CVar block layout in 12.1.7/wowf)
   - svc_value_off: offset inside the service object of the 1.0/1/1 value fields
-  - region: tiny getter returning 5 (CN) that has direct callers
+  - region: tiny getter returning 5 (CN); diagnostic only, never used for writes
 """
 import argparse
 import ctypes
@@ -413,8 +413,8 @@ def main():
             raise SystemExit("refusing to write: svc_value_off not found")
         if r["region_rva"] is None:
             print("warning: no region candidate found; writing region_rva = 0 (diagnostic only)")
-        if not r["region_cands"] or r["region_cands"][0][2] == 0:
-            raise SystemExit("region candidate has no direct callers; verify manually before --write")
+        elif not r["region_cands"] or r["region_cands"][0][2] == 0:
+            print("warning: region candidate has no direct callers; region_rva is diagnostic only")
         write_ini(args.ini, section, {
             "uncensor_rva": r["uncensor_rva"], "svc_rva": r["svc_rva"],
             "region_rva": r["region_rva"] or 0, "sig_rva": r["sig_rva"],

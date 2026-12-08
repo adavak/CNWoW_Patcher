@@ -29,11 +29,11 @@ The code section is Warden-protected, so only data can be changed. Before writin
 |---|---|
 | `uncensor_rva` | overrideArchive default byte |
 | `svc_rva` | StartupService object pointer |
-| `region_rva` | region global |
+| `region_rva` | region global (diagnostic only; never written) |
 | `sig_rva` | registration code `sete bl` (`0F 94 C3`) signature |
 | `svc_value_off` | default-value field offset inside the service object (default `0x120`) |
 
-The `version` / `sha256` comment lines are for manual reference only (the program does not read them). When the signature check fails after a client update, the tool automatically rescans the new offsets, writes them to the ini and asks you to restart the game — no rebuild needed. Missing or invalid values fall back to the built-in defaults.
+The `version` / `sha256` comment lines are for manual reference only (the program does not read them). `.build.info` is read only while scanning, to fill those comment lines; the startup path never reads it. When the signature check fails after a client update, the tool automatically rescans the new offsets, writes them to the ini and asks you to restart the game — no rebuild needed. Missing or invalid values are treated as unconfigured and trigger an automatic scan on the next launch.
 
 ## Scanning
 
@@ -48,7 +48,7 @@ python tools/scan_offsets.py "X:\...\_retail_\Wow.exe" --write   # or pass the e
 
 Without arguments it detects a running `Wow.exe` / `WowClassic.exe`; with an explicit path, point it at the matching client directory.
 
-The script only reads the process; `--write` only edits the ini. A wrong `region_rva` can corrupt memory — check the candidate list before writing.
+The script only reads the process; `--write` only edits the ini. `region_rva` is diagnostic only and never used for writes; if no candidate is found the scanner writes 0.
 
 ## Build
 
@@ -58,11 +58,18 @@ Requires [w64devkit](https://github.com/skeeto/w64devkit):
 windres -c 65001 src/resource.rc -O coff -o resource.o
 gcc -O2 -s -municode -finput-charset=UTF-8 -o "WoW Harmonizer.exe" src/patcher.c \
     resource.o -luser32 -lkernel32 -ladvapi32 -lshell32 -lcomctl32 -lole32 -loleaut32 -lwbemuuid -lbcrypt -lversion -mwindows
+gcc -O2 -mconsole -finput-charset=UTF-8 -o selftest.exe tests/selftest.c \
+    -luser32 -lgdi32 -lkernel32 -ladvapi32 -lshell32 -lcomctl32 -lole32 -loleaut32 -lwbemuuid -lbcrypt -lversion
+./selftest.exe
 ```
+
+The release workflow runs the same self-test before packaging; a failing test blocks the release.
 
 ## Files
 
 - `src/patcher.c` — C source (Win32 GUI)
+- `tests/selftest.c` — dependency-free self-test
+- `.github/workflows/release.yml` — build, self-test, package and publish on tags
 - `WoW Harmonizer.exe` — built by Actions, downloaded from Releases
 - `WoW Harmonizer.ini` — offset config
 - `tools/scan_offsets.py` — offset scanner (requires `pefile`)
