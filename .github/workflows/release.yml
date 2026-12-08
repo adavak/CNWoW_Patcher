@@ -21,6 +21,10 @@ jobs:
         shell: pwsh
         run: |
           Invoke-WebRequest -Uri "https://github.com/skeeto/w64devkit/releases/download/v2.9.0/w64devkit-x64-2.9.0.7z.exe" -OutFile w64devkit.exe
+          # Match the x64 asset digest from https://github.com/skeeto/w64devkit/releases/expanded_assets/v2.9.0
+          $expected = 'bff1d13fc2718eebd93548cf37f8d0332d925458d5e99506cff8f46eb5a9de5a'
+          $actual = (Get-FileHash -LiteralPath 'w64devkit.exe' -Algorithm SHA256 -ErrorAction Stop).Hash
+          if ($actual -ne $expected) { throw "Unexpected w64devkit SHA-256: $actual" }
           .\w64devkit.exe -y -oC:\w64devkit
           echo "C:\w64devkit\w64devkit\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8
 
@@ -40,6 +44,8 @@ jobs:
           if (-not $prev) { $prev = git rev-list --max-parents=0 HEAD }
           $changelog = git log --pretty=format:"- %s" "$prev..$tag"
           Compress-Archive -Path "CN-WoW Patcher.exe","CN-WoW Patcher.ini","README.md" -DestinationPath "CNWoW_Patcher-$tag.zip"
+          $zipSha = (Get-FileHash -LiteralPath "CNWoW_Patcher-$tag.zip" -Algorithm SHA256 -ErrorAction Stop).Hash
+          echo "zip_sha=$zipSha" >> $env:GITHUB_OUTPUT
           echo "exe_sha=$exeSha" >> $env:GITHUB_OUTPUT
           echo "changelog<<EOF" >> $env:GITHUB_OUTPUT
           $changelog >> $env:GITHUB_OUTPUT
@@ -52,6 +58,7 @@ jobs:
           name: CN-WoW Patcher ${{ github.ref_name }}
           body: |
             **CN-WoW Patcher.exe**  SHA256: `${{ steps.checksums.outputs.exe_sha }}`
+            **CNWoW_Patcher-${{ github.ref_name }}.zip**  SHA256: `${{ steps.checksums.outputs.zip_sha }}`
 
             ## 更新
             ${{ steps.checksums.outputs.changelog }}

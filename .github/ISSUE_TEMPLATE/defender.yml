@@ -1,0 +1,38 @@
+name: Microsoft Defender 检测报告
+description: 报告某个发布附件的检测记录，供维护者核对和跟进。
+title: "[Defender] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请保持隔离，无需还原或运行程序。请勿上传程序、完整保护日志或包含用户名和本机路径的截图。
+        GitHub Issue 供维护者跟踪。若怀疑误报，维护者可用与该版本 SHA-256 一致的原始发布文件[提交微软复核](https://www.microsoft.com/en-us/wdsi/filesubmission)。
+  - type: input
+    id: release
+    attributes:
+      label: GitHub Release 链接
+    validations:
+      required: true
+  - type: input
+    id: detection
+    attributes:
+      label: Defender 检测名称
+      description: 请复制保护历史记录中的完整名称。
+    validations:
+      required: true
+  - type: input
+    id: artifact
+    attributes:
+      label: 被检测的文件名
+      description: 填写 EXE 或 ZIP 文件名即可，请省略本机路径。
+    validations:
+      required: true
+  - type: input
+    id: digest
+    attributes:
+      label: 已知的 SHA-256（选填）
+      description: 注明属于 EXE 还是 ZIP，以及来自发布页还是本地计算。文件已隔离时可以留空。
+  - type: input
+    id: intelligence
+    attributes:
+      label: Defender 安全智能版本（选填）
