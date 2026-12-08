@@ -42,7 +42,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.1.0"
+#define APP_VER  L"v1.1.2"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -380,12 +380,72 @@ static BYTE *FindWowModuleBase(DWORD pid) {
     return base;
 }
 
+// Keep only the last 20 runs in the log (each run starts with "session start");
+// a 4 MB cap is a hard backstop. Prevents %TEMP%\wowharmonizer_pin.log from
+// growing without bound.
+#define PIN_LOG_MAX_SESSIONS 20
+#define PIN_LOG_MAX_BYTES (4 * 1024 * 1024)
+
+static void TrimPinLog(const wchar_t *path) {
+    FILE *f = _wfopen(path, L"rb");
+    if (!f) return;
+    if (_fseeki64(f, 0, SEEK_END) != 0) { fclose(f); return; }
+    long long sz = _ftelli64(f);
+    if (sz <= 0) { fclose(f); return; }
+    long long readStart = sz > PIN_LOG_MAX_BYTES ? sz - PIN_LOG_MAX_BYTES : 0;
+    size_t len = (size_t)(sz - readStart);
+    if (_fseeki64(f, readStart, SEEK_SET) != 0) { fclose(f); return; }
+    char *buf = (char*)malloc(len + 1);
+    if (!buf) { fclose(f); return; }
+    size_t got = fread(buf, 1, len, f);
+    fclose(f);
+    buf[got] = 0;
+    size_t base = 0;
+    if (readStart > 0) {
+        // Started mid-file: drop the partial first line and count complete lines only.
+        char *nl = (char*)memchr(buf, '\n', got);
+        if (!nl) { free(buf); return; }
+        base = (size_t)(nl - buf) + 1;
+    }
+    const char *marker = "session start";
+    size_t mlen = strlen(marker);
+    size_t keep = base;
+    int found = 0;
+    size_t end = got;
+    while (end > base) {
+        while (end > base && buf[end - 1] == '\n') end--;  // skip trailing newline (incl. CRLF)
+        if (end <= base) break;
+        size_t start = end;
+        while (start > base && buf[start - 1] != '\n') start--;
+        if (end - start >= mlen && memcmp(buf + start, marker, mlen) == 0) {
+            // The current session's "session start" is not written yet: keep 19
+            // old sessions, plus the current one = 20.
+            if (++found == PIN_LOG_MAX_SESSIONS - 1) { keep = start; break; }
+        }
+        end = start;
+    }
+    if (got - keep > PIN_LOG_MAX_BYTES) {
+        size_t target = got - PIN_LOG_MAX_BYTES;
+        if (target > keep) {
+            char *nl = (char*)memchr(buf + target, '\n', got - target);
+            keep = nl ? (size_t)(nl - buf) + 1 : got;
+        }
+    }
+    if (readStart == 0 && keep == 0) { free(buf); return; }
+    FILE *w = _wfopen(path, L"wb");
+    if (!w) { free(buf); return; }
+    fwrite(buf + keep, 1, got - keep, w);
+    fclose(w);
+    free(buf);
+}
+
 static FILE *g_pinLog = NULL;
 static void PinLog(const char *fmt, ...) {
     if (!g_pinLog) {
         wchar_t wpath[MAX_PATH];
         GetTempPathW(MAX_PATH, wpath);
         wcscat(wpath, L"wowharmonizer_pin.log");
+        TrimPinLog(wpath);
         char path[MAX_PATH * 4];
         WideCharToMultiByte(CP_ACP, 0, wpath, -1, path, sizeof(path), NULL, NULL);
         g_pinLog = fopen(path, "a");
@@ -926,44 +986,47 @@ static ULONGLONG RealSvcPtr(HANDLE h, BYTE *base, DWORD svcRva) {
 
 // Make the service object report 1 consistently across its string, float and
 // integer views:
-//   string slots (+0x08/+0x50/+0x118/+0x160) are repointed to a shared "1"
-//   literal; the literal contents are never modified (other CVars share it);
-//   +0x10 is the float view (1.0f), +0x14/+0x18 are integers, and the three
-//   default-value fields at +voff are float/int/int.
-static void SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLONG *oneStr) {
+//   Retail/Forever: string slots (+0x08/+0x50/+0x118/+0x160) are repointed to a
+//   shared "1" literal (contents never modified); +0x10 is the float view
+//   (1.0f), +0x14/+0x18 are integers.
+//   Classic-family objects store pointers at +0x10/+0x18, so only the value
+//   triple at +voff (float/int/int) is written for them.
+static void SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLONG *oneStr, BOOL fullViews) {
     ULONGLONG svcObj = RealSvcPtr(h, base, svcRva);
     SIZE_T written = 0;
     if (!svcObj) return;
-    if (!*oneStr) {
-        ULONGLONG anchor = 0;
-        const DWORD slots[4] = { 0x08, 0x50, 0x118, 0x160 };
-        for (int i = 0; i < 4 && !*oneStr; i++) {
-            ULONGLONG q = 0;
-            if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + slots[i], &q, 8, NULL) && q) {
-                BYTE sb = 0;
-                if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)q, &sb, 1, NULL)) {
-                    if (sb == '1') *oneStr = q;
-                    else if (sb == '0' && !anchor) anchor = q;
-                }
-            }
-        }
-        if (!*oneStr) *oneStr = FindLiteral(h, anchor, '1');
-        if (!*oneStr && anchor) {
-            BYTE *p = (BYTE*)VirtualAllocEx(h, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-            const char o[2] = { '1', 0 };
-            if (p && WriteProcessMemory(h, p, o, 2, &written)) *oneStr = (ULONGLONG)(ULONG_PTR)p;
-        }
-    }
-    if (*oneStr) {
-        const DWORD slots[4] = { 0x08, 0x50, 0x118, 0x160 };
-        for (int i = 0; i < 4; i++)
-            WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + slots[i], oneStr, 8, &written);
-    }
     DWORD oneInt = 1;
     DWORD oneFloat = 0x3F800000;  // 1.0f
-    WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + 0x10, &oneFloat, 4, &written);
-    WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + 0x14, &oneInt, 4, &written);
-    WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + 0x18, &oneInt, 4, &written);
+    if (fullViews) {
+        if (!*oneStr) {
+            ULONGLONG anchor = 0;
+            const DWORD slots[4] = { 0x08, 0x50, 0x118, 0x160 };
+            for (int i = 0; i < 4 && !*oneStr; i++) {
+                ULONGLONG q = 0;
+                if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + slots[i], &q, 8, NULL) && q) {
+                    BYTE sb = 0;
+                    if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)q, &sb, 1, NULL)) {
+                        if (sb == '1') *oneStr = q;
+                        else if (sb == '0' && !anchor) anchor = q;
+                    }
+                }
+            }
+            if (!*oneStr) *oneStr = FindLiteral(h, anchor, '1');
+            if (!*oneStr && anchor) {
+                BYTE *p = (BYTE*)VirtualAllocEx(h, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                const char o[2] = { '1', 0 };
+                if (p && WriteProcessMemory(h, p, o, 2, &written)) *oneStr = (ULONGLONG)(ULONG_PTR)p;
+            }
+        }
+        if (*oneStr) {
+            const DWORD slots[4] = { 0x08, 0x50, 0x118, 0x160 };
+            for (int i = 0; i < 4; i++)
+                WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + slots[i], oneStr, 8, &written);
+        }
+        WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + 0x10, &oneFloat, 4, &written);
+        WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + 0x14, &oneInt, 4, &written);
+        WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + 0x18, &oneInt, 4, &written);
+    }
     if (!voff) voff = 0x120;
     WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff, &oneFloat, 4, &written);
     WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff + 4, &oneInt, 4, &written);
@@ -1132,6 +1195,9 @@ static DWORD WINAPI HarmonizePinThread(LPVOID param) {
     LONG writes = 0;
     LONG fails = 0;
     ULONGLONG oneStr = 0;
+    // Only Retail/Forever use the full service-object view layout. Classic-family
+    // objects store pointers at +0x10/+0x18, so only the value triple is written.
+    BOOL fullViews = (kind == CK_RETAIL || kind == CK_FOREVER);
     // Main thread: full-speed blind write of the default byte during the first
     // 10 seconds (the helper joins as a second writer). Region is never
     // touched. Observer polling cannot win the 1~2 us store-read window.
@@ -1140,13 +1206,13 @@ static DWORD WINAPI HarmonizePinThread(LPVOID param) {
             fails = 0;
             writes++;
             if ((writes & 0xFF) == 0)
-                SvcNormalize(h, base, off->svc_rva, off->svc_value_off, &oneStr);
+                SvcNormalize(h, base, off->svc_rva, off->svc_value_off, &oneStr, fullViews);
             if ((writes & 0xFFF) == 0 && WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
         } else if (++fails > 64) {
             break;  // target exited or is inaccessible; stop spinning
         }
     }
-    SvcNormalize(h, base, off->svc_rva, off->svc_value_off, &oneStr);
+    SvcNormalize(h, base, off->svc_rva, off->svc_value_off, &oneStr, fullViews);
     if (writes > 0)
         LogMsg(L"Harmonized: overrideArchive default pinned (pid %lu, %ld writes, rva 0x%lX)", (unsigned long)pid, writes, (unsigned long)rva);
     CloseHandle(h);
@@ -1687,6 +1753,7 @@ static LRESULT CALLBACK LogWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
+    PinLog("session start pid=%lu", (unsigned long)GetCurrentProcessId());
 
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
     if (u32) {

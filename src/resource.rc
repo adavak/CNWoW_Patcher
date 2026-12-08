@@ -1,8 +1,8 @@
 1 ICON "WoWHarmonizer.ico"
 
 1 VERSIONINFO
-FILEVERSION     1,1,1,0
-PRODUCTVERSION  1,1,1,0
+FILEVERSION     1,1,2,0
+PRODUCTVERSION  1,1,2,0
 FILEOS          0x40004L
 FILETYPE        0x1L
 {
@@ -12,12 +12,12 @@ FILETYPE        0x1L
         {
             VALUE "CompanyName", "Adavak\0"
             VALUE "FileDescription", "WoW Harmonizer\0"
-            VALUE "FileVersion", "1.1.1.0\0"
+            VALUE "FileVersion", "1.1.2.0\0"
             VALUE "InternalName", "WoW Harmonizer\0"
             VALUE "LegalCopyright", "Copyright (C) Adavak\0"
             VALUE "OriginalFilename", "WoW Harmonizer.exe\0"
             VALUE "ProductName", "WoW Harmonizer\0"
-            VALUE "ProductVersion", "1.1.1.0\0"
+            VALUE "ProductVersion", "1.1.2.0\0"
         }
     }
     BLOCK "VarFileInfo"
