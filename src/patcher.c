@@ -42,7 +42,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.24.1"
+#define APP_VER  L"v1.25.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -57,6 +57,7 @@
 
 #define WM_TRAYICON  (WM_APP + 1)
 #define WM_APP_LOG   (WM_APP + 3)
+#define WM_SHOW_EXISTING (WM_APP + 4)
 
 static HWND g_hwnd, g_hwndLog;
 static HWND g_btnStart, g_lblStatus, g_dotStatus, g_lblBnet, g_dotBnet, g_chkChaos, g_lblHint;
@@ -64,14 +65,6 @@ static HFONT g_fontUI, g_fontTitle, g_fontSmall, g_fontMono;
 static HBRUSH g_brBG, g_brPanel;
 static NOTIFYICONDATAW g_nid;
 static volatile BOOL g_gameRunning = FALSE;
-static volatile BOOL g_retailRunning = FALSE;
-static volatile BOOL g_retailAny = FALSE;   // 有正式服进程（不管 textLocale）
-static volatile BOOL g_otherClient = FALSE; // 有经典系客户端在运行（是否已适配看 g_otherReady）
-static volatile BOOL g_otherReady = FALSE;  // 运行中的经典系客户端已在 ini 配置偏移
-static volatile int g_otherKind = 0;        // g_otherReady 对应的 ClientKind
-static volatile BOOL g_localeDone = FALSE;  // 正式服载入界面的运行时表已修正
-static volatile BOOL g_localeExpired = FALSE; // 已过处理窗口仍未见到运行时表
-static volatile int g_lastValue = 11;
 static COLORREF g_hintColor = COL_ORANGE;
 static volatile BOOL g_logOpen = FALSE;
 static CRITICAL_SECTION g_logCS;
@@ -129,12 +122,52 @@ static const unsigned char RAW_CDE[24] = {
 };
 static const unsigned char PAIR_65[8] = { 0x06,0,0,0, 0x05,0,0,0 };
 static const unsigned char PAIR_84[8] = { 0x08,0,0,0, 0x04,0,0,0 };
+static const unsigned char PAIR_91[8] = { 0x09,0,0,0, 0x01,0,0,0 };
+static const unsigned char PAIR_161[8] = { 0x10,0,0,0, 0x01,0,0,0 };
+static const unsigned char EMPTY8[8] = { 0xFE,0xFF,0xFF,0xFF, 0x00,0x00,0x00,0x00 };
+#define RETAIL_WIDE_RADIUS 0x4000u
 static const unsigned char SENTINEL[4] = { 0xFE,0xFF,0xFF,0xFF };
 
 static int ContainsBytes(const unsigned char *hay, SIZE_T haylen, const unsigned char *needle, SIZE_T nlen) {
     if (nlen == 0 || haylen < nlen) return 0;
     for (SIZE_T i = 0; i + nlen <= haylen; i++) {
         if (memcmp(hay + i, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
+
+static int IsEmpty8(const unsigned char *p) {
+    return memcmp(p, EMPTY8, 8) == 0;
+}
+// 64 字节 8 槽开放寻址表里只有 (6, 0..11) 一个有效项，其余 7 槽为空。
+static int ExactB1TableAt(const unsigned char *buf, SIZE_T size, SIZE_T i) {
+    int nextEmpty = (i + 16 <= size && IsEmpty8(buf + i + 8));
+    int prevEmpty = (i >= 8 && IsEmpty8(buf + i - 8));
+    if (!nextEmpty && !prevEmpty) return 0;
+    for (int slot = 0; slot < 8; slot++) {
+        SIZE_T lead = (SIZE_T)slot * 8;
+        if (i < lead) continue;
+        SIZE_T base = i - lead;
+        if (base + 64 > size) continue;
+        int ok = 1;
+        for (int s = 0; s < 8; s++) {
+            if (s == slot) continue;
+            if (!IsEmpty8(buf + base + (SIZE_T)s * 8)) { ok = 0; break; }
+        }
+        if (ok) return 1;
+    }
+    return 0;
+}
+// 在 64 字节窗口里找 pair_a，附近再找 pair_b 和空槽。
+static int HasHashPairCluster(const unsigned char *buf, SIZE_T lo, SIZE_T hi,
+                              const unsigned char *pairA, const unsigned char *pairB) {
+    if (hi < lo + 8) return 0;
+    for (SIZE_T p = lo; p + 8 <= hi; p++) {
+        if (buf[p] != pairA[0] || memcmp(buf + p, pairA, 8) != 0) continue;
+        SIZE_T wlo = (p > lo + 56) ? p - 56 : lo;
+        SIZE_T whi = (p + 64 < hi) ? p + 64 : hi;
+        if (ContainsBytes(buf + wlo, whi - wlo, pairB, 8) &&
+            ContainsBytes(buf + wlo, whi - wlo, EMPTY8, 8)) return 1;
     }
     return 0;
 }
@@ -146,7 +179,17 @@ static int ContainsBytes(const unsigned char *hay, SIZE_T haylen, const unsigned
 static struct { DWORD pid; ULONGLONG startTime; int target; BOOL parsedDone; BOOL t2Scan; } g_targets[MAX_PROC];
 static int g_targetCount = 0;
 static DWORD g_done[MAX_PROC];
-static struct { DWORD pid; ULONGLONG start; } g_pinPids[MAX_PROC];
+typedef struct {
+    DWORD pid;
+    ULONGLONG start;
+    int kind;       // ClientKind，-1 未知
+    int vLocale;    // 0 处理中，1 通过，2 值不对，3 未读回，4 不适用
+    int vDefault;   // 同上
+    int vCvar;      // 同上
+    int antiState;  // 0 处理中，1 适用，2 非国服，3 跳过/失败
+    int antiCode;   // antiState=2/3 时的原因：2 未配置，3 非国服，4 签名不符，5 窗口已过
+} PinRec;
+static PinRec g_pinPids[MAX_PROC];
 static int g_pinN = 0;
 static int g_doneN = 0;
 
@@ -185,9 +228,6 @@ static BOOL IsBnetName(const wchar_t *n) {
 // 客户端类型：按安装目录名区分。经典系（经典旧世/周年服/时光服/怀旧服）
 // 的进程是 WowClassic.exe，正式服与无限服是 Wow.exe。
 typedef enum { CK_RETAIL, CK_FOREVER, CK_CLASSIC_ERA, CK_ANNIVERSARY, CK_CLASSIC_TITAN, CK_CLASSIC, CK_NONE } ClientKind;
-// 反和谐状态（按客户端类型）：0=未知/处理中 1=已生效 2=未配置 3=非国服 4=签名不符 5=窗口已过
-static volatile LONG g_kindAnti[8];
-static void AntiSetKind(ClientKind k, LONG st) { if ((int)k >= 0 && (int)k < 8) g_kindAnti[k] = st; }
 // 大小写不敏感的子串查找：安装目录可能是 _Retail_、_Classic_Era_ 等
 // 大小写变体（Windows 路径本身不区分大小写），不能按原样 wcsstr。
 static BOOL ContainsNoCase(const wchar_t *hay, const wchar_t *needle) {
@@ -386,7 +426,37 @@ static void RecAddr(SIZE_T *rec, int *nrec, int cap, SIZE_T addr) {
     for (int k = 0; k < *nrec; k++) if (rec[k] == addr) return;
     if (*nrec < cap) rec[(*nrec)++] = addr;
 }
-// 写 4 字节 Locale 值并打日志；成功返回 1。
+// 验证状态：0=处理中，1=通过，2=值不对，3=未读回，4=不适用。
+static void VerifyUpdate(DWORD pid, int kind, int antiState, int antiCode, int vDefault, int vCvar) {
+    EnterCriticalSection(&g_pinCS);
+    for (int i = 0; i < g_pinN; i++) {
+        if (g_pinPids[i].pid != pid) continue;
+        if (kind >= 0) g_pinPids[i].kind = kind;
+        if (antiState >= 0) g_pinPids[i].antiState = antiState;
+        if (antiCode >= 0) g_pinPids[i].antiCode = antiCode;
+        if (vDefault >= 0) g_pinPids[i].vDefault = vDefault;
+        if (vCvar >= 0) g_pinPids[i].vCvar = vCvar;
+        break;
+    }
+    LeaveCriticalSection(&g_pinCS);
+}
+static void VerifySetLocale(DWORD pid, int state) {
+    EnterCriticalSection(&g_pinCS);
+    for (int i = 0; i < g_pinN; i++) {
+        if (g_pinPids[i].pid != pid) continue;
+        int old = g_pinPids[i].vLocale;
+        if (state == 4) {
+            if (old == 0) g_pinPids[i].vLocale = 4;
+        } else if (state == 1 || old == 0) {
+            g_pinPids[i].vLocale = state;
+        }
+        if (g_pinPids[i].vLocale != old)
+            PinLog("verify locale pid=%lu state=%d", (unsigned long)pid, g_pinPids[i].vLocale);
+        break;
+    }
+    LeaveCriticalSection(&g_pinCS);
+}
+// 写 4 字节 Locale 值并打日志；写后回读一致返回 2，写入但回读不一致返回 1，失败返回 0。
 static int WriteLocaleDword(HANDLE h, SIZE_T addr, unsigned cur, unsigned want, const char *tag) {
     SIZE_T written = 0;
     if (!WriteProcessMemory(h, (BYTE*)addr, &want, 4, &written) || written != 4) return 0;
@@ -396,12 +466,15 @@ static int WriteLocaleDword(HANDLE h, SIZE_T addr, unsigned cur, unsigned want, 
         rb = (unsigned long long)(SIZE_T)vm.BaseAddress;
         rs = (unsigned long long)vm.RegionSize;
     }
-    PinLog("loc write %s addr=%llx old=%u new=%u rbase=%llx rsize=%llx",
-           tag, (unsigned long long)addr, cur, want, rb, rs);
-    return 1;
+    unsigned back = 0;
+    SIZE_T got = 0;
+    BOOL verified = ReadProcessMemory(h, (BYTE*)addr, &back, 4, &got) && got == 4 && back == want;
+    PinLog("loc write %s addr=%llx old=%u new=%u back=%u verified=%d rbase=%llx rsize=%llx",
+           tag, (unsigned long long)addr, cur, want, back, (int)verified, rb, rs);
+    return verified ? 2 : 1;
 }
 static int ScanRegion(HANDLE h, unsigned char *buf, SIZE_T size, SIZE_T baseAddr, int target, SIZE_T limit,
-                      int *parsedWritten, SIZE_T *t2rec, int *t2n, int t2cap) {
+                      int *parsedWritten, int *parsedVerified, SIZE_T *t2rec, int *t2n, int t2cap) {
     int patched = 0;
     SIZE_T end = (limit < size) ? limit : size;
     // 用 memchr 预筛首字节再逐个核对，避免逐字节多分支比较：整内存扫描快一个
@@ -425,9 +498,11 @@ static int ScanRegion(HANDLE h, unsigned char *buf, SIZE_T size, SIZE_T baseAddr
                 // ClientDisplayExpansion is an enum 0..11. Anything else means
                 // this is a false positive in unrelated heap data (a pointer
                 // half or metadata); never write it.
-                if (cur <= 11 && cur != want && WriteLocaleDword(h, baseAddr + j + 4, cur, want, "t2")) {
-                    patched++;
+                if (cur <= 11) {
+                    // 即使已经是目标值也记下地址：运行时表可能还没出现，T2 近窗扫描要用它。
                     if (t2rec) RecAddr(t2rec, t2n, t2cap, baseAddr + j + 4);
+                    if (cur != want && WriteLocaleDword(h, baseAddr + j + 4, cur, want, "t2"))
+                        patched++;
                 }
             }
             // Parsed common_data map entry for record 6: key (6, any) followed by
@@ -435,16 +510,39 @@ static int ScanRegion(HANDLE h, unsigned char *buf, SIZE_T size, SIZE_T baseAddr
             // nearby. The value can be any expansion (chaos mode), so match the key
             // only. Patch the value, leaving the row ID and WowLocale untouched.
             if (j + 12 <= size && memcmp(buf + j + 8, SENTINEL, 4) == 0) {
+                int parsedOk = 0;
                 SIZE_T lo = j > 0x100 ? j - 0x100 : 0;
                 SIZE_T hi = j + 0x100; if (hi > size) hi = size;
                 if (ContainsBytes(buf + lo, hi - lo, PAIR_65, 8) &&
-                    ContainsBytes(buf + lo, hi - lo, PAIR_84, 8)) {
+                    ContainsBytes(buf + lo, hi - lo, PAIR_84, 8))
+                    parsedOk = 1;
+                // 堆碎片化后 t3 的兄弟槽可能漂到 ±0x100 之外：用精确 8 槽表 +
+                // ±16KB 范围找 (16,1)/(9,1) 或 (8,4)/(6,5) 集群。
+                if (!parsedOk && ExactB1TableAt(buf, size, j)) {
+                    SIZE_T wlo = j > RETAIL_WIDE_RADIUS ? j - RETAIL_WIDE_RADIUS : 0;
+                    SIZE_T whi = j + RETAIL_WIDE_RADIUS; if (whi > size) whi = size;
+                    if (HasHashPairCluster(buf, wlo, whi, PAIR_161, PAIR_91) ||
+                        HasHashPairCluster(buf, wlo, whi, PAIR_84, PAIR_65))
+                        parsedOk = 1;
+                }
+                if (parsedOk) {
                     unsigned int want = (unsigned int)target;
                     unsigned int cur = 0;
                     memcpy(&cur, buf + j + 4, 4);
-                    if (cur <= 11 && cur != want && WriteLocaleDword(h, baseAddr + j + 4, cur, want, "t3")) {
-                        patched++;
-                        if (parsedWritten) (*parsedWritten)++;
+                    if (cur <= 11) {
+                        if (cur == want) {
+                            // 已经是目标值也算验证通过，避免上一轮写后回读失败后
+                            // 后续扫描因“值已正确”而永远不再计入验证。
+                            if (parsedWritten) (*parsedWritten)++;
+                            if (parsedVerified) (*parsedVerified)++;
+                        } else {
+                            int wr = WriteLocaleDword(h, baseAddr + j + 4, cur, want, "t3");
+                            if (wr) {
+                                patched++;
+                                if (parsedWritten) (*parsedWritten)++;
+                                if (wr == 2 && parsedVerified) (*parsedVerified)++;
+                            }
+                        }
                     }
                 }
             }
@@ -466,11 +564,12 @@ static int WritableRegion(const MEMORY_BASIC_INFORMATION *m) {
 }
 
 typedef struct { HANDLE h; unsigned char *base; SIZE_T size; int target; int result; int parsedWritten;
-                 SIZE_T t2rec[4]; int t2n; } ScanJob;
+                 int parsedVerified; SIZE_T t2rec[4]; int t2n; } ScanJob;
 static DWORD WINAPI ScanWorker(LPVOID p) {
     ScanJob *job = (ScanJob*)p;
     job->result = 0;
     job->parsedWritten = 0;
+    job->parsedVerified = 0;
     job->t2n = 0;
     SIZE_T maxChunk = min(4*1024*1024 + 0x220, job->size);
     unsigned char *buf = malloc(maxChunk);
@@ -481,13 +580,14 @@ static DWORD WINAPI ScanWorker(LPVOID p) {
         SIZE_T read = 0;
         if (ReadProcessMemory(job->h, job->base + off, buf, want, &read) && read > 0)
             job->result += ScanRegion(job->h, buf, read, (SIZE_T)(job->base + off), job->target, chunk,
-                                      &job->parsedWritten, job->t2rec, &job->t2n, 4);
+                                      &job->parsedWritten, &job->parsedVerified, job->t2rec, &job->t2n, 4);
     }
     free(buf);
     return 0;
 }
-static int PatchPid(DWORD pid, int target, int *outParsedWritten, SIZE_T *outT2, int *outT2N) {
+static int PatchPid(DWORD pid, int target, int *outParsedWritten, int *outParsedVerified, SIZE_T *outT2, int *outT2N) {
     *outParsedWritten = 0;
+    *outParsedVerified = 0;
     *outT2N = 0;
     HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, pid);
     if (!h) return 0;
@@ -527,6 +627,7 @@ static int PatchPid(DWORD pid, int target, int *outParsedWritten, SIZE_T *outT2,
     }
     for (int j = 0; j < nj; j++) {
         *outParsedWritten += jobs[j].parsedWritten;
+        *outParsedVerified += jobs[j].parsedVerified;
         for (int k = 0; k < jobs[j].t2n; k++)
             RecAddr(outT2, outT2N, 4, jobs[j].t2rec[k]);
     }
@@ -540,7 +641,7 @@ static int PatchPid(DWORD pid, int target, int *outParsedWritten, SIZE_T *outT2,
 // 一个 ±16 MB 的高频窗口，每 20 ms 扫一轮，直到抓到 t3 或窗口结束。
 #define T2_SCAN_RADIUS 0x1000000
 typedef struct { DWORD pid; int target; SIZE_T center[4]; int n; ULONGLONG endTick; } T2ScanJob;
-static int ScanWindow(HANDLE h, unsigned char *buf, SIZE_T lo, SIZE_T hi, int target, int *parsedWritten) {
+static int ScanWindow(HANDLE h, unsigned char *buf, SIZE_T lo, SIZE_T hi, int target, int *parsedWritten, int *parsedVerified) {
     int patched = 0;
     unsigned char *addr = (unsigned char*)lo;
     MEMORY_BASIC_INFORMATION mbi;
@@ -555,7 +656,7 @@ static int ScanWindow(HANDLE h, unsigned char *buf, SIZE_T lo, SIZE_T hi, int ta
                 SIZE_T want = min(chunk + 0x220, e - off);
                 SIZE_T read = 0;
                 if (ReadProcessMemory(h, (BYTE*)off, buf, want, &read) && read > 0)
-                    patched += ScanRegion(h, buf, read, off, target, chunk, parsedWritten, NULL, NULL, 0);
+                    patched += ScanRegion(h, buf, read, off, target, chunk, parsedWritten, parsedVerified, NULL, NULL, 0);
             }
         }
         if (next <= (SIZE_T)addr) break;
@@ -571,12 +672,17 @@ static DWORD WINAPI T2ScanThread(LPVOID p) {
         unsigned char *buf = malloc(4 * 1024 * 1024 + 0x220);
         if (buf) {
             while (g_thrRunning && GetTickCount64() < j->endTick) {
-                int parsed = 0;
-                for (int c = 0; c < j->n && !parsed; c++) {
+                int parsed = 0, parsedVerified = 0;
+                for (int c = 0; c < j->n && !parsedVerified; c++) {
                     SIZE_T lo = j->center[c] > T2_SCAN_RADIUS ? j->center[c] - T2_SCAN_RADIUS : 0;
-                    ScanWindow(h, buf, lo, j->center[c] + T2_SCAN_RADIUS, j->target, &parsed);
+                    ScanWindow(h, buf, lo, j->center[c] + T2_SCAN_RADIUS, j->target, &parsed, &parsedVerified);
                 }
-                if (parsed > 0) { done = TRUE; break; }
+                if (parsedVerified > 0) {
+                    VerifySetLocale(j->pid, 1);
+                    done = TRUE;
+                    break;
+                }
+                if (parsed > 0) VerifySetLocale(j->pid, 2);
                 if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
                 Sleep(20);
             }
@@ -604,18 +710,20 @@ static volatile LONG g_fullScanBusy = 0;
 static int g_scanTurn = 0;
 static DWORD WINAPI FullScanThread(LPVOID p) {
     FullScanJob *j = (FullScanJob*)p;
-    int parsedWritten = 0;
+    int parsedWritten = 0, parsedVerified = 0;
     SIZE_T t2[4]; int t2n = 0;
     ULONGLONG t0 = GetTickCount64();
-    int c = PatchPid(j->pid, j->target, &parsedWritten, t2, &t2n);
+    int c = PatchPid(j->pid, j->target, &parsedWritten, &parsedVerified, t2, &t2n);
     ULONGLONG dur = GetTickCount64() - t0;
     if (dur >= 500)
         PinLog("scan slow pid=%lu ms=%llu", (unsigned long)j->pid, (unsigned long long)dur);
+    if (parsedVerified > 0) VerifySetLocale(j->pid, 1);
+    else if (parsedWritten > 0) VerifySetLocale(j->pid, 2);
     EnterCriticalSection(&g_patchCS);
     for (int i = 0; i < g_targetCount; i++) {
         if (g_targets[i].pid == j->pid && g_targets[i].target == j->target) {
             if (parsedWritten > 0) g_targets[i].parsedDone = TRUE;
-            else if (t2n > 0 && !g_targets[i].t2Scan && g_targets[i].startTime) {
+            if (parsedVerified == 0 && t2n > 0 && !g_targets[i].t2Scan && g_targets[i].startTime) {
                 FILETIME nft; GetSystemTimeAsFileTime(&nft);
                 ULONGLONG nnow = ((ULONGLONG)nft.dwHighDateTime << 32) | nft.dwLowDateTime;
                 ULONGLONG age = nnow > g_targets[i].startTime ? (nnow - g_targets[i].startTime) / 10000 : 0;
@@ -879,6 +987,31 @@ static BOOL GetPeSection(HANDLE h, BYTE *base, const char *want, PeSection *out)
         }
     }
     return FALSE;
+}
+
+// [rva, rva+len) 是否落在模块的可写 PE 节：1 是，0 否，-1 PE 头读不到（不确定）。
+static int RvaWritable(HANDLE h, BYTE *base, DWORD rva, DWORD len) {
+    IMAGE_DOS_HEADER dos;
+    if (!ReadProcessMemory(h, base, &dos, sizeof(dos), NULL)) return -1;
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0 || dos.e_lfanew > 0x1000) return -1;
+    BYTE hdr[4 + 20];
+    if (!ReadProcessMemory(h, base + dos.e_lfanew, hdr, sizeof(hdr), NULL)) return -1;
+    if (*(DWORD*)hdr != IMAGE_NT_SIGNATURE) return -1;
+    WORD num = *(WORD*)(hdr + 4 + 2);
+    WORD opt = *(WORD*)(hdr + 4 + 16);
+    if (!num || num > 64) return -1;
+    BYTE secs[64 * 40];
+    if (!ReadProcessMemory(h, base + dos.e_lfanew + 4 + 20 + opt, secs, num * 40, NULL)) return -1;
+    for (WORD i = 0; i < num; i++) {
+        IMAGE_SECTION_HEADER *s = (IMAGE_SECTION_HEADER*)(secs + i * 40);
+        DWORD va = s->VirtualAddress;
+        DWORD vs = s->Misc.VirtualSize ? s->Misc.VirtualSize : s->SizeOfRawData;
+        if (rva < va) continue;
+        DWORD off = rva - va;
+        if (off > vs || len > vs - off) continue;
+        return (s->Characteristics & IMAGE_SCN_MEM_WRITE) ? 1 : 0;
+    }
+    return 0;
 }
 
 static BYTE *ReadSection(HANDLE h, BYTE *base, const PeSection *s) {
@@ -1259,6 +1392,25 @@ static void SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
     free(data);
 }
 
+// 重扫并写回 ini；成功返回 TRUE。
+static BOOL ScanAndSaveOffsets(HANDLE h, BYTE *base, ClientKind kind, const wchar_t *path, BOOL havePath, ClientOffsets *off) {
+    ClientOffsets sc;
+    BOOL scanOk = FALSE;
+    ULONGLONG scanEnd = GetTickCount64() + 5000;
+    while (!scanOk && GetTickCount64() < scanEnd) {
+        scanOk = ScanWowOffsets(h, base, &sc);
+        if (!scanOk) {
+            if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
+            Sleep(100);
+        }
+    }
+    if (scanOk) {
+        SaveOffsets(kind, &sc, havePath ? path : NULL);
+        *off = sc;
+    }
+    return scanOk;
+}
+
 // 正式服只做默认值字节锁定（v1.11 行为）：注册代码在 +759ms 把默认值写成 1，
 // StartupService 随即读走。反汇编证实存 1（0x3138C9）与读走（0x312F2C）之间
 // 只隔几条调用，且服务对象出生后客户端很快就把材质状态烘焙进去（事后改值
@@ -1283,7 +1435,9 @@ static BOOL WriteFast(HANDLE h, PVOID addr, const void *buf, SIZE_T size) {
 typedef struct { DWORD pid; DWORD rva; BYTE *base; ULONGLONG endTick; } PinArg;
 
 // 从客户端自己的 WTF/Config.wtf 里读指定 SET 项的值；找到返回 TRUE
+// 按行解析 Config.wtf：只认行首 SET，最后一个同名项生效；最后一项写坏则作废。
 static BOOL ReadWtfValue(const wchar_t *exePath, const char *key, wchar_t *out, int cap) {
+    if (!out || cap <= 0 || !key || !key[0]) return FALSE;
     wchar_t path[1200];
     wcsncpy(path, exePath, 1199); path[1199] = 0;
     wchar_t *slash = wcsrchr(path, (wchar_t)92);
@@ -1296,21 +1450,59 @@ static BOOL ReadWtfValue(const wchar_t *exePath, const char *key, wchar_t *out, 
     size_t n = fread(buf, 1, sizeof(buf) - 1, f);
     fclose(f);
     buf[n] = 0;
-    for (size_t i = 0; i + strlen(key) < n; i++) {
-        if (_strnicmp(buf + i, key, strlen(key)) != 0) continue;
-        const char *q = strchr(buf + i, '"');
-        if (!q) continue;
-        const char *e = strchr(q + 1, '"');
-        if (!e || e - q - 1 >= cap) continue;
-        int k = 0;
-        for (const char *c = q + 1; c < e && k < cap - 1; c++) out[k++] = (wchar_t)*c;
-        out[k] = 0;
-        return TRUE;
+    out[0] = 0;
+    size_t keyLen = strlen(key);
+    BOOL found = FALSE;
+    size_t pos = 0;
+    BOOL first = TRUE;
+    while (pos < n) {
+        size_t start = pos;
+        while (pos < n && buf[pos] != '\n') pos++;
+        size_t end = pos;
+        if (pos < n) pos++;
+        while (end > start && (buf[end - 1] == '\r' || buf[end - 1] == '\n')) end--;
+        const char *p = buf + start;
+        const char *lineEnd = buf + end;
+        if (first) {
+            first = FALSE;
+            if (lineEnd - p >= 3 && (unsigned char)p[0] == 0xEF &&
+                (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) p += 3;
+        }
+        while (p < lineEnd && (*p == ' ' || *p == '\t')) p++;
+        if (lineEnd - p < 3 || _strnicmp(p, "SET", 3) != 0) continue;
+        p += 3;
+        if (p >= lineEnd || (*p != ' ' && *p != '\t')) continue;
+        while (p < lineEnd && (*p == ' ' || *p == '\t')) p++;
+        if ((size_t)(lineEnd - p) < keyLen || _strnicmp(p, key, keyLen) != 0) continue;
+        p += keyLen;
+        if (p >= lineEnd || (*p != ' ' && *p != '\t')) continue;
+        while (p < lineEnd && (*p == ' ' || *p == '\t')) p++;
+        char val[128];
+        size_t vlen = 0;
+        BOOL valid = TRUE;
+        if (p < lineEnd && *p == '"') {
+            p++;
+            while (p < lineEnd && *p != '"' && vlen + 1 < sizeof(val)) val[vlen++] = *p++;
+            if (p >= lineEnd || *p != '"') valid = FALSE;
+        } else {
+            while (p < lineEnd && *p != ' ' && *p != '\t' && vlen + 1 < sizeof(val)) val[vlen++] = *p++;
+        }
+        val[vlen] = 0;
+        if (valid && vlen > 0) {
+            int k = 0;
+            for (size_t z = 0; z < vlen && k < cap - 1; z++) out[k++] = (wchar_t)(unsigned char)val[z];
+            out[k] = 0;
+            found = TRUE;
+        } else {
+            // Fail-closed: 最后一次出现写坏时，前面的值不算数。
+            out[0] = 0;
+            found = FALSE;
+        }
     }
-    return FALSE;
+    return found;
 }
 static BOOL ReadWtfPortal(const wchar_t *exePath, wchar_t *out, int cap) {
-    return ReadWtfValue(exePath, "SET portal", out, cap);
+    return ReadWtfValue(exePath, "portal", out, cap);
 }
 
 // 在 "1" 字面量附近找共享的 "0" 字面量（同一字符串池内，实测相距 0x88）。
@@ -1335,20 +1527,69 @@ static ULONGLONG FindZeroLiteral(HANDLE h, ULONGLONG onePtr) {
     return best;
 }
 
+static BOOL IsIdentByte(BYTE b) {
+    return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') ||
+           (b >= '0' && b <= '9') || b == '_';
+}
+// 读对象前缀；跨到未映射页时退到已提交区域末尾，避免 0x400 整段读失败。
+static SIZE_T ReadObjPrefix(HANDLE h, ULONGLONG addr, BYTE *buf, SIZE_T cap) {
+    SIZE_T got = 0;
+    if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)addr, buf, cap, &got) && got > 0) return got;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQueryEx(h, (BYTE*)(ULONG_PTR)addr, &mbi, sizeof(mbi))) return 0;
+    if (mbi.State != MEM_COMMIT) return 0;
+    ULONGLONG end = (ULONGLONG)(ULONG_PTR)mbi.BaseAddress + mbi.RegionSize;
+    if (end <= addr) return 0;
+    SIZE_T avail = (SIZE_T)(end - addr);
+    if (avail > cap) avail = cap;
+    if (avail < 0x20) return 0;
+    got = 0;
+    if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)addr, buf, avail, &got) && got > 0) return got;
+    return 0;
+}
+// 在对象前 0x400 任意位置找 overrideArchive（带标识符边界），
+// 并跟进前 0x200 的外链字符串指针。
+static BOOL ObjHasName(HANDLE h, const BYTE *buf, SIZE_T got) {
+    static const char name[] = "overrideArchive";
+    const SIZE_T n = sizeof(name) - 1;
+    for (SIZE_T i = 0; i + n <= got; i++) {
+        if (buf[i] != 'o') continue;
+        if (i > 0 && IsIdentByte(buf[i - 1])) continue;
+        if (memcmp(buf + i, name, n) != 0) continue;
+        if (i + n < got && buf[i + n] != 0) continue;
+        return TRUE;
+    }
+    SIZE_T pe = got < 0x200 ? got : 0x200;
+    pe &= ~(SIZE_T)7;
+    for (SIZE_T off = 0; off + 8 <= pe; off += 8) {
+        ULONGLONG p = 0;
+        memcpy(&p, buf + off, 8);
+        if (p < 0x10000ULL || p >= 0x0001000000000000ULL || (p & 7)) continue;
+        BOOL dup = FALSE;
+        for (SIZE_T prev = 0; prev < off; prev += 8) {
+            ULONGLONG q = 0;
+            memcpy(&q, buf + prev, 8);
+            if (q == p) { dup = TRUE; break; }
+        }
+        if (dup) continue;
+        char sb[16];
+        if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)p, sb, sizeof(sb), NULL) &&
+            memcmp(sb, "overrideArchive\0", 16) == 0) return TRUE;
+    }
+    return FALSE;
+}
 // 把 svc 对象的值表示整体归零，保持字符串/浮点/整数三套视图一致：
 //   字符串槽（+0x08/+0x50/+0x118/+0x160，实测都指向共享 "1" 字面量）改指 "0"；
 //   +0x10 浮点、+0x14/+0x18 整数、+voff 起默认值三处写 0。
 // 只改服务对象里的指针，绝不改共享字面量内容（会连累其他 CVar）。
-// 先用 +0x88 处的 "overrideArchive" 名称确认是真服务对象，避免启动早期的
-// 短暂非零指针指向别的对象。
-// 读服务对象指针，并用 +0x88 处的名称确认是真对象（启动早期可能短暂非零）。
+// 读服务对象指针，并在对象前 0x400 任意位置确认 overrideArchive 名称。
 static ULONGLONG RealSvcPtr(HANDLE h, BYTE *base, DWORD svcRva) {
     ULONGLONG svc = 0;
-    char name[0x10] = {0};
     if (!svcRva) return 0;
     if (!ReadProcessMemory(h, base + svcRva, &svc, 8, NULL) || !svc) return 0;
-    if (!ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svc + 0x88, name, 0x10, NULL)) return 0;
-    if (memcmp(name, "overrideArchive", 15) != 0) return 0;
+    BYTE obj[0x400];
+    SIZE_T got = ReadObjPrefix(h, svc, obj, sizeof(obj));
+    if (got < 0x18 || !ObjHasName(h, obj, got)) return 0;
     return svc;
 }
 
@@ -1361,13 +1602,17 @@ static void SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLO
     // 数值三元组（1.0/1/1 或 0/0/0）；对象不对时那里可能是指针，清零会崩
     // （5.5.4 实测启动 1 秒闪退）。
     BYTE obj[0x400];
-    SIZE_T got = 0;
-    if (!ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj, obj, sizeof(obj), &got) || got < 12) return;
-    DWORD namePos = 0;
-    if (!MemFind(obj, (DWORD)got, "overrideArchive", &namePos)) return;
+    SIZE_T got = ReadObjPrefix(h, svcObj, obj, sizeof(obj));
+    if (got < 12 || !ObjHasName(h, obj, got)) return;
     if (!voff) voff = 0x120;
     DWORD cur[3] = {0};
-    if (!ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff, cur, sizeof(cur), &got) || got != sizeof(cur)) return;
+    BYTE *curPtr = (BYTE*)(ULONG_PTR)svcObj + voff;
+    if (!ReadProcessMemory(h, curPtr, cur, sizeof(cur), &got) || got != sizeof(cur)) {
+        BYTE tmp[12];
+        SIZE_T g2 = ReadObjPrefix(h, (ULONGLONG)(ULONG_PTR)curPtr, tmp, sizeof(tmp));
+        if (g2 != sizeof(tmp)) return;
+        memcpy(cur, tmp, sizeof(cur));
+    }
     BOOL atOne = (cur[0] == 0x3F800000 && cur[1] == 1 && cur[2] == 1);
     BOOL atZero = (cur[0] == 0 && cur[1] == 0 && cur[2] == 0);
     if (!atOne && !atZero) return;
@@ -1431,6 +1676,21 @@ static DWORD WINAPI UncensorWriter(LPVOID param) {
     return 0;
 }
 
+// 标记载入界面验证是否适用：只有正式服 + textLocale=zhCN 才适用；
+// 反和谐被跳过时不能把零售 zhCN 的界面验证也标成“不适用”。
+static void VerifyMarkLocale(DWORD pid, ClientKind kind, const wchar_t *path, BOOL havePath, BOOL expired) {
+    if (kind != CK_RETAIL) {
+        VerifySetLocale(pid, 4);
+        return;
+    }
+    wchar_t tl[32] = L"";
+    if (!havePath || !ReadWtfValue(path, "textLocale", tl, 32) || _wcsicmp(tl, L"zhCN") != 0) {
+        VerifySetLocale(pid, 4);
+        return;
+    }
+    if (expired) VerifySetLocale(pid, 3);
+}
+
 static DWORD WINAPI UncensorPinThread(LPVOID param) {
     DWORD pid = (DWORD)(ULONG_PTR)param;
     BYTE *base = NULL;
@@ -1446,32 +1706,23 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
     DWORD psz = 1024;
     BOOL havePath = QueryFullProcessImageNameW(h, 0, path, &psz);
     ClientKind kind = havePath ? KindFromPath(path) : CK_RETAIL;
+    VerifyUpdate(pid, (int)kind, 0, 0, 0, 0);  // 先登记类型，校验期间界面按“待定”处理
     const ClientOffsets *off = OffForKind(kind);
     if (!off) {
         // 无法识别的安装目录（不在已知客户端列表里）：不处理，避免后续空指针。
         PinLog("skip unknown client pid=%lu", (unsigned long)pid);
+        VerifyUpdate(pid, (int)kind, 3, 2, 4, 4);
+        VerifyMarkLocale(pid, kind, path, havePath, FALSE);
         CloseHandle(h);
         return 0;
     }
     // 偏移为空：第一次运行，从正在运行的客户端里自动扫描，写入 ini。
     if (!OffReady(off)) {
-        ClientOffsets sc;
-        BOOL scanOk = FALSE;
-        ULONGLONG scanEnd = GetTickCount64() + 5000;
         PinLog("scan begin kind=%d pid=%lu", (int)kind, (unsigned long)pid);
         // .text 启动早期是加密的（约 190ms 才解密），刚 pin 上时扫描会失败；
         // 5 秒内重试，直到 .text 解密、注册代码和 svc 对象就绪。
-        while (!scanOk && GetTickCount64() < scanEnd) {
-            scanOk = ScanWowOffsets(h, base, &sc);
-            if (!scanOk) {
-                if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
-                Sleep(100);
-            }
-        }
+        BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off);
         if (scanOk) {
-            SaveOffsets(kind, &sc, havePath ? path : NULL);
-            *((ClientOffsets*)off) = sc;
-            AntiSetKind(kind, 2);
             PinLog("scan saved kind=%d", (int)kind);
             LogMsg(L"已抓取客户端偏移，请正常退出游戏，再次进入即可生效");
             MessageBoxW(NULL, L"已抓取客户端偏移。\n\n请正常退出游戏，再次进入即可生效。", L"CN-WoW Patcher", MB_OK | MB_ICONINFORMATION);
@@ -1479,6 +1730,8 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
             PinLog("scan failed kind=%d pid=%lu", (int)kind, (unsigned long)pid);
             LogMsg(L"偏移扫描失败，请确认游戏已到登录界面后重试");
         }
+        VerifyUpdate(pid, (int)kind, 3, 2, 4, 4);
+        VerifyMarkLocale(pid, kind, path, havePath, FALSE);
         CloseHandle(h);
         return 0;
     }
@@ -1487,9 +1740,10 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
     {
         wchar_t portal[32] = L"";
         if (havePath && ReadWtfPortal(path, portal, 32) && _wcsicmp(portal, L"CN") != 0) {
-            AntiSetKind(kind, 3);
             PinLog("skip portal=%ls pid=%lu", portal, (unsigned long)pid);
             LogMsg(L"pid %lu: 客户端区域为 %ls（非国服），反和谐无需处理", (unsigned long)pid, portal);
+            VerifyUpdate(pid, (int)kind, 2, 3, 4, 4);
+            VerifyMarkLocale(pid, kind, path, havePath, FALSE);
             CloseHandle(h);
             return 0;
         }
@@ -1513,29 +1767,21 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
         }
         if (!ok) {
             // 客户端更新后偏移失效：自动重扫新版本并写回 ini（自更新开着时会走到）。
-            ClientOffsets sc;
-            BOOL scanOk = FALSE;
-            ULONGLONG scanEnd = GetTickCount64() + 5000;
             PinLog("rescan begin kind=%d pid=%lu", (int)kind, (unsigned long)pid);
-            while (!scanOk && GetTickCount64() < scanEnd) {
-                scanOk = ScanWowOffsets(h, base, &sc);
-                if (!scanOk) {
-                    if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
-                    Sleep(100);
-                }
-            }
+            BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off);
             if (scanOk) {
-                SaveOffsets(kind, &sc, havePath ? path : NULL);
-                *((ClientOffsets*)off) = sc;
                 PinLog("rescan saved kind=%d (build changed)", (int)kind);
                 LogMsg(L"客户端版本已更新，已重新抓取偏移：请正常退出游戏，再次进入即可生效");
                 MessageBoxW(NULL, L"客户端版本已更新，已重新抓取偏移。\n\n请正常退出游戏，再次进入即可生效。", L"CN-WoW Patcher", MB_OK | MB_ICONINFORMATION);
+                VerifyUpdate(pid, (int)kind, 3, 2, 4, 4);
+                VerifyMarkLocale(pid, kind, path, havePath, FALSE);
                 CloseHandle(h);
                 return 0;
             }
-            AntiSetKind(kind, 4);
             PinLog("skip unsupported build pid=%lu", (unsigned long)pid);
             LogMsg(L"pid %lu: 未适配的客户端版本，已跳过反和谐", (unsigned long)pid);
+            VerifyUpdate(pid, (int)kind, 3, 4, 4, 4);
+            VerifyMarkLocale(pid, kind, path, havePath, FALSE);
             CloseHandle(h);
             return 0;
         }
@@ -1557,14 +1803,40 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
         PinLog("pin start pid=%lu rva=0x%lX delta=%lldms", (unsigned long)pid, (unsigned long)rva, ct ? (long long)ageMs : -1LL);
         // 启动 10 秒后注册已经结束，后续写入没有任何意义，直接放手
         if (ct && ageMs >= PATCH_ACTIVE_MS) {
-            AntiSetKind(kind, 5);
             PinLog("pin skip age=%lldms pid=%lu", (long long)ageMs, (unsigned long)pid);
+            VerifyUpdate(pid, (int)kind, 3, 5, 4, 4);
+            VerifyMarkLocale(pid, kind, path, havePath, TRUE);
             CloseHandle(h);
             return 0;
         }
         pinEnd = GetTickCount64() + (ct ? (PATCH_ACTIVE_MS - ageMs) : PATCH_ACTIVE_MS);
     }
-    AntiSetKind(kind, 1);
+    // 写前地址守卫：默认值字节和服务对象指针槽必须落在可写 PE 节里。
+    // PE 头读不到（-1）时放行，避免启动早期误判触发重扫。
+    int uW = RvaWritable(h, base, off->uncensor_rva, 1);
+    int sW = off->svc_rva ? RvaWritable(h, base, off->svc_rva, (DWORD)sizeof(ULONGLONG)) : 1;
+    if (uW < 0 || sW < 0)
+        PinLog("guard unknown pid=%lu u=%d svc=%d", (unsigned long)pid, uW, sW);
+    if (uW == 0 || sW == 0) {
+        PinLog("guard fail pid=%lu u=0x%lX svc=0x%lX", (unsigned long)pid,
+               (unsigned long)off->uncensor_rva, (unsigned long)off->svc_rva);
+        BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off);
+        if (scanOk) {
+            LogMsg(L"已抓取客户端偏移，请正常退出游戏，再次进入即可生效");
+            MessageBoxW(NULL, L"已抓取客户端偏移。\n\n请正常退出游戏，再次进入即可生效。", L"CN-WoW Patcher", MB_OK | MB_ICONINFORMATION);
+            VerifyUpdate(pid, (int)kind, 3, 2, 4, 4);
+        } else {
+            PinLog("guard rescan failed pid=%lu", (unsigned long)pid);
+            LogMsg(L"偏移校验失败，请确认游戏已到登录界面后重试");
+            VerifyUpdate(pid, (int)kind, 3, 4, 4, 4);
+        }
+        VerifyMarkLocale(pid, kind, path, havePath, FALSE);
+        CloseHandle(h);
+        return 0;
+    }
+    VerifyUpdate(pid, (int)kind, 1, 0, 0, 0);
+    // 载入界面只在正式服 + textLocale=zhCN 时适用；其余客户端标记为不适用。
+    VerifyMarkLocale(pid, kind, path, havePath, FALSE);
     for (int i = 1; i < PIN_WRITERS; i++) {
         PinArg *a = (PinArg*)malloc(sizeof(PinArg));
         if (!a) break;
@@ -1597,8 +1869,28 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
         }
     }
     SvcNormalize(h, base, off->svc_rva, off->svc_value_off, &zeroStr, fullViews);
-    if (writes > 0)
-        LogMsg(L"反和谐: overrideArchive 默认值已锁定 (pid %lu, %ld 次, rva 0x%lX)", (unsigned long)pid, writes, (unsigned long)rva);
+    // 写后回读：默认值字节 + 服务对象三元组，区分“没写进去/被改回来/读不到”。
+    DWORD voff = off->svc_value_off ? off->svc_value_off : 0x120;
+    int vDefault = 3, vCvar = 3;
+    unsigned char db = 0;
+    if (ReadProcessMemory(h, base + rva, &db, 1, NULL))
+        vDefault = (db == 0) ? 1 : 2;
+    DWORD cur[3] = {0};
+    ULONGLONG svcObj = RealSvcPtr(h, base, off->svc_rva);
+    if (svcObj) {
+        SIZE_T got = 0;
+        if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff, cur, sizeof(cur), &got) && got == sizeof(cur))
+            vCvar = (cur[0] == 0 && cur[1] == 0 && cur[2] == 0) ? 1 : 2;
+    }
+    PinLog("verify pid=%lu default=%d cvar=%d val=%u/%u/%u",
+           (unsigned long)pid, vDefault, vCvar, cur[0], cur[1], cur[2]);
+    VerifyUpdate(pid, (int)kind, 1, 0, vDefault, vCvar);
+    if (writes > 0) {
+        if (vDefault == 1 && vCvar == 1)
+            LogMsg(L"反和谐: overrideArchive 已验证 (pid %lu, %ld 次, rva 0x%lX)", (unsigned long)pid, writes, (unsigned long)rva);
+        else
+            LogMsg(L"反和谐: 已写入，回读未通过 (pid %lu, default=%d cvar=%d)", (unsigned long)pid, vDefault, vCvar);
+    }
     CloseHandle(h);
     return 0;
 }
@@ -1644,7 +1936,19 @@ static BOOL PinOnce(DWORD pid) {
         LeaveCriticalSection(&g_pinCS);
         return FALSE;
     }
-    g_pinPids[g_pinN].pid = pid; g_pinPids[g_pinN].start = st; g_pinN++;
+    // pid 被新进程复用时，旧记录可能还没被 PrunePinPids 清掉。
+    for (int i = 0; i < g_pinN; i++) {
+        if (g_pinPids[i].pid == pid) { g_pinPids[i] = g_pinPids[--g_pinN]; break; }
+    }
+    g_pinPids[g_pinN].pid = pid;
+    g_pinPids[g_pinN].start = st;
+    g_pinPids[g_pinN].kind = -1;
+    g_pinPids[g_pinN].vLocale = 0;
+    g_pinPids[g_pinN].vDefault = 0;
+    g_pinPids[g_pinN].vCvar = 0;
+    g_pinPids[g_pinN].antiState = 0;
+    g_pinPids[g_pinN].antiCode = 0;
+    g_pinN++;
     LeaveCriticalSection(&g_pinCS);
     HANDLE t = CreateThread(NULL, 0, UncensorPinThread, (LPVOID)(ULONG_PTR)pid, 0, NULL);
     if (t) CloseHandle(t);
@@ -1682,10 +1986,6 @@ static void PatchAll(void) {
     int na = FindProcesses(IsWowName, all, 16);
     DWORD pids[16];
     int n = 0;
-    BOOL anyRetail = FALSE;
-    BOOL anyOther = FALSE;
-    BOOL anyOtherReady = FALSE;
-    ClientKind otherKind = CK_RETAIL;
     // 界面修复只针对正式服（_retail_），且载入界面跟着语言走：textLocale=zhCN 才修。
     // 美服简体客户端同样是 7.0 载入图，也需要修复；非 zhCN 正式服只做反和谐。
     for (int i = 0; i < na; i++) {
@@ -1695,24 +1995,16 @@ static void PatchAll(void) {
         if (!known)
             for (int j = 0; j < g_doneN; j++) if (g_done[j] == all[i]) { known = TRUE; break; }
         if (known) {
-            anyRetail = TRUE;
             pids[n++] = all[i];
             continue;
         }
         wchar_t path[1024];
         BOOL have = GetProcessPath(all[i], path, 1024);
         ClientKind kind = have ? KindFromPath(path) : CK_RETAIL;
-        if (kind == CK_RETAIL) {
-            anyRetail = TRUE;
-        } else if (kind != CK_FOREVER) {
-            anyOther = TRUE;  // 经典系：界面修复只做正式服
-            if (OffReady(OffForKind(kind))) { anyOtherReady = TRUE; otherKind = kind; }
-            continue;
-        }
-        if (kind != CK_RETAIL) continue;
+        if (kind != CK_RETAIL) continue;  // 经典系/无限服由 pin 线程单独处理
         if (have) {
             wchar_t tl[32] = L"";
-            if (!ReadWtfValue(path, "SET textLocale", tl, 32) || _wcsicmp(tl, L"zhCN") != 0) {
+            if (!ReadWtfValue(path, "textLocale", tl, 32) || _wcsicmp(tl, L"zhCN") != 0) {
                 static ULONGLONG lastSkipLog = 0;
                 ULONGLONG nowt = GetTickCount64();
                 if (nowt - lastSkipLog > 10000) {
@@ -1724,13 +2016,8 @@ static void PatchAll(void) {
         }
         pids[n++] = all[i];
     }
-    g_retailAny = anyRetail;
-    g_otherClient = anyOther;
-    g_otherReady = anyOtherReady;
-    g_otherKind = (int)otherKind;
-    if (n == 0) { g_gameRunning = (na > 0); g_retailRunning = FALSE; g_targetCount = 0; g_doneN = 0; LeaveCriticalSection(&g_patchCS); return; }
+    if (n == 0) { g_gameRunning = (na > 0); g_targetCount = 0; g_doneN = 0; LeaveCriticalSection(&g_patchCS); return; }
     g_gameRunning = TRUE;
-    g_retailRunning = TRUE;
     int w = 0;
     for (int i = 0; i < g_targetCount; i++) {
         BOOL alive = FALSE;
@@ -1779,16 +2066,19 @@ static void PatchAll(void) {
             for (int d = 0; d < g_doneN; d++) if (g_done[d] == pids[i]) { g_done[d] = g_done[--g_doneN]; break; }
         }
     }
-    int lastVal = 11, jackpot = 0;
-    BOOL localeDone = FALSE, localeExpired = FALSE;
+    int jackpot = 0;
     FILETIME nowft; GetSystemTimeAsFileTime(&nowft);
     ULONGLONG nowFile = ((ULONGLONG)nowft.dwHighDateTime << 32) | nowft.dwLowDateTime;
     BOOL canScan[MAX_PROC] = { FALSE };
     for (int i = 0; i < g_targetCount; i++) {
+        ULONGLONG ageMs = g_targets[i].startTime ? (nowFile - g_targets[i].startTime) / 10000 : 0;
+        // 窗口结束仍未改到运行时表：记为“界面未读回”。g_done 可能已经先被
+        // 第一个循环标记，所以不能只在 !done 分支里设置。
+        if (ageMs >= PATCH_ACTIVE_MS && !g_targets[i].parsedDone)
+            VerifySetLocale(g_targets[i].pid, 3);
         BOOL done = FALSE;
         for (int d = 0; d < g_doneN; d++) if (g_done[d] == g_targets[i].pid) { done = TRUE; break; }
         if (!done) {
-            ULONGLONG ageMs = g_targets[i].startTime ? (nowFile - g_targets[i].startTime) / 10000 : 0;
             if (ageMs >= PATCH_ACTIVE_MS) {
                 if (g_doneN < MAX_PROC) g_done[g_doneN++] = g_targets[i].pid;
                 done = TRUE;
@@ -1796,16 +2086,9 @@ static void PatchAll(void) {
                 canScan[i] = TRUE;  // 还没写进运行时解析表：参与全量扫描轮转
             }
         }
-        // 已处理完的进程完全放手：不校验、不重扫、不长期持有句柄
-        if (g_targets[i].parsedDone) localeDone = TRUE;
-        else if (done && g_targets[i].startTime) {
-            ULONGLONG ageMs = (nowFile - g_targets[i].startTime) / 10000;
-            if (ageMs > PATCH_ACTIVE_MS) localeExpired = TRUE;
-        }
         if (g_targets[i].target == 6) jackpot = 1;
         else if (g_targets[i].target == 2) jackpot = 2;
         else if (g_targets[i].target == 1) jackpot = 3;
-        lastVal = g_targets[i].target;
     }
     // 全量扫描慢（实测可达 25 秒），同一时间只跑一个；按 g_scanTurn 轮转，
     // 多开时每个客户端在启动窗口内都能轮到，避免第一个进程一直占着扫描槽。
@@ -1828,9 +2111,6 @@ static void PatchAll(void) {
             break;
         }
     }
-    g_lastValue = lastVal;
-    g_localeDone = localeDone;
-    g_localeExpired = localeExpired;
     if (jackpot == 1) LogMsg(L"你中奖了！扎昆守护着你！");
     if (jackpot == 2) LogMsg(L"龙飞走了，堡垒化了…");
     if (jackpot == 3) LogMsg(L"光源远征了…");
@@ -1875,41 +2155,114 @@ static DWORD WINAPI PollThread(LPVOID) {
     }
     return 0;
 }
-// 取运行中 Wow 的区域（portal）：返回 TRUE 表示需要反和谐（portal=CN 或读取失败），
-// 非 CN 时把 portal 名写入 out（状态栏显示“US 服无需反和谐”这类文案）。
-static BOOL GetRunningPortal(wchar_t *out, size_t cap) {
-    out[0] = 0;
-    DWORD pids[16];
-    int n = FindProcesses(IsWowName, pids, 16);
-    for (int i = 0; i < n; i++) {
-        wchar_t path[1024], portal[32] = L"";
-        if (!GetProcessPath(pids[i], path, 1024)) continue;
-        ClientKind kind = KindFromPath(path);
-        if (!OffReady(OffForKind(kind))) continue;  // 未配置偏移的客户端不参与状态判断
-        if (!ReadWtfPortal(path, portal, 32)) return TRUE;
-        if (!out[0]) { wcsncpy(out, portal, cap - 1); out[cap - 1] = 0; }
-        if (_wcsicmp(portal, L"CN") == 0) return TRUE;
-    }
-    return FALSE;
+static const wchar_t *VerifySkipText(int code) {
+    if (code == 3) return L"非国服";
+    if (code == 4) return L"未适配";
+    if (code == 5) return L"窗口已过";
+    return L"未配置";
 }
-static const wchar_t *AntiStateText(LONG st) {
-    if (st == 3) return L"非国服无需反和谐";
-    if (st == 4) return L"反和谐未适配";
-    if (st == 5) return L"反和谐已过窗口";
-    return L"反和谐";
+// 只显示最新启动的客户端，一行。处理中的短窗口不显示文案，只报最终回读结果。
+static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor) {
+    PinRec recs[MAX_PROC];
+    int nrec = 0;
+    DWORD tPid[MAX_PROC];
+    int tVal[MAX_PROC];
+    int ntgt = 0;
+    EnterCriticalSection(&g_patchCS);
+    for (int i = 0; i < g_targetCount && ntgt < MAX_PROC; i++) {
+        tPid[ntgt] = g_targets[i].pid;
+        tVal[ntgt] = g_targets[i].target;
+        ntgt++;
+    }
+    EnterCriticalSection(&g_pinCS);
+    for (int i = 0; i < g_pinN && nrec < MAX_PROC; i++) recs[nrec++] = g_pinPids[i];
+    LeaveCriticalSection(&g_pinCS);
+    LeaveCriticalSection(&g_patchCS);
+
+    int best = -1;
+    for (int i = 0; i < nrec; i++) {
+        if (recs[i].kind < 0) continue;
+        if (best < 0 || recs[i].start > recs[best].start) best = i;
+    }
+    if (best < 0) {
+        wcscpy(out, L"游戏运行中");
+        *outColor = COL_GRAY;
+        return;
+    }
+    PinRec *r = &recs[best];
+    const ClientMeta *cm = MetaForKind((ClientKind)r->kind);
+    const wchar_t *label = cm ? cm->label : L"客户端";
+
+    wchar_t loc[40] = L"";
+    int applicable = 0, ok = 0, bad = 0, unread = 0, pending = 0, skipped = 0;
+    if (r->kind == CK_RETAIL && r->vLocale != 4) {
+        applicable++;
+        if (r->vLocale == 1) {
+            ok++;
+            int tv = 0;
+            for (int k = 0; k < ntgt; k++) if (tPid[k] == r->pid) { tv = tVal[k]; break; }
+            if (tv) swprintf(loc, 40, L"界面√ %d.0", tv);
+            else wcscpy(loc, L"界面√");
+        } else if (r->vLocale == 2) { bad++; wcscpy(loc, L"界面值不对"); }
+        else if (r->vLocale == 3) { unread++; wcscpy(loc, L"界面未读回"); }
+        else pending++;
+    }
+
+    wchar_t anti[64] = L"";
+    if (r->antiState == 0) {
+        applicable += 2;
+        pending += 2;
+    } else if (r->antiState == 2) {
+        wcscpy(anti, L"非国服");
+    } else if (r->antiState == 3) {
+        applicable += 2;
+        bad += 2;
+        skipped++;
+        swprintf(anti, 64, L"反和谐%ls", VerifySkipText(r->antiCode));
+    } else {
+        applicable += 2;
+        int v[2] = { r->vDefault, r->vCvar };
+        for (int k = 0; k < 2; k++) {
+            if (v[k] == 1) ok++;
+            else if (v[k] == 2) bad++;
+            else if (v[k] == 3) unread++;
+            else pending++;
+        }
+        int a = v[0], b = v[1];
+        if (a && b) {
+            if (a == 1 && b == 1) wcscpy(anti, L"反和谐√");
+            else {
+                int aok = (a == 1) + (b == 1);
+                if (aok == 0) wcscpy(anti, (a == 2 || b == 2) ? L"反和谐值不对" : L"反和谐未读回");
+                else swprintf(anti, 64, L"反和谐部分(%d/2)", aok);
+            }
+        } else if (a == 2 || b == 2) {
+            wcscpy(anti, L"反和谐值不对");
+        } else if (a == 3 || b == 3) {
+            wcscpy(anti, L"反和谐未读回");
+        }
+    }
+
+    if (loc[0] && anti[0]) swprintf(out, cap, L"%ls · %ls · %ls", label, loc, anti);
+    else if (loc[0]) swprintf(out, cap, L"%ls · %ls", label, loc);
+    else if (anti[0]) swprintf(out, cap, L"%ls · %ls", label, anti);
+    else swprintf(out, cap, L"%ls · 已生效", label);
+
+    if (applicable == 0) *outColor = COL_GRAY;
+    else if (pending > 0 && bad == 0 && unread == 0) *outColor = COL_GREEN;
+    else if (ok == applicable) *outColor = COL_GREEN;
+    else if (ok > 0 || bad > 0 || skipped > 0) *outColor = COL_ORANGE;
+    else *outColor = COL_GRAY;
 }
 static void UpdateUI(void) {
     if (!g_hwnd) return;
-    // 进程快照 + WTF 读取每 5 秒一次即可，窗口刷新由 1 秒 timer 驱动
+    // 战网快照每 5 秒一次即可，窗口刷新由 1 秒 timer 驱动
     static ULONGLONG lastProbe = 0;
-    static BOOL bnetCached = FALSE, antiCached = TRUE;
-    static wchar_t portalCached[32] = L"";
+    static BOOL bnetCached = FALSE;
     ULONGLONG probeNow = GetTickCount64();
     if (probeNow - lastProbe >= 5000) {
         lastProbe = probeNow;
         bnetCached = BattleNetRunning();
-        portalCached[0] = 0;
-        antiCached = GetRunningPortal(portalCached, 32);
     }
     BOOL bnet = bnetCached;
     SetTextIfChanged(g_lblBnet, bnet ? L"战网：运行中" : L"战网：未运行");
@@ -1922,71 +2275,11 @@ static void UpdateUI(void) {
         g_hintColor = COL_ORANGE;
     }
     if (g_gameRunning) {
-        BOOL anti = antiCached;
-        wchar_t *portal = portalCached;
-        wchar_t noAnti[48] = L"非国服无需反和谐";
-        if (!anti && portal[0])
-            swprintf(noAnti, 48, L"%ls 服无需反和谐", portal);
-        BOOL did = FALSE;
-        wchar_t buf[128];
-        if (g_retailRunning) {
-            LONG st = g_kindAnti[CK_RETAIL];
-            BOOL antiBad = anti && (st == 3 || st == 4 || st == 5);
-            BOOL locale = g_localeDone;
-            const wchar_t *antiText = anti ? (antiBad ? AntiStateText(st) : L"反和谐") : noAnti;
-            const wchar_t *head = locale ? L"已生效"
-                                 : (g_localeExpired ? L"已过处理窗口" : L"处理中");
-            swprintf(buf, 128, L"%ls · %ls → %d.0 · %ls", head,
-                     ChaosChecked() ? L"混乱模式" : L"载入界面版本",
-                     g_lastValue + 1, antiText);
-            SetTextIfChanged(g_lblStatus, buf);
-            did = locale && (anti ? !antiBad : TRUE);
-        } else if (g_retailAny) {
-            // 正式服但 textLocale 不是 zhCN：只做反和谐，载入界面跟着语言走不用管
-            LONG st = g_kindAnti[CK_RETAIL];
-            if (!anti) {
-                swprintf(buf, 128, L"游戏运行中 · %ls", noAnti);
-                SetTextIfChanged(g_lblStatus, buf);
-            } else if (st == 3 || st == 4 || st == 5) {
-                swprintf(buf, 128, L"游戏运行中 · %ls（正式服）", AntiStateText(st));
-                SetTextIfChanged(g_lblStatus, buf);
-            } else {
-                SetTextIfChanged(g_lblStatus, L"已生效 · 反和谐（正式服）");
-                did = TRUE;
-            }
-        } else if (g_otherClient) {
-            LONG st = (LONG)g_kindAnti[g_otherKind];
-            if (!g_otherReady) {
-                SetTextIfChanged(g_lblStatus, L"游戏运行中 · 该客户端尚未适配");
-            } else {
-                const ClientMeta *cm = MetaForKind((ClientKind)g_otherKind);
-                const wchar_t *label = cm ? cm->label : L"客户端";
-                if (!anti) {
-                    swprintf(buf, 128, L"游戏运行中 · %ls · %ls", label, noAnti);
-                    SetTextIfChanged(g_lblStatus, buf);
-                } else if (st == 3 || st == 4 || st == 5) {
-                    swprintf(buf, 128, L"游戏运行中 · %ls · %ls", label, AntiStateText(st));
-                    SetTextIfChanged(g_lblStatus, buf);
-                } else {
-                    swprintf(buf, 128, L"已生效 · 反和谐（%ls）", label);
-                    SetTextIfChanged(g_lblStatus, buf);
-                    did = TRUE;
-                }
-            }
-        } else {
-            LONG st = g_kindAnti[CK_FOREVER];
-            if (!anti) {
-                swprintf(buf, 128, L"游戏运行中 · %ls（无限服）", noAnti);
-                SetTextIfChanged(g_lblStatus, buf);
-            } else if (st == 3 || st == 4 || st == 5) {
-                swprintf(buf, 128, L"游戏运行中 · %ls（无限服）", AntiStateText(st));
-                SetTextIfChanged(g_lblStatus, buf);
-            } else {
-                SetTextIfChanged(g_lblStatus, L"已生效 · 反和谐（无限服）");
-                did = TRUE;
-            }
-        }
-        SetDot(g_dotStatus, &g_statusColor, did ? COL_GREEN : COL_GRAY);
+        wchar_t buf[256];
+        COLORREF dot = COL_GRAY;
+        BuildLatestClientStatus(buf, 256, &dot);
+        SetTextIfChanged(g_lblStatus, buf);
+        SetDot(g_dotStatus, &g_statusColor, dot);
     } else {
         SetTextIfChanged(g_lblStatus, L"等待游戏启动…");
         SetDot(g_dotStatus, &g_statusColor, COL_GRAY);
@@ -2388,6 +2681,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ShowWindow(hwnd, SW_SHOW); SetForegroundWindow(hwnd); TrayHide();
         }
         return 0;
+    case WM_SHOW_EXISTING:
+        ShowWindow(hwnd, SW_SHOW);
+        ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+        TrayHide();
+        return 0;
     case WM_CLOSE:
 
         ShowWindow(hwnd, SW_HIDE);
@@ -2439,6 +2738,23 @@ static LRESULT CALLBACK LogWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
+    // 单实例：第二次启动只把已有窗口叫出来，避免多个实例同时写游戏内存。
+    HANDLE instMutex = CreateMutexW(NULL, TRUE, L"Local\\CNWoWPatcher_SingleInstance");
+    if (instMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND existing = NULL;
+        for (int i = 0; i < 20 && !existing; i++) {
+            existing = FindWindowW(L"CNWoWPatcherMain", NULL);
+            if (!existing) Sleep(50);
+        }
+        if (existing) {
+            ShowWindow(existing, SW_SHOW);
+            ShowWindow(existing, SW_RESTORE);
+            SetForegroundWindow(existing);
+            PostMessageW(existing, WM_SHOW_EXISTING, 0, 0);
+        }
+        CloseHandle(instMutex);
+        return 0;
+    }
     PinLog("session start pid=%lu", (unsigned long)GetCurrentProcessId());
 
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
