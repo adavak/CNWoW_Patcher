@@ -29,18 +29,7 @@
 | `sig_rva` | 注册代码 `sete bl`（`0F 94 C3`）签名 |
 | `svc_value_off` | 服务对象默认值字段偏移（默认 `0x120`） |
 
-`version` / `sha256` 注释仅供人工核对；`.build.info` 只在扫描后写注释时读。更新检测靠签名和地址守卫，失败自动重扫。
-
-## 扫描工具
-
-新客户端到登录界面后：
-
-```sh
-pip install pefile
-python tools/scan_offsets.py --write
-```
-
-不带路径时自动识别运行中的客户端；`--write` 只改 ini。`region_rva` 仅诊断。
+`version` / `sha256` 注释仅供人工核对；`.build.info` 只在扫描后写注释时读。更新检测靠签名和地址守卫，失败自动重扫。手动扫描：先到登录界面，再运行 `python tools/scan_offsets.py --write`（需 `pefile`）；`region_rva` 仅诊断。
 
 ## 编译与测试
 
