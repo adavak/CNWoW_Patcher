@@ -44,3 +44,9 @@ gcc -O2 -mconsole -finput-charset=UTF-8 -o selftest.exe tests/selftest.c -luser3
 ```
 
 发布工作流打包前会跑同一套自测。
+
+## 许可证
+
+Apache License 2.0，见 [LICENSE](LICENSE) 和 [NOTICE](NOTICE)。
+
+允许商用。再分发本软件或其衍生作品时，必须保留版权声明和 NOTICE 文件，附带许可证文本，并注明所做修改；删除作者署名属于违反许可证。

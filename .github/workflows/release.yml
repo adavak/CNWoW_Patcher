@@ -46,7 +46,7 @@ jobs:
           $prev = git describe --tags --abbrev=0 "$tag^" 2>$null
           if (-not $prev) { $prev = git rev-list --max-parents=0 HEAD }
           $changelog = git log --pretty=format:"- %s" "$prev..$tag"
-          Compress-Archive -Path "CN-WoW Patcher.exe","CN-WoW Patcher.ini","README.md" -DestinationPath "CNWoW_Patcher-$tag.zip"
+          Compress-Archive -Path "CN-WoW Patcher.exe","CN-WoW Patcher.ini","README.md","LICENSE","NOTICE" -DestinationPath "CNWoW_Patcher-$tag.zip"
           echo "exe_sha=$exeSha" >> $env:GITHUB_OUTPUT
           echo "changelog<<EOF" >> $env:GITHUB_OUTPUT
           $changelog >> $env:GITHUB_OUTPUT
