@@ -13,7 +13,7 @@ Run `WoW Harmonizer.exe` in the background; start the game from Battle.net.
 
 ## How it works
 
-- **Harmonize**: for 10 seconds after launch, keep writing the `overrideArchive` default byte to 1 and normalize the service-object views to 1; Classic-family clients only get validated numeric fields. Region is never touched.
+- **Harmonize**: for 20 seconds after launch (10 seconds full-speed, then a 50 ms low-frequency tail), keep writing the `overrideArchive` default byte to 1 and normalize the service-object views to 1; Classic-family clients only get validated numeric fields. Region is never touched.
 - **Safety**: the code section is Warden-protected, so only data is changed; targets are checked against writable PE sections. After the window, read back the default byte and value triple. If the read landed before the write, restart the game.
 
 ## Offsets

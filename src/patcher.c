@@ -42,7 +42,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.2.1"
+#define APP_VER  L"v1.3.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -56,6 +56,21 @@
 #define WM_TRAYICON  (WM_APP + 1)
 #define WM_APP_LOG   (WM_APP + 3)
 #define WM_SHOW_EXISTING (WM_APP + 4)
+#define WM_SHOW_INI_WARN (WM_APP + 5)
+#define TIMER_TOAST_SLIDE 1
+#define TIMER_TOAST_HIDE  2
+#define TOAST_W 580
+#define TOAST_H 124
+#define TIMER_SLIDE  2
+#define TIMER_CLOSE  3
+#define SLIDE_MAX    1000
+#define SLIDE_EXIT   960
+#define SLIDE_FADE   200
+#define SLIDE_DRIFT  56
+#define SLIDE_MARGIN 8
+#define SLIDE_HANDLE_W 12
+#define SLIDE_HANDLE_H 30
+#define CLOSE_SECONDS 20
 
 static HWND g_hwnd, g_hwndLog;
 static HWND g_btnStart, g_lblStatus, g_dotStatus, g_lblBnet, g_dotBnet, g_lblHint;
@@ -74,9 +89,12 @@ static BOOL g_thrRunning = TRUE;
 static CRITICAL_SECTION g_pinCS;
 
 #define MAX_PROC 16
-// Patch window: only the first 10 seconds after the process starts matter
-// (the registration store happens at ~759 ms). After that we let go.
-#define PATCH_ACTIVE_MS 10000
+// Patch window: the first 10 seconds after process start are a full-speed
+// write race for the registration store (~759 ms); the next 10 seconds are a
+// 50 ms low-frequency tail to catch a re-registration during login. After the
+// window we let go.
+#define PATCH_ACTIVE_MS 20000
+#define PATCH_FULL_MS   10000
 typedef struct {
     DWORD pid;
     ULONGLONG start;
@@ -512,6 +530,7 @@ static void LoadOffsets(void) {
     if (!slash) return;
     wcscpy(slash + 1, L"WoW Harmonizer.ini");
     if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return;
+    PinLog("ini path=%ls", path);
     static const struct { const wchar_t *sec; ClientOffsets *off; } sections[] = {
         { L"retail",        &g_offRetail },
         { L"forever",       &g_offForever },
@@ -929,13 +948,13 @@ done:
     fclose(f);
 }
 
-static void SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exePath) {
+static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exePath) {
     const wchar_t *sec = SectionForKind(k);
     const ClientMeta *meta = MetaForKind(k);
-    if (!sec || !meta) return;
+    if (!sec || !meta) return FALSE;
     wchar_t ini[1200];
     GetIniPath(ini, 1200);
-    if (!ini[0]) return;
+    if (!ini[0]) return FALSE;
 
     wchar_t ver[64] = L"?";
     wchar_t sha[80] = L"?";
@@ -954,7 +973,7 @@ static void SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
         (unsigned long)o->svc_value_off);
     char block[4096];
     int bl = WideCharToMultiByte(CP_UTF8, 0, blockW, -1, block, sizeof(block), NULL, NULL);
-    if (bl <= 1) return;
+    if (bl <= 1) return FALSE;
     bl--;  // drop NUL
 
     char header[64];
@@ -997,28 +1016,47 @@ static void SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
         }
     }
 
-    FILE *w = _wfopen(ini, L"wb");
-    if (!w) { free(data); return; }
+    wchar_t tmp[1280];
+    _snwprintf(tmp, 1280, L"%ls.tmp", ini);
+    FILE *w = _wfopen(tmp, L"wb");
+    if (!w) {
+        PinLog("ini save open failed path=%ls", tmp);
+        free(data);
+        return FALSE;
+    }
+    BOOL ok = TRUE;
     if (found != (size_t)-1) {
-        fwrite(data, 1, found, w);
-        fwrite(block, 1, (size_t)bl, w);
-        fwrite(data + blockEnd, 1, len - blockEnd, w);
+        if (fwrite(data, 1, found, w) != found) ok = FALSE;
+        if (ok && fwrite(block, 1, (size_t)bl, w) != (size_t)bl) ok = FALSE;
+        if (ok && fwrite(data + blockEnd, 1, len - blockEnd, w) != len - blockEnd) ok = FALSE;
     } else {
         if (data && len) {
-            fwrite(data, 1, len, w);
-            if (data[len - 1] != '\n') fputc('\n', w);
-            fputc('\n', w);
+            if (fwrite(data, 1, len, w) != len) ok = FALSE;
+            if (ok && data[len - 1] != '\n') fputc('\n', w);
+            if (ok) fputc('\n', w);
         }
-        fwrite(block, 1, (size_t)bl, w);
+        if (ok && fwrite(block, 1, (size_t)bl, w) != (size_t)bl) ok = FALSE;
     }
-    fclose(w);
+    if (fclose(w) != 0) ok = FALSE;
+    if (ok) {
+        if (!MoveFileExW(tmp, ini, MOVEFILE_REPLACE_EXISTING)) {
+            PinLog("ini save replace failed path=%ls", ini);
+            ok = FALSE;
+        }
+    } else {
+        PinLog("ini save write failed path=%ls", tmp);
+    }
+    if (!ok) DeleteFileW(tmp);
     free(data);
+    if (ok) PinLog("ini saved section=%ls", sec);
+    return ok;
 }
 
 // Rescan and write the ini back; TRUE on success.
-static BOOL ScanAndSaveOffsets(HANDLE h, BYTE *base, ClientKind kind, const wchar_t *path, BOOL havePath, ClientOffsets *off) {
+static BOOL ScanAndSaveOffsets(HANDLE h, BYTE *base, ClientKind kind, const wchar_t *path, BOOL havePath, ClientOffsets *off, BOOL *saved) {
     ClientOffsets sc;
     BOOL scanOk = FALSE;
+    if (saved) *saved = FALSE;
     ULONGLONG scanEnd = GetTickCount64() + 5000;
     while (!scanOk && GetTickCount64() < scanEnd) {
         scanOk = ScanWowOffsets(h, base, &sc);
@@ -1028,8 +1066,10 @@ static BOOL ScanAndSaveOffsets(HANDLE h, BYTE *base, ClientKind kind, const wcha
         }
     }
     if (scanOk) {
-        SaveOffsets(kind, &sc, havePath ? path : NULL);
         *off = sc;
+        BOOL sv = SaveOffsets(kind, &sc, havePath ? path : NULL);
+        if (saved) *saved = sv;
+        PinLog("scan result kind=%d saved=%d", (int)kind, (int)sv);
     }
     return scanOk;
 }
@@ -1057,7 +1097,7 @@ static BOOL WriteFast(HANDLE h, PVOID addr, const void *buf, SIZE_T size) {
     return WriteProcessMemory(h, addr, buf, size, &wr);
 }
 
-typedef struct { DWORD pid; DWORD rva; BYTE *base; ULONGLONG endTick; } PinArg;
+typedef struct { DWORD pid; DWORD rva; BYTE *base; ULONGLONG endTick; ULONGLONG fullEndTick; } PinArg;
 
 // Find a standalone NUL-terminated literal of `want` near `nearPtr`. The game
 // interns the "0"/"1" strings in one pool (about 0x88 apart in practice).
@@ -1214,7 +1254,8 @@ static void SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLO
 }
 
 // Helper thread: joins the byte race as a second writer during the first
-// 10 seconds (better odds of winning the store-read gap).
+// 10 seconds (better odds of winning the store-read gap), then follows the
+// same 50 ms low-frequency tail.
 // Normal priority; it does not steal CPU from the game.
 static DWORD WINAPI HarmonizeWriter(LPVOID param) {
     PinArg *a = (PinArg*)param;
@@ -1227,10 +1268,15 @@ static DWORD WINAPI HarmonizeWriter(LPVOID param) {
         while (g_thrRunning && GetTickCount64() < a->endTick) {
             if (WriteFast(h, a->base + a->rva, &one, 1)) {
                 fails = 0;
+                if (GetTickCount64() >= a->fullEndTick) {
+                    if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
+                    Sleep(50);
+                }
             } else if (++fails > 64) {
                 break;
             }
-            if ((++iters & 0xFFF) == 0 && WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
+            if ((++iters & 0xFFF) == 0 && GetTickCount64() < a->fullEndTick &&
+                WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
         }
         CloseHandle(h);
     }
@@ -1238,6 +1284,11 @@ static DWORD WINAPI HarmonizeWriter(LPVOID param) {
     return 0;
 }
 
+// Show the warning from the UI thread as a bottom-right notification card,
+// so the write window is not blocked.
+static void ShowIniSaveWarn(void) {
+    if (g_hwnd) PostMessageW(g_hwnd, WM_SHOW_INI_WARN, 0, 0);
+}
 static DWORD WINAPI HarmonizePinThread(LPVOID param) {
     DWORD pid = (DWORD)(ULONG_PTR)param;
     BYTE *base = NULL;
@@ -1268,18 +1319,28 @@ static DWORD WINAPI HarmonizePinThread(LPVOID param) {
         // .text is encrypted early in startup (~190 ms), so a scan right after
         // pinning fails; retry for 5 s until .text is decrypted and the
         // registration code and service object are ready.
-        BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off);
-        if (scanOk) {
+        BOOL saved = FALSE;
+        BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off, &saved);
+        if (!scanOk) {
+            PinLog("scan failed kind=%d pid=%lu", (int)kind, (unsigned long)pid);
+            LogMsg(L"Offset scan failed. Make sure the game reached the login screen and try again.");
+            VerifyUpdate(pid, (int)kind, 2, 6, 4, 4);
+            CloseHandle(h);
+            return 0;
+        }
+        if (saved) {
             PinLog("scan saved kind=%d", (int)kind);
             LogMsg(L"Client offsets captured. Please exit the game normally and start it again.");
             MessageBoxW(NULL, L"Client offsets captured.\n\nPlease exit the game normally and start it again.", L"WoW Harmonizer", MB_OK | MB_ICONINFORMATION);
-        } else {
-            PinLog("scan failed kind=%d pid=%lu", (int)kind, (unsigned long)pid);
-            LogMsg(L"Offset scan failed. Make sure the game reached the login screen and try again.");
+            VerifyUpdate(pid, (int)kind, 2, 2, 4, 4);
+            CloseHandle(h);
+            return 0;
         }
-        VerifyUpdate(pid, (int)kind, 2, scanOk ? 2 : 6, 4, 4);
-        CloseHandle(h);
-        return 0;
+        // Scan succeeded but the ini is not writable (read-only folder or file):
+        // use the new offsets for this session.
+        PinLog("scan unsaved kind=%d pid=%lu", (int)kind, (unsigned long)pid);
+        LogMsg(L"Client offsets captured, but the ini could not be written; using them for this session.");
+        ShowIniSaveWarn();
     }
     DWORD rva = off->uncensor_rva;
     // Version guard: the registration code must contain sete bl (0F 94 C3).
@@ -1302,8 +1363,16 @@ static DWORD WINAPI HarmonizePinThread(LPVOID param) {
         if (!ok) {
             // Stale offsets after a client update: rescan and write the ini back.
             PinLog("rescan begin kind=%d pid=%lu", (int)kind, (unsigned long)pid);
-            BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off);
-            if (scanOk) {
+            BOOL saved = FALSE;
+            BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off, &saved);
+            if (!scanOk) {
+                PinLog("skip unsupported build pid=%lu", (unsigned long)pid);
+                LogMsg(L"pid %lu: unsupported client version, skipped", (unsigned long)pid);
+                VerifyUpdate(pid, (int)kind, 2, 4, 4, 4);
+                CloseHandle(h);
+                return 0;
+            }
+            if (saved) {
                 PinLog("rescan saved kind=%d (build changed)", (int)kind);
                 LogMsg(L"Client updated; offsets re-captured. Please exit the game normally and start it again.");
                 MessageBoxW(NULL, L"Client updated; offsets re-captured.\n\nPlease exit the game normally and start it again.", L"WoW Harmonizer", MB_OK | MB_ICONINFORMATION);
@@ -1311,11 +1380,10 @@ static DWORD WINAPI HarmonizePinThread(LPVOID param) {
                 CloseHandle(h);
                 return 0;
             }
-            PinLog("skip unsupported build pid=%lu", (unsigned long)pid);
-            LogMsg(L"pid %lu: unsupported client version, skipped", (unsigned long)pid);
-            VerifyUpdate(pid, (int)kind, 2, 4, 4, 4);
-            CloseHandle(h);
-            return 0;
+            rva = off->uncensor_rva;  // continue with the freshly scanned offsets
+            PinLog("rescan unsaved kind=%d pid=%lu", (int)kind, (unsigned long)pid);
+            LogMsg(L"Client updated; offsets re-captured but the ini could not be written; using them for this session.");
+            ShowIniSaveWarn();
         }
     }
     // Region is probed for diagnostics only; it is never pressed or gated on.
@@ -1324,22 +1392,26 @@ static DWORD WINAPI HarmonizePinThread(LPVOID param) {
         if (off->region_rva && ReadProcessMemory(h, base + off->region_rva, &rv, 4, NULL))
             PinLog("region probe=%lu pid=%lu", (unsigned long)rv, (unsigned long)pid);
     }
-    ULONGLONG pinEnd;
+    ULONGLONG pinEnd, fullEnd;
     {
         ULONGLONG ct = GetProcStartTime(pid);
         FILETIME nowft; GetSystemTimeAsFileTime(&nowft);
         ULONGLONG now = ((ULONGLONG)nowft.dwHighDateTime << 32) | nowft.dwLowDateTime;
         ULONGLONG ageMs = ct ? (now - ct) / 10000 : 0;
         PinLog("pin start pid=%lu rva=0x%lX delta=%lldms", (unsigned long)pid, (unsigned long)rva, ct ? (long long)ageMs : -1LL);
-        // Ten seconds after start the registration is over; later writes are
-        // pointless, so let go.
+        // Twenty seconds after start the registration window is over; later
+        // writes are pointless, so let go.
         if (ct && ageMs >= PATCH_ACTIVE_MS) {
             PinLog("pin skip age=%lldms pid=%lu", (long long)ageMs, (unsigned long)pid);
             VerifyUpdate(pid, (int)kind, 2, 5, 4, 4);
             CloseHandle(h);
             return 0;
         }
-        pinEnd = GetTickCount64() + (ct ? (PATCH_ACTIVE_MS - ageMs) : PATCH_ACTIVE_MS);
+        ULONGLONG tick = GetTickCount64();
+        pinEnd = tick + (ct ? (PATCH_ACTIVE_MS - ageMs) : PATCH_ACTIVE_MS);
+        ULONGLONG fullMs = (!ct || ageMs < PATCH_FULL_MS)
+                               ? (ct ? PATCH_FULL_MS - ageMs : PATCH_FULL_MS) : 0;
+        fullEnd = tick + fullMs;
     }
     // Write-time address guard: the default byte and the service-object pointer
     // slot must be in writable PE sections. Unknown headers fail open.
@@ -1350,24 +1422,33 @@ static DWORD WINAPI HarmonizePinThread(LPVOID param) {
     if (uW == 0 || sW == 0) {
         PinLog("guard fail pid=%lu u=0x%lX svc=0x%lX", (unsigned long)pid,
                (unsigned long)off->uncensor_rva, (unsigned long)off->svc_rva);
-        BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off);
-        if (scanOk) {
-            LogMsg(L"Client offsets captured. Please exit the game normally and start it again.");
-            MessageBoxW(NULL, L"Client offsets captured.\n\nPlease exit the game normally and start it again.", L"WoW Harmonizer", MB_OK | MB_ICONINFORMATION);
-            VerifyUpdate(pid, (int)kind, 2, 2, 4, 4);
-        } else {
+        BOOL saved = FALSE;
+        BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off, &saved);
+        if (!scanOk) {
             PinLog("guard rescan failed pid=%lu", (unsigned long)pid);
             LogMsg(L"Offset validation failed. Make sure the game reached the login screen and try again.");
             VerifyUpdate(pid, (int)kind, 2, 6, 4, 4);
+            CloseHandle(h);
+            return 0;
         }
-        CloseHandle(h);
-        return 0;
+        if (saved) {
+            LogMsg(L"Client offsets captured. Please exit the game normally and start it again.");
+            MessageBoxW(NULL, L"Client offsets captured.\n\nPlease exit the game normally and start it again.", L"WoW Harmonizer", MB_OK | MB_ICONINFORMATION);
+            VerifyUpdate(pid, (int)kind, 2, 2, 4, 4);
+            CloseHandle(h);
+            return 0;
+        }
+        rva = off->uncensor_rva;  // continue with the freshly scanned offsets
+        PinLog("guard rescan unsaved pid=%lu", (unsigned long)pid);
+        LogMsg(L"Offset validation failed; offsets re-captured but the ini could not be written; using them for this session.");
+        ShowIniSaveWarn();
     }
     VerifyUpdate(pid, (int)kind, 1, 0, 0, 0);
     for (int i = 1; i < PIN_WRITERS; i++) {
         PinArg *a = (PinArg*)malloc(sizeof(PinArg));
         if (!a) break;
         a->pid = pid; a->rva = rva; a->base = base; a->endTick = pinEnd;
+        a->fullEndTick = fullEnd;
         HANDLE t = CreateThread(NULL, 0, HarmonizeWriter, a, 0, NULL);
         if (t) CloseHandle(t); else free(a);
     }
@@ -1383,15 +1464,23 @@ static DWORD WINAPI HarmonizePinThread(LPVOID param) {
     // objects store pointers at +0x10/+0x18, so only the value triple is written.
     BOOL fullViews = (kind == CK_RETAIL || kind == CK_FOREVER);
     // Main thread: full-speed blind write of the default byte during the first
-    // 10 seconds (the helper joins as a second writer). Region is never
+    // 10 seconds (the helper joins as a second writer), then a 50 ms
+    // low-frequency tail for the remaining 10 seconds. Region is never
     // touched. Observer polling cannot win the 1~2 us store-read window.
     while (g_thrRunning && GetTickCount64() < pinEnd) {
         if (WriteFast(h, base + rva, &one, 1)) {
             fails = 0;
             writes++;
-            if ((writes & 0xFF) == 0)
+            ULONGLONG now = GetTickCount64();
+            if (now < fullEnd) {
+                if ((writes & 0xFF) == 0)
+                    SvcNormalize(h, base, off->svc_rva, off->svc_value_off, &oneStr, fullViews);
+                if ((writes & 0xFFF) == 0 && WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
+            } else {
                 SvcNormalize(h, base, off->svc_rva, off->svc_value_off, &oneStr, fullViews);
-            if ((writes & 0xFFF) == 0 && WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
+                if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
+                Sleep(50);
+            }
         } else if (++fails > 64) {
             break;  // target exited or is inaccessible; stop spinning
         }
@@ -1516,6 +1605,20 @@ static LRESULT WINAPI OnCtlColor(HWND hwnd, HDC hdc, HWND child, int) {
 }
 static COLORREF g_bnetColor = COL_GRAY, g_statusColor = COL_GRAY;
 static BOOL g_btnHover = FALSE;
+static int g_slidePos = 0;
+static BOOL g_slideDragging = FALSE;
+static BOOL g_slideAnimating = FALSE;
+static int g_slideAnimFrom = 0;
+static int g_slideGrabDx = 0;
+static ULONGLONG g_slideAnimStart = 0;
+static ULONGLONG g_closeAt = 0;
+static int g_closeShown = 0;
+static BOOL g_closeWait = FALSE;
+static BOOL g_runOk = FALSE;
+static BOOL g_clientSettled = FALSE;
+static HWND g_toast;
+static int g_toastX, g_toastStartY, g_toastTargetY;
+static ULONGLONG g_toastStartTick;
 static void SetDot(HWND dot, COLORREF *store, COLORREF c) {
     if (*store == c) return;
     *store = c;
@@ -1535,9 +1638,10 @@ static const wchar_t *SkipText(int code) {
     return L"offset scan failed";
 }
 // Show only the newest client, one line. No transient "processing" text.
-static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor) {
+static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor, BOOL *outSettled) {
     PinRec recs[MAX_PROC];
     int nrec = 0;
+    *outSettled = FALSE;
     EnterCriticalSection(&g_pinCS);
     for (int i = 0; i < g_pinN && nrec < MAX_PROC; i++) recs[nrec++] = g_pinPids[i];
     LeaveCriticalSection(&g_pinCS);
@@ -1568,6 +1672,7 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor) {
     if (a == 1 && b == 1) {
         swprintf(out, cap, L"%ls · harmonized", label);
         *outColor = COL_GREEN;
+        *outSettled = TRUE;
     } else if (a != 0 && b != 0) {
         int ok = (a == 1) + (b == 1);
         if (ok > 0) {
@@ -1617,15 +1722,26 @@ static void UpdateUI(void) {
         g_gameRunning = FindProcesses(IsWowName, pids, 16) > 0;
     }
     if (!g_gameRunning) {
+        g_clientSettled = FALSE;
         SetTextIfChanged(g_lblStatus, L"Waiting for the game…");
         SetDot(g_dotStatus, &g_statusColor, COL_GRAY);
-        return;
+    } else {
+        wchar_t buf[192];
+        COLORREF dot = COL_GRAY;
+        BOOL settled = FALSE;
+        BuildLatestClientStatus(buf, 192, &dot, &settled);
+        if (settled) g_runOk = TRUE;
+        g_clientSettled = settled;
+        SetTextIfChanged(g_lblStatus, buf);
+        SetDot(g_dotStatus, &g_statusColor, dot);
     }
-    wchar_t buf[192];
-    COLORREF dot = COL_GRAY;
-    BuildLatestClientStatus(buf, 192, &dot);
-    SetTextIfChanged(g_lblStatus, buf);
-    SetDot(g_dotStatus, &g_statusColor, dot);
+    if (g_closeWait && g_runOk && (!g_gameRunning || g_clientSettled)) {
+        g_closeWait = FALSE;
+        g_closeAt = GetTickCount64() + (ULONGLONG)CLOSE_SECONDS * 1000;
+        g_closeShown = CLOSE_SECONDS;
+        SetTimer(g_hwnd, TIMER_CLOSE, 200, NULL);
+        InvalidateRect(g_btnStart, NULL, FALSE);
+    }
 }
 
 static void OpenLogWindow(void);
@@ -1719,20 +1835,115 @@ static void RefreshLog(void) {
     SendMessageW(g_logEdit, EM_SETSEL, -1, -1);
 }
 
+static void SlideHandleRect(HWND h, RECT *handle) {
+    RECT rc;
+    GetClientRect(h, &rc);
+    int left = SLIDE_MARGIN;
+    int span = rc.right - SLIDE_MARGIN - left - SLIDE_HANDLE_W;
+    if (span < 1) span = 1;
+    int x = left + (int)((long long)g_slidePos * span / SLIDE_MAX);
+    handle->left = x;
+    handle->right = x + SLIDE_HANDLE_W;
+    handle->top = (rc.bottom - SLIDE_HANDLE_H) / 2;
+    handle->bottom = handle->top + SLIDE_HANDLE_H;
+}
+static void SlideTick(void) {
+    if (!g_slideAnimating) return;
+    int elapsed = (int)(GetTickCount64() - g_slideAnimStart);
+    if (elapsed >= 220) {
+        g_slidePos = 0;
+        g_slideAnimating = FALSE;
+        KillTimer(g_hwnd, TIMER_SLIDE);
+    } else {
+        double u = 1.0 - (double)elapsed / 220.0;
+        g_slidePos = (int)(g_slideAnimFrom * u * u * u);
+    }
+    if (g_btnStart) InvalidateRect(g_btnStart, NULL, FALSE);
+}
+static COLORREF BlendColor(COLORREF bg, COLORREF fg, double t) {
+    int r = (int)(GetRValue(bg) + (GetRValue(fg) - GetRValue(bg)) * t + 0.5);
+    int g = (int)(GetGValue(bg) + (GetGValue(fg) - GetGValue(bg)) * t + 0.5);
+    int b = (int)(GetBValue(bg) + (GetBValue(fg) - GetBValue(bg)) * t + 0.5);
+    return RGB(r, g, b);
+}
 static LRESULT CALLBACK FwdProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     WNDPROC old = (WNDPROC)GetPropW(h, L"OLDPROC");
     if (h == g_btnStart) {
-        if (m == WM_MOUSEMOVE) {
+        int mx = (short)LOWORD(l), my = (short)HIWORD(l);
+        if (m == WM_LBUTTONDOWN) {
+            RECT handle;
+            SlideHandleRect(h, &handle);
+            InflateRect(&handle, 4, 4);
+            POINT pt = { mx, my };
+            if (PtInRect(&handle, pt)) {
+                if (g_slideAnimating) {
+                    g_slideAnimating = FALSE;
+                    KillTimer(g_hwnd, TIMER_SLIDE);
+                }
+                g_closeAt = 0;
+                g_closeWait = FALSE;
+                KillTimer(g_hwnd, TIMER_CLOSE);
+                SlideHandleRect(h, &handle);
+                g_slideGrabDx = mx - handle.left;
+                g_slideDragging = TRUE;
+                SetCapture(h);
+                return 0;
+            }
+        } else if (m == WM_MOUSEMOVE) {
             if (!g_btnHover) {
                 g_btnHover = TRUE;
                 TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, h, 0 };
                 TrackMouseEvent(&tme);
-                InvalidateRect(h, NULL, TRUE);
+                InvalidateRect(h, NULL, FALSE);
+            }
+            if (g_slideDragging) {
+                RECT rc;
+                GetClientRect(h, &rc);
+                int span = rc.right - 2 * SLIDE_MARGIN - SLIDE_HANDLE_W;
+                if (span < 1) span = 1;
+                int pos = (mx - g_slideGrabDx - SLIDE_MARGIN) * SLIDE_MAX / span;
+                if (pos < 0) pos = 0;
+                if (pos > SLIDE_MAX) pos = SLIDE_MAX;
+                g_slidePos = pos;
+                InvalidateRect(h, NULL, FALSE);
+                return 0;
+            }
+        } else if (m == WM_LBUTTONUP) {
+            if (g_slideDragging) {
+                g_slideDragging = FALSE;
+                if (GetCapture() == h) ReleaseCapture();
+                if (g_slidePos >= SLIDE_EXIT) {
+                    g_slidePos = SLIDE_MAX;
+                    if (g_runOk && (!g_gameRunning || g_clientSettled)) {
+                        g_closeAt = GetTickCount64() + (ULONGLONG)CLOSE_SECONDS * 1000;
+                        g_closeShown = CLOSE_SECONDS;
+                        SetTimer(g_hwnd, TIMER_CLOSE, 200, NULL);
+                    } else {
+                        g_closeWait = TRUE;
+                    }
+                    InvalidateRect(h, NULL, FALSE);
+                    return 0;
+                }
+                g_slideAnimFrom = g_slidePos;
+                g_slideAnimStart = GetTickCount64();
+                g_slideAnimating = TRUE;
+                SetTimer(g_hwnd, TIMER_SLIDE, 15, NULL);
+                return 0;
+            }
+        } else if (m == WM_CAPTURECHANGED) {
+            if (g_slideDragging) {
+                g_slideDragging = FALSE;
+                if (g_slidePos > 0) {
+                    g_slideAnimFrom = g_slidePos;
+                    g_slideAnimStart = GetTickCount64();
+                    g_slideAnimating = TRUE;
+                    SetTimer(g_hwnd, TIMER_SLIDE, 15, NULL);
+                }
             }
         } else if (m == WM_MOUSELEAVE) {
             if (g_btnHover) {
                 g_btnHover = FALSE;
-                InvalidateRect(h, NULL, TRUE);
+                InvalidateRect(h, NULL, FALSE);
             }
         }
     }
@@ -1771,6 +1982,113 @@ static void OpenBattleNet(void) {
         LogMsg(L"Opened Battle.net");
     else
         MessageBoxW(g_hwnd, L"Failed to open Battle.net", L"Error", MB_ICONERROR);
+}
+
+// ---- Modern ini-save warning toast (top-level card at the bottom-right) ----
+static void ToastHide(void) {
+    if (!g_toast) return;
+    KillTimer(g_toast, TIMER_TOAST_SLIDE);
+    KillTimer(g_toast, TIMER_TOAST_HIDE);
+    ShowWindow(g_toast, SW_HIDE);
+}
+
+static LRESULT CALLBACK ToastProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(h, &ps);
+        RECT rc; GetClientRect(h, &rc);
+        HDC mem = CreateCompatibleDC(hdc);
+        HBITMAP bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+        HGDIOBJ oldBmp = SelectObject(mem, bmp);
+        HBRUSH bg = CreateSolidBrush(COL_PANEL);
+        FillRect(mem, &rc, bg);
+        DeleteObject(bg);
+        HPEN border = CreatePen(PS_SOLID, 1, RGB(0x33, 0x37, 0x40));
+        HGDIOBJ oldPen = SelectObject(mem, border);
+        HGDIOBJ oldBrush = SelectObject(mem, GetStockObject(NULL_BRUSH));
+        RoundRect(mem, 0, 0, rc.right, rc.bottom, 12, 12);
+        SetBkMode(mem, TRANSPARENT);
+        HBRUSH badge = CreateSolidBrush(COL_ORANGE);
+        SelectObject(mem, badge);
+        SelectObject(mem, GetStockObject(NULL_PEN));
+        Ellipse(mem, 22, 20, 48, 46);
+        SelectObject(mem, g_fontTitle);
+        SetTextColor(mem, COL_BG);
+        RECT ir = { 22, 20, 48, 46 };
+        DrawTextW(mem, L"!", -1, &ir, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SetTextColor(mem, COL_MUTED);
+        RECT xr = { rc.right - 38, 6, rc.right - 10, 34 };
+        DrawTextW(mem, L"×", -1, &xr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SetTextColor(mem, COL_TEXT);
+        RECT tr = { 60, 10, rc.right - 44, 38 };
+        DrawTextW(mem, L"Cannot save ini settings", -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(mem, g_fontSmall);
+        SetTextColor(mem, COL_MUTED);
+        RECT b1 = { 60, 42, rc.right - 18, 64 };
+        DrawTextW(mem, L"Current location is not writable.", -1, &b1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        RECT b2 = { 60, 64, rc.right - 18, 86 };
+        DrawTextW(mem, L"Move the program to a writable folder, e.g. Desktop.", -1, &b2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        RECT b3 = { 60, 86, rc.right - 18, 108 };
+        DrawTextW(mem, L"Works this session; next launch detects again.", -1, &b3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(mem, oldBrush);
+        SelectObject(mem, oldPen);
+        DeleteObject(border);
+        DeleteObject(badge);
+        BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, oldBmp);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_LBUTTONUP:
+        ToastHide();
+        return 0;
+    case WM_TIMER:
+        if (w == TIMER_TOAST_SLIDE) {
+            int elapsed = (int)(GetTickCount64() - g_toastStartTick);
+            if (elapsed >= 200) {
+                KillTimer(h, TIMER_TOAST_SLIDE);
+                SetWindowPos(h, NULL, g_toastX, g_toastTargetY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            } else {
+                double u = (double)elapsed / 200.0;
+                int y = g_toastTargetY + (int)((g_toastStartY - g_toastTargetY) * (1.0 - u) * (1.0 - u));
+                SetWindowPos(h, NULL, g_toastX, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            return 0;
+        }
+        if (w == TIMER_TOAST_HIDE) {
+            ToastHide();
+            return 0;
+        }
+        break;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void ShowIniWarnToast(void) {
+    if (!g_toast) {
+        g_toast = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                                  L"WoWHarmonizerToast", L"", WS_POPUP,
+                                  0, 0, TOAST_W, TOAST_H, NULL, NULL, GetModuleHandleW(NULL), NULL);
+        if (!g_toast) return;
+        HRGN rgn = CreateRoundRectRgn(0, 0, TOAST_W + 1, TOAST_H + 1, 12, 12);
+        if (rgn) SetWindowRgn(g_toast, rgn, TRUE);
+    }
+    RECT wa;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    g_toastX = wa.right - TOAST_W - 24;
+    g_toastTargetY = wa.bottom - TOAST_H - 24;
+    g_toastStartY = g_toastTargetY + 32;
+    g_toastStartTick = GetTickCount64();
+    SetWindowPos(g_toast, HWND_TOPMOST, g_toastX, g_toastStartY, TOAST_W, TOAST_H,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(g_toast, NULL, FALSE);
+    SetTimer(g_toast, TIMER_TOAST_SLIDE, 15, NULL);
+    SetTimer(g_toast, TIMER_TOAST_HIDE, 15000, NULL);
 }
 
 static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1856,14 +2174,72 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (di->CtlType == ODT_BUTTON && di->CtlID == IDC_START_BTN) {
             HDC hdc = di->hDC;
             RECT r = di->rcItem;
+            int bw = r.right - r.left, bh = r.bottom - r.top;
             BOOL disabled = (di->itemState & ODS_DISABLED) != 0;
             BOOL down = !disabled && (di->itemState & ODS_SELECTED) != 0;
-            HBRUSH br = CreateSolidBrush(disabled ? COL_PANEL : (down ? COL_ACCENT_H : (g_btnHover ? COL_ACCENT_HV : COL_ACCENT)));
-            FillRect(hdc, &r, br);
+            COLORREF bg = disabled ? COL_PANEL : (down ? COL_ACCENT_H : (g_btnHover ? COL_ACCENT_HV : COL_ACCENT));
+
+            HDC mem = CreateCompatibleDC(hdc);
+            HBITMAP bmp = CreateCompatibleBitmap(hdc, bw, bh);
+            HGDIOBJ oldBmp = SelectObject(mem, bmp);
+            HGDIOBJ oldFont = SelectObject(mem, g_fontTitle);
+            SetWindowOrgEx(mem, r.left, r.top, NULL);
+
+            HBRUSH br = CreateSolidBrush(bg);
+            FillRect(mem, &r, br);
             DeleteObject(br);
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, disabled ? COL_MUTED : RGB(255,255,255));
-            DrawTextW(hdc, L"▶  Open Battle.net", -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SetBkMode(mem, TRANSPARENT);
+
+            wchar_t closeLabel[32];
+            int pos = g_slidePos, mid = SLIDE_MAX / 2, shift = 0;
+            const wchar_t *label = L"▶  Open Battle.net";
+            COLORREF txt = RGB(255, 255, 255);
+            if (g_closeAt) {
+                swprintf(closeLabel, 32, L"Closing in %d s", g_closeShown);
+                label = closeLabel;
+                txt = COL_GOLD;
+            } else if (g_closeWait) {
+                label = L"Closing after harmonizing…";
+                txt = COL_GOLD;
+            } else if (pos >= mid) {
+                label = L"Close completely";
+                int k = mid + SLIDE_FADE - pos;
+                if (k <= 0) {
+                    txt = COL_GOLD;
+                } else {
+                    if (k > SLIDE_FADE) k = SLIDE_FADE;
+                    txt = BlendColor(bg, COL_GOLD, 1.0 - (double)k / SLIDE_FADE);
+                    shift = -(k * SLIDE_DRIFT / SLIDE_FADE);
+                }
+            } else {
+                int k = pos - (mid - SLIDE_FADE);
+                if (k > 0) {
+                    if (k > SLIDE_FADE) k = SLIDE_FADE;
+                    txt = BlendColor(bg, RGB(255, 255, 255), 1.0 - (double)k / SLIDE_FADE);
+                    shift = k * SLIDE_DRIFT / SLIDE_FADE;
+                }
+            }
+            if (disabled) txt = COL_MUTED;
+            RECT tr = r;
+            OffsetRect(&tr, shift, 0);
+            SetTextColor(mem, txt);
+            DrawTextW(mem, label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+            RECT handle;
+            SlideHandleRect(di->hwndItem, &handle);
+            HBRUSH handleBr = CreateSolidBrush(BlendColor(bg, RGB(255, 255, 255), 0.62));
+            HGDIOBJ oldBrush = SelectObject(mem, handleBr);
+            HGDIOBJ oldPen = SelectObject(mem, GetStockObject(NULL_PEN));
+            RoundRect(mem, handle.left, handle.top, handle.right, handle.bottom, 8, 8);
+            SelectObject(mem, oldBrush);
+            SelectObject(mem, oldPen);
+
+            BitBlt(hdc, r.left, r.top, bw, bh, mem, r.left, r.top, SRCCOPY);
+            SelectObject(mem, oldFont);
+            SelectObject(mem, oldBmp);
+            DeleteObject(handleBr);
+            DeleteObject(bmp);
+            DeleteDC(mem);
             return TRUE;
         }
         if (di->CtlType == ODT_STATIC && (di->CtlID == IDC_BNET_DOT || di->CtlID == IDC_STATUS_DOT)) {
@@ -1890,11 +2266,42 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CTLCOLORBTN:
         return (LRESULT)OnCtlColor(hwnd, (HDC)wp, (HWND)lp, msg);
     case WM_TIMER:
+        if (wp == TIMER_SLIDE) {
+            SlideTick();
+            return 0;
+        }
+        if (wp == TIMER_CLOSE) {
+            if (!g_closeAt) {
+                KillTimer(g_hwnd, TIMER_CLOSE);
+                return 0;
+            }
+            ULONGLONG now = GetTickCount64();
+            if (now >= g_closeAt) {
+                DestroyWindow(g_hwnd);
+                return 0;
+            }
+            int rem = (int)((g_closeAt - now + 999) / 1000);
+            if (rem != g_closeShown) {
+                g_closeShown = rem;
+                InvalidateRect(g_btnStart, NULL, FALSE);
+            }
+            return 0;
+        }
         UpdateUI();
         return 0;
     case WM_COMMAND:
         if (LOWORD(wp) == IDC_START_BTN) {
-            OpenBattleNet();
+            if (g_closeAt || g_closeWait) {
+                g_closeAt = 0;
+                g_closeWait = FALSE;
+                KillTimer(g_hwnd, TIMER_CLOSE);
+                g_slideAnimFrom = g_slidePos;
+                g_slideAnimStart = GetTickCount64();
+                g_slideAnimating = TRUE;
+                SetTimer(g_hwnd, TIMER_SLIDE, 15, NULL);
+            } else {
+                OpenBattleNet();
+            }
             return 0;
         }
         return 0;
@@ -1952,6 +2359,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ShowWindow(hwnd, SW_RESTORE);
         SetForegroundWindow(hwnd);
         TrayHide();
+        return 0;
+    case WM_SHOW_INI_WARN:
+        ShowIniWarnToast();
         return 0;
     case WM_CLOSE:
 
@@ -2045,6 +2455,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     wc2.hCursor = LoadCursorW(NULL, IDC_ARROW);
     wc2.lpszClassName = L"WoWHarmonizerLog";
     RegisterClassW(&wc2);
+
+    WNDCLASSW wc3 = {0};
+    wc3.lpfnWndProc = ToastProc;
+    wc3.hInstance = hInst;
+    wc3.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc3.lpszClassName = L"WoWHarmonizerToast";
+    RegisterClassW(&wc3);
 
     HWND hwnd = CreateWindowExW(0, L"WoWHarmonizerMain", L"WoW Harmonizer   " APP_VER L"   Author: " APP_AUTH,
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
