@@ -7,6 +7,7 @@ Use CN archive models on international World of Warcraft clients. C / Win32 sing
 Run `WoW Harmonizer.exe` in the background; start the game from Battle.net.
 
 - Supports Retail, Classic Era / SoD, Anniversary, Classic and Forever. First run scans offsets; client updates rescan.
+- If the game runs elevated (launched as administrator through Battle.net or a launcher), run WoW Harmonizer as administrator too; otherwise it cannot write to the game process.
 - Multiple game clients can run at once; only one WoW Harmonizer, relaunching brings the existing window forward.
 - Signature and writable-section checks before writing; failures rescan the offsets.
 - Status line shows the newest client's read-back result; log: `%TEMP%\WoW Harmonizer\wowharmonizer_pin.log`.

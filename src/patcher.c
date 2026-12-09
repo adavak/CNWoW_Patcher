@@ -43,7 +43,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.4.0"
+#define APP_VER  L"v1.29.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -101,14 +101,17 @@ static CRITICAL_SECTION g_pinCS;
 // window we let go.
 #define PATCH_ACTIVE_MS 20000
 #define PATCH_FULL_MS   10000
+#define PIN_RETRY_MS    1000  // retry interval after a pin thread fails
 typedef struct {
     DWORD pid;
     ULONGLONG start;
+    BOOL active;        // a pin thread is running (prevents retry thread stacking)
+    ULONGLONG lastTry;  // tick of the last thread start; failed threads retry on PIN_RETRY_MS
     int kind;       // ClientKind, -1 unknown
     int vDefault;   // 0 pending, 1 pass, 2 wrong value, 3 unread, 4 skipped
     int vCvar;      // same
     int state;      // 0 pending, 1 applicable, 2 skipped
-    int code;       // skip reason when state=2: 2 saved, 4 unsupported, 5 window passed
+    int code;       // skip reason when state=2: 2 saved, 4 unsupported, 5 window passed, 7 access denied
 } PinRec;
 static PinRec g_pinPids[MAX_PROC];
 static int g_pinN = 0;
@@ -269,52 +272,12 @@ static int FindProcesses(BOOL (*match)(const wchar_t*), DWORD *pids, int max) {
     return n;
 }
 
-// Lightweight new-process detection: EnumProcesses only returns a pid array
-// (microseconds), and process names are queried only for first-seen pids.
-// Used to watch Wow starts at 100 ms; far cheaper than enumerating all names.
+// Lightweight new-process detection was removed: the EnumProcesses
+// "query the name only once" cache permanently marked a pid as seen when the
+// name lookup failed at process start, so that process was never pinned.
+// The watchdog now does a full 100 ms enumeration; PinOnce dedupes with
+// active/throttle and retries failed threads.
 static int GetProcessPath(DWORD pid, wchar_t *buf, int cap);
-static BOOL GetProcBaseName(DWORD pid, wchar_t *out, int cap) {
-    wchar_t path[1024];
-    if (!GetProcessPath(pid, path, 1024)) return FALSE;
-    const wchar_t *base = wcsrchr(path, L'\\');
-    base = base ? base + 1 : path;
-    wcsncpy(out, base, cap - 1);
-    out[cap - 1] = 0;
-    return TRUE;
-}
-#define SEEN_PIDS_MAX 1024
-static DWORD g_seenPids[SEEN_PIDS_MAX];
-static int g_seenN = 0;
-static int FindNewWowPids(DWORD *out, int max) {
-    typedef BOOL (WINAPI *EnumProcFn)(DWORD*, DWORD, DWORD*);
-    static EnumProcFn enumProc = NULL;
-    static BOOL tried = FALSE;
-    if (!tried) {
-        tried = TRUE;
-        enumProc = (EnumProcFn)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "K32EnumProcesses");
-    }
-    if (!enumProc) return -1;
-    DWORD pids[SEEN_PIDS_MAX];
-    DWORD needed = 0;
-    if (!enumProc(pids, sizeof(pids), &needed)) return -1;
-    int np = needed / sizeof(DWORD);
-    if (np > SEEN_PIDS_MAX) np = SEEN_PIDS_MAX;
-    DWORD cur[SEEN_PIDS_MAX];
-    int nc = 0, nout = 0;
-    for (int i = 0; i < np; i++) {
-        BOOL known = FALSE;
-        for (int j = 0; j < g_seenN; j++) if (g_seenPids[j] == pids[i]) { known = TRUE; break; }
-        if (!known) {
-            wchar_t name[64];
-            if (GetProcBaseName(pids[i], name, 64) && IsWowName(name) && nout < max)
-                out[nout++] = pids[i];
-        }
-        if (nc < SEEN_PIDS_MAX) cur[nc++] = pids[i];
-    }
-    memcpy(g_seenPids, cur, nc * sizeof(DWORD));
-    g_seenN = nc;
-    return nout;
-}
 
 static ULONGLONG GetProcStartTime(DWORD pid) {
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -1319,17 +1282,70 @@ static void ShowIniSaveWarn(void) {
     PostToast(TOAST_INI_WARN);
 }
 static void ShowFeedbackMenu(HWND h);
+static DWORD WINAPI HarmonizePinThreadBody(DWORD pid);
+
+// Resolve the client type through a limited handle, so the status line has a
+// readable result even when the pin thread cannot get full access.
+static ClientKind ResolvePinKind(DWORD pid, wchar_t *path, int cap, BOOL *havePath) {
+    DWORD psz = (DWORD)cap;
+    path[0] = 0;
+    *havePath = FALSE;
+    HANDLE hq = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (hq) {
+        *havePath = QueryFullProcessImageNameW(hq, 0, path, &psz) != 0;
+        CloseHandle(hq);
+    }
+    ClientKind kind = *havePath ? KindFromPath(path) : CK_RETAIL;
+    if (!OffForKind(kind)) kind = CK_RETAIL;
+    return kind;
+}
+
+// The pin thread failed before it could obtain a full-access process handle
+// (typically the game runs as administrator while this tool does not). Log the
+// stage and error code, and surface the reason on the status line instead of
+// leaving it at "Game running".
+static void PinMarkAccessFail(DWORD pid, const char *stage, DWORD err) {
+    wchar_t path[1024] = L"";
+    BOOL havePath = FALSE;
+    ClientKind kind = ResolvePinKind(pid, path, 1024, &havePath);
+    // q=1 means the process is alive and limited queries work; only the
+    // full-access handle was denied (a classic elevation problem).
+    PinLog("pin %s fail pid=%lu err=%lu q=%d", stage, (unsigned long)pid, (unsigned long)err, havePath ? 1 : 0);
+    LogMsg(L"pid %lu: cannot access the game process (error %lu). Run WoW Harmonizer as administrator.",
+           (unsigned long)pid, (unsigned long)err);
+    VerifyUpdate(pid, (int)kind, 2, 7, 4, 4);
+}
+
+// Single exit point for the pin thread: release the dedupe record's active
+// flag. Failed threads keep their record; the watchdog retries them on the
+// PIN_RETRY_MS throttle instead of skipping the process for its lifetime.
 static DWORD WINAPI HarmonizePinThread(LPVOID param) {
     DWORD pid = (DWORD)(ULONG_PTR)param;
+    DWORD r = HarmonizePinThreadBody(pid);
+    EnterCriticalSection(&g_pinCS);
+    for (int i = 0; i < g_pinN; i++) {
+        if (g_pinPids[i].pid == pid) { g_pinPids[i].active = FALSE; break; }
+    }
+    LeaveCriticalSection(&g_pinCS);
+    return r;
+}
+
+static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
     BYTE *base = NULL;
     ULONGLONG waitUntil = GetTickCount64() + 5000;
     while (!base && GetTickCount64() < waitUntil) {
         base = FindWowModuleBase(pid);
         if (!base) Sleep(5);
     }
-    if (!base) return 0;
+    if (!base) {
+        PinMarkAccessFail(pid, "base", GetLastError());
+        return 0;
+    }
     HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, pid);
-    if (!h) return 0;
+    if (!h) {
+        PinMarkAccessFail(pid, "open", GetLastError());
+        return 0;
+    }
     wchar_t path[1024] = L"";
     DWORD psz = 1024;
     BOOL havePath = QueryFullProcessImageNameW(h, 0, path, &psz);
@@ -1575,31 +1591,72 @@ static BOOL PinOnce(DWORD pid) {
     // Dedupe by pid + process start time: a reused pid still gets pinned again.
     ULONGLONG st = GetProcStartTime(pid);
     if (!st) return FALSE;  // no start time (just exited / access denied): retry next round to avoid duplicate pins
+    FILETIME nft; GetSystemTimeAsFileTime(&nft);
+    ULONGLONG nnow = ((ULONGLONG)nft.dwHighDateTime << 32) | nft.dwLowDateTime;
+    ULONGLONG ageMs = nnow > st ? (nnow - st) / 10000 : 0;
+    BOOL inWindow = ageMs < PATCH_ACTIVE_MS;
+    ULONGLONG now = GetTickCount64();
     EnterCriticalSection(&g_pinCS);
+    int idx = -1;
     for (int i = 0; i < g_pinN; i++) {
-        if (g_pinPids[i].pid == pid && g_pinPids[i].start == st) { LeaveCriticalSection(&g_pinCS); return FALSE; }
+        if (g_pinPids[i].pid == pid && g_pinPids[i].start == st) { idx = i; break; }
     }
-    if (g_pinN >= MAX_PROC) {
-        // A full table means the tracking limit is reached; never evict live
-        // records, or the watchdog re-pins them and threads stack up forever.
+    if (idx >= 0) {
+        // A running thread, an unexpired retry throttle, or a process past
+        // the window: do not start another thread.
+        if (g_pinPids[idx].active || now - g_pinPids[idx].lastTry < PIN_RETRY_MS || !inWindow) {
+            LeaveCriticalSection(&g_pinCS);
+            return FALSE;
+        }
+    } else {
+        if (g_pinN >= MAX_PROC) {
+            // A full table means the tracking limit is reached; never evict live
+            // records, or the watchdog re-pins them and threads stack up forever.
+            LeaveCriticalSection(&g_pinCS);
+            return FALSE;
+        }
+        // A reused pid may leave a stale record behind before PrunePinPids
+        // gets to it.
+        for (int i = 0; i < g_pinN; i++) {
+            if (g_pinPids[i].pid == pid) { g_pinPids[i] = g_pinPids[--g_pinN]; break; }
+        }
+        idx = g_pinN++;
+        g_pinPids[idx].pid = pid;
+        g_pinPids[idx].start = st;
+        g_pinPids[idx].kind = -1;
+        g_pinPids[idx].vDefault = 0;
+        g_pinPids[idx].vCvar = 0;
+        g_pinPids[idx].state = 0;
+        g_pinPids[idx].code = 0;
+    }
+    g_pinPids[idx].active = TRUE;
+    g_pinPids[idx].lastTry = now;
+    LeaveCriticalSection(&g_pinCS);
+    if (!inWindow) {
+        // Window is over: the old code skipped right at thread start; skip
+        // without spawning a thread and record the result so the status line
+        // shows "patch window already passed" instead of "Game running".
+        wchar_t path[1024] = L"";
+        BOOL havePath = FALSE;
+        ClientKind kind = ResolvePinKind(pid, path, 1024, &havePath);
+        PinLog("pin skip age=%lldms pid=%lu", (long long)ageMs, (unsigned long)pid);
+        VerifyUpdate(pid, (int)kind, 2, 5, 4, 4);
+        EnterCriticalSection(&g_pinCS);
+        idx = -1;
+        for (int i = 0; i < g_pinN; i++)
+            if (g_pinPids[i].pid == pid && g_pinPids[i].start == st) { idx = i; break; }
+        if (idx >= 0) g_pinPids[idx].active = FALSE;
         LeaveCriticalSection(&g_pinCS);
         return FALSE;
     }
-    for (int i = 0; i < g_pinN; i++) {
-        if (g_pinPids[i].pid == pid) { g_pinPids[i] = g_pinPids[--g_pinN]; break; }
-    }
-    g_pinPids[g_pinN].pid = pid;
-    g_pinPids[g_pinN].start = st;
-    g_pinPids[g_pinN].kind = -1;
-    g_pinPids[g_pinN].vDefault = 0;
-    g_pinPids[g_pinN].vCvar = 0;
-    g_pinPids[g_pinN].state = 0;
-    g_pinPids[g_pinN].code = 0;
-    g_pinN++;
-    LeaveCriticalSection(&g_pinCS);
     HANDLE t = CreateThread(NULL, 0, HarmonizePinThread, (LPVOID)(ULONG_PTR)pid, 0, NULL);
-    if (t) CloseHandle(t);
-    return TRUE;
+    if (t) { CloseHandle(t); return TRUE; }
+    // Thread creation failed: release active so the next round can retry.
+    EnterCriticalSection(&g_pinCS);
+    for (int i = 0; i < g_pinN; i++)
+        if (g_pinPids[i].pid == pid && g_pinPids[i].start == st) { g_pinPids[i].active = FALSE; break; }
+    LeaveCriticalSection(&g_pinCS);
+    return FALSE;
 }
 
 static DWORD WINAPI HarmonizeWatchThread(LPVOID) {
@@ -1608,11 +1665,13 @@ static DWORD WINAPI HarmonizeWatchThread(LPVOID) {
     while (g_thrRunning) {
         PrunePinPids();
         DWORD pids[16];
-        int n = FindNewWowPids(pids, 16);
-        if (n < 0)
-            n = FindProcesses(IsWowName, pids, 16);  // fall back to full enumeration if the lightweight API is unavailable
+        // Full enumeration every round (one NtQuerySystemInformation call;
+        // negligible at 100 ms). The old "query the name only once" cache
+        // permanently missed processes whose lookup failed at start-up;
+        // PinOnce dedupes by active/throttle and retries failed threads.
+        int n = FindProcesses(IsWowName, pids, 16);
         for (int i = 0; i < n; i++) {
-            PinOnce(pids[i]);  // deduped internally by pid + start time
+            PinOnce(pids[i]);
         }
         Sleep(100);  // 100 ms polling: Wow registers the default at ~759 ms, so pin fast
     }
@@ -1664,12 +1723,13 @@ static void SetTextIfChanged(HWND h, const wchar_t *s) {
     GetWindowTextW(h, cur, 256);
     if (wcscmp(cur, s) != 0) SetWindowTextW(h, s);
 }
-// The game is only patched during the first 10 seconds after process start;
+// The game is only patched during the first 20 seconds after process start;
 // after that the pin thread simply lets go. There is no periodic patching.
 static const wchar_t *SkipText(int code) {
     if (code == 2) return L"offsets saved, restart the game";
     if (code == 4) return L"unsupported client version";
     if (code == 5) return L"patch window already passed";
+    if (code == 7) return L"access denied (run as administrator)";
     return L"offset scan failed";
 }
 // Show only the newest client, one line. No transient "processing" text.
