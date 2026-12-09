@@ -50,7 +50,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.28.0"
+#define APP_VER  L"v1.29.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -209,18 +209,21 @@ static int HasHashPairCluster(const unsigned char *buf, SIZE_T lo, SIZE_T hi,
 // 重新注册。窗口结束后完全放手，只保留新进程监视。
 #define PATCH_ACTIVE_MS 20000
 #define PATCH_FULL_MS   10000
+#define PIN_RETRY_MS    1000  // pin 线程失败退出后的重试间隔
 static struct { DWORD pid; ULONGLONG startTime; int target; BOOL parsedDone; BOOL t2Scan; } g_targets[MAX_PROC];
 static int g_targetCount = 0;
 static DWORD g_done[MAX_PROC];
 typedef struct {
     DWORD pid;
     ULONGLONG start;
+    BOOL active;          // pin 线程正在运行（防止重试叠加出多条写线程）
+    ULONGLONG lastTry;    // 上次起线程的 tick，失败退出后按 PIN_RETRY_MS 节流重试
     int kind;       // ClientKind，-1 未知
     int vLocale;    // 0 处理中，1 通过，2 值不对，3 未读回，4 不适用，5 写入失败
     int vDefault;   // 同上
     int vCvar;      // 同上
     int antiState;  // 0 处理中，1 适用，2 非国服，3 跳过/失败
-    int antiCode;   // antiState=2/3 时的原因：2 已抓取，3 非国服，4 未适配，5 窗口已过，6 抓取失败
+    int antiCode;   // antiState=2/3 时的原因：2 已抓取，3 非国服，4 未适配，5 窗口已过，6 抓取失败，7 无法访问
 } PinRec;
 static PinRec g_pinPids[MAX_PROC];
 static int g_pinN = 0;
@@ -382,51 +385,10 @@ static int FindProcesses(BOOL (*match)(const wchar_t*), DWORD *pids, int max) {
     return n;
 }
 
-// 轻量新进程检测：EnumProcesses 只返回 pid 数组（微秒级），只对首次出现的 pid
-// 查询进程名。用于 100ms 级监视 Wow 启动，开销远低于每次枚举全部进程名。
+// 轻量新进程检测已被移除：EnumProcesses + 「只查一次名」缓存会在进程启动
+// 瞬间查询失败时把 pid 永久记为已见，导致该进程整个生命周期漏 pin。
+// 看门狗改为 100ms 全量枚举 + PinOnce 内部 active/节流去重，失败可重试。
 static int GetProcessPath(DWORD pid, wchar_t *buf, int cap);
-static BOOL GetProcBaseName(DWORD pid, wchar_t *out, int cap) {
-    wchar_t path[1024];
-    if (!GetProcessPath(pid, path, 1024)) return FALSE;
-    const wchar_t *base = wcsrchr(path, L'\\');
-    base = base ? base + 1 : path;
-    wcsncpy(out, base, cap - 1);
-    out[cap - 1] = 0;
-    return TRUE;
-}
-#define SEEN_PIDS_MAX 1024
-static DWORD g_seenPids[SEEN_PIDS_MAX];
-static int g_seenN = 0;
-static int FindNewWowPids(DWORD *out, int max) {
-    typedef BOOL (WINAPI *EnumProcFn)(DWORD*, DWORD, DWORD*);
-    static EnumProcFn enumProc = NULL;
-    static BOOL tried = FALSE;
-    if (!tried) {
-        tried = TRUE;
-        enumProc = (EnumProcFn)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "K32EnumProcesses");
-    }
-    if (!enumProc) return -1;
-    DWORD pids[SEEN_PIDS_MAX];
-    DWORD needed = 0;
-    if (!enumProc(pids, sizeof(pids), &needed)) return -1;
-    int np = needed / sizeof(DWORD);
-    if (np > SEEN_PIDS_MAX) np = SEEN_PIDS_MAX;
-    DWORD cur[SEEN_PIDS_MAX];
-    int nc = 0, nout = 0;
-    for (int i = 0; i < np; i++) {
-        BOOL known = FALSE;
-        for (int j = 0; j < g_seenN; j++) if (g_seenPids[j] == pids[i]) { known = TRUE; break; }
-        if (!known) {
-            wchar_t name[64];
-            if (GetProcBaseName(pids[i], name, 64) && IsWowName(name) && nout < max)
-                out[nout++] = pids[i];
-        }
-        if (nc < SEEN_PIDS_MAX) cur[nc++] = pids[i];
-    }
-    memcpy(g_seenPids, cur, nc * sizeof(DWORD));
-    g_seenN = nc;
-    return nout;
-}
 
 static ULONGLONG GetProcStartTime(DWORD pid) {
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -2161,17 +2123,67 @@ static void VerifyMarkLocale(DWORD pid, ClientKind kind, const wchar_t *path, BO
     if (expired) VerifySetLocale(pid, 3);
 }
 
+static DWORD WINAPI UncensorPinThreadBody(DWORD pid);
+
+// 用受限句柄解析客户端类型：pin 线程拿不到全权限时，状态栏也能显示可读结果。
+static ClientKind ResolvePinKind(DWORD pid, wchar_t *path, int cap, BOOL *havePath) {
+    DWORD psz = (DWORD)cap;
+    path[0] = 0;
+    *havePath = FALSE;
+    HANDLE hq = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (hq) {
+        *havePath = QueryFullProcessImageNameW(hq, 0, path, &psz) != 0;
+        CloseHandle(hq);
+    }
+    ClientKind kind = *havePath ? KindFromPath(path) : CK_RETAIL;
+    if (!OffForKind(kind)) kind = CK_RETAIL;
+    return kind;
+}
+
+// pin 线程在拿到进程句柄前失败（多见于游戏以管理员权限启动、本工具是普通权限）：
+// 记录失败阶段和错误码，并让状态栏显示「反和谐无法访问（需管理员）」，
+// 而不是停在「游戏运行中」让用户以为一切正常。
+static void PinMarkAccessFail(DWORD pid, const char *stage, DWORD err) {
+    wchar_t path[1024] = L"";
+    BOOL havePath = FALSE;
+    ClientKind kind = ResolvePinKind(pid, path, 1024, &havePath);
+    // q=1 说明进程还在、受限查询能过，只是全权限句柄被拒（典型提权问题）
+    PinLog("pin %s fail pid=%lu err=%lu q=%d", stage, (unsigned long)pid, (unsigned long)err, havePath ? 1 : 0);
+    LogMsg(L"pid %lu: 无法访问游戏进程（错误 %lu），请以管理员身份运行本工具",
+           (unsigned long)pid, (unsigned long)err);
+    VerifyUpdate(pid, (int)kind, 3, 7, 4, 4);
+    VerifyMarkLocale(pid, kind, path, havePath, FALSE);
+}
+
+// 线程统一出口：释放去重记录的 active 标志。线程失败退出时记录保留，
+// 看门狗按 PIN_RETRY_MS 节流重试，而不是一次失败终身跳过。
 static DWORD WINAPI UncensorPinThread(LPVOID param) {
     DWORD pid = (DWORD)(ULONG_PTR)param;
+    DWORD r = UncensorPinThreadBody(pid);
+    EnterCriticalSection(&g_pinCS);
+    for (int i = 0; i < g_pinN; i++) {
+        if (g_pinPids[i].pid == pid) { g_pinPids[i].active = FALSE; break; }
+    }
+    LeaveCriticalSection(&g_pinCS);
+    return r;
+}
+
+static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
     BYTE *base = NULL;
     ULONGLONG waitUntil = GetTickCount64() + 5000;
     while (!base && GetTickCount64() < waitUntil) {
         base = FindWowModuleBase(pid);
         if (!base) Sleep(5);
     }
-    if (!base) return 0;
+    if (!base) {
+        PinMarkAccessFail(pid, "base", GetLastError());
+        return 0;
+    }
     HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, pid);
-    if (!h) return 0;
+    if (!h) {
+        PinMarkAccessFail(pid, "open", GetLastError());
+        return 0;
+    }
     wchar_t path[1024] = L"";
     DWORD psz = 1024;
     BOOL havePath = QueryFullProcessImageNameW(h, 0, path, &psz);
@@ -2439,33 +2451,71 @@ static BOOL PinOnce(DWORD pid) {
     // 按 pid + 进程启动时间去重：pid 复用时新进程仍会被重新锁定
     ULONGLONG st = GetProcStartTime(pid);
     if (!st) return FALSE;  // 拿不到启动时间（刚退出/权限不足）：下一轮再看，避免 0 与有效值不匹配导致重复 pin
+    FILETIME nft; GetSystemTimeAsFileTime(&nft);
+    ULONGLONG nnow = ((ULONGLONG)nft.dwHighDateTime << 32) | nft.dwLowDateTime;
+    ULONGLONG ageMs = nnow > st ? (nnow - st) / 10000 : 0;
+    BOOL inWindow = ageMs < PATCH_ACTIVE_MS;
+    ULONGLONG now = GetTickCount64();
     EnterCriticalSection(&g_pinCS);
+    int idx = -1;
     for (int i = 0; i < g_pinN; i++) {
-        if (g_pinPids[i].pid == pid && g_pinPids[i].start == st) { LeaveCriticalSection(&g_pinCS); return FALSE; }
+        if (g_pinPids[i].pid == pid && g_pinPids[i].start == st) { idx = i; break; }
     }
-    if (g_pinN >= MAX_PROC) {
-        // 表满说明同时运行的客户端已达到跟踪上限；不能挤掉活进程的记录，
-        // 否则被挤掉的进程会被看门狗重复 pin，线程无限叠加。
+    if (idx >= 0) {
+        // 线程在跑、或失败退出后还没到重试间隔、或进程已过窗口：都不重起。
+        if (g_pinPids[idx].active || now - g_pinPids[idx].lastTry < PIN_RETRY_MS || !inWindow) {
+            LeaveCriticalSection(&g_pinCS);
+            return FALSE;
+        }
+    } else {
+        if (g_pinN >= MAX_PROC) {
+            // 表满说明同时运行的客户端已达到跟踪上限；不能挤掉活进程的记录，
+            // 否则被挤掉的进程会被看门狗重复 pin，线程无限叠加。
+            LeaveCriticalSection(&g_pinCS);
+            return FALSE;
+        }
+        // pid 被新进程复用时，旧记录可能还没被 PrunePinPids 清掉。
+        for (int i = 0; i < g_pinN; i++) {
+            if (g_pinPids[i].pid == pid) { g_pinPids[i] = g_pinPids[--g_pinN]; break; }
+        }
+        idx = g_pinN++;
+        g_pinPids[idx].pid = pid;
+        g_pinPids[idx].start = st;
+        g_pinPids[idx].kind = -1;
+        g_pinPids[idx].vLocale = 0;
+        g_pinPids[idx].vDefault = 0;
+        g_pinPids[idx].vCvar = 0;
+        g_pinPids[idx].antiState = 0;
+        g_pinPids[idx].antiCode = 0;
+    }
+    g_pinPids[idx].active = TRUE;
+    g_pinPids[idx].lastTry = now;
+    LeaveCriticalSection(&g_pinCS);
+    if (!inWindow) {
+        // 窗口已过：原逻辑在线程里起手就 skip，这里不起线程，直接登记结果，
+        // 让状态栏显示「窗口已过」而不是停在「游戏运行中」。
+        wchar_t path[1024] = L"";
+        BOOL havePath = FALSE;
+        ClientKind kind = ResolvePinKind(pid, path, 1024, &havePath);
+        PinLog("pin skip age=%lldms pid=%lu", (long long)ageMs, (unsigned long)pid);
+        VerifyUpdate(pid, (int)kind, 3, 5, 4, 4);
+        VerifyMarkLocale(pid, kind, path, havePath, TRUE);
+        EnterCriticalSection(&g_pinCS);
+        idx = -1;
+        for (int i = 0; i < g_pinN; i++)
+            if (g_pinPids[i].pid == pid && g_pinPids[i].start == st) { idx = i; break; }
+        if (idx >= 0) g_pinPids[idx].active = FALSE;
         LeaveCriticalSection(&g_pinCS);
         return FALSE;
     }
-    // pid 被新进程复用时，旧记录可能还没被 PrunePinPids 清掉。
-    for (int i = 0; i < g_pinN; i++) {
-        if (g_pinPids[i].pid == pid) { g_pinPids[i] = g_pinPids[--g_pinN]; break; }
-    }
-    g_pinPids[g_pinN].pid = pid;
-    g_pinPids[g_pinN].start = st;
-    g_pinPids[g_pinN].kind = -1;
-    g_pinPids[g_pinN].vLocale = 0;
-    g_pinPids[g_pinN].vDefault = 0;
-    g_pinPids[g_pinN].vCvar = 0;
-    g_pinPids[g_pinN].antiState = 0;
-    g_pinPids[g_pinN].antiCode = 0;
-    g_pinN++;
-    LeaveCriticalSection(&g_pinCS);
     HANDLE t = CreateThread(NULL, 0, UncensorPinThread, (LPVOID)(ULONG_PTR)pid, 0, NULL);
-    if (t) CloseHandle(t);
-    return TRUE;
+    if (t) { CloseHandle(t); return TRUE; }
+    // 起线程失败：放开 active，下一轮按节流重试
+    EnterCriticalSection(&g_pinCS);
+    for (int i = 0; i < g_pinN; i++)
+        if (g_pinPids[i].pid == pid && g_pinPids[i].start == st) { g_pinPids[i].active = FALSE; break; }
+    LeaveCriticalSection(&g_pinCS);
+    return FALSE;
 }
 
 static DWORD WINAPI UncensorWatchThread(LPVOID) {
@@ -2474,11 +2524,12 @@ static DWORD WINAPI UncensorWatchThread(LPVOID) {
     while (g_thrRunning) {
         PrunePinPids();
         DWORD pids[16];
-        int n = FindNewWowPids(pids, 16);
-        if (n < 0)
-            n = FindProcesses(IsWowName, pids, 16);  // 轻量 API 不可用时退回全量
+        // 每轮全量枚举（单次 NtQuerySystemInformation，100ms 一次开销可忽略）：
+        // 不再用「只对新 pid 查名」的缓存，避免进程启动瞬间查询失败被永久漏掉；
+        // PinOnce 内部按 active/节流去重，失败线程会被重试。
+        int n = FindProcesses(IsWowName, pids, 16);
         for (int i = 0; i < n; i++) {
-            PinOnce(pids[i]);  // 内部按 pid+启动时间去重
+            PinOnce(pids[i]);
         }
         Sleep(100);  // 100ms 轮询：Wow 启动 ~759ms 就要注册默认值，需要尽快 pin
     }
@@ -2547,7 +2598,7 @@ static void PatchAll(void) {
     g_doneN = w;
     for (int i = 0; i < n; i++) {
         ULONGLONG st = GetProcStartTime(pids[i]);
-        // 启动已超过 10 秒窗口的客户端：不再扫描、不再写，直接放手。
+        // 启动已超过 20 秒补丁窗口的客户端：不再扫描、不再写，直接放手。
         // （重启 patcher 时已在游戏中的进程就属于这一类。）
         if (st) {
             FILETIME nft; GetSystemTimeAsFileTime(&nft);
@@ -2671,7 +2722,7 @@ static void SetTextIfChanged(HWND h, const wchar_t *s) {
     GetWindowTextW(h, cur, 256);
     if (wcscmp(cur, s) != 0) SetWindowTextW(h, s);
 }
-// 不做运行期校验：补丁只在进程启动后的 10 秒窗口内有效，
+// 不做运行期校验：补丁只在进程启动后的 20 秒窗口内有效，
 // 窗口外的进程完全放手，只保留新进程监视。
 static DWORD WINAPI PollThread(LPVOID) {
     while (g_thrRunning) {
@@ -2686,6 +2737,7 @@ static const wchar_t *VerifySkipText(int code) {
     if (code == 4) return L"未适配";
     if (code == 5) return L"窗口已过";
     if (code == 6) return L"抓取失败";
+    if (code == 7) return L"无法访问（需管理员）";
     return L"未配置";
 }
 // 只显示最新启动的客户端，一行。处理中的短窗口不显示文案，只报最终回读结果。
