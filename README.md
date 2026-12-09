@@ -9,7 +9,7 @@
 - 支持全部国服客户端；首次运行自动扫描偏移，客户端更新后自动重扫。
 - 游戏可多开；CN-WoW Patcher 只能运行一个，重复启动会把已有窗口叫到前面。
 - 反和谐只处理 `portal=CN`；写前校验签名和可写节，失败自动重扫。
-- 状态栏显示最新启动客户端的回读结果（界面 / 默认值 / CVar），日志在 `%TEMP%\cnwow_pin.log`。
+- 状态栏显示最新启动客户端的回读结果（界面 / 默认值 / CVar），日志在 `%TEMP%\CN-WoW Patcher\cnwow_pin.log`。
 - macOS 移植：[vecelli12/CNWoW-Patcher-Mac](https://github.com/vecelli12/CNWoW-Patcher-Mac)。
 
 ## 原理

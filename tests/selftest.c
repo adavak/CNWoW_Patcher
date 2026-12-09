@@ -1,5 +1,5 @@
-// Minimal self-test for pure/scanner helpers. Includes the main source so the
-// static functions are reachable without splitting the single-file build.
+// 纯函数/扫描辅助函数的最小自测。直接包含主源文件，
+// 这样不用拆开单文件构建也能访问 static 函数。
 #define wWinMain wWinMain_unused
 #include "../src/patcher.c"
 #undef wWinMain

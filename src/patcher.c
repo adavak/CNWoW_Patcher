@@ -15,6 +15,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <time.h>
 #if defined(_M_X64) || defined(__x86_64__)
 #include <emmintrin.h>
@@ -49,7 +50,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.27.0"
+#define APP_VER  L"v1.28.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -61,17 +62,23 @@
 #define IDC_HINT_LBL   1007
 #define IDC_TOP_LBL    1008
 #define IDM_CHAOS_RANDOM 2000
+#define IDM_FEEDBACK_GITHUB 2100
+#define IDM_FEEDBACK_QQ     2101
+#define IDM_FEEDBACK_LOG    2102
 
 #define WM_TRAYICON  (WM_APP + 1)
 #define WM_APP_LOG   (WM_APP + 3)
 #define WM_SHOW_EXISTING (WM_APP + 4)
-#define WM_SHOW_INI_WARN (WM_APP + 5)
+#define WM_SHOW_TOAST (WM_APP + 5)
 #define TIMER_TOAST_SLIDE 1
 #define TIMER_TOAST_HIDE  2
 #define TOAST_W 580
 #define TOAST_H 104
+enum { TOAST_INI_WARN, TOAST_BNET_NOT_FOUND, TOAST_BNET_OPEN_FAILED,
+       TOAST_OFFSETS_CAPTURED, TOAST_CLIENT_UPDATED, TOAST_QQ_COPIED };
 #define TIMER_SLIDE  2
 #define TIMER_CLOSE  3
+#define TIMER_BREATH 4
 #define SLIDE_MAX    1000
 #define SLIDE_EXIT   960
 #define SLIDE_FADE   200
@@ -85,6 +92,8 @@ static HWND g_hwnd, g_hwndLog;
 static HWND g_btnStart, g_lblStatus, g_dotStatus, g_lblBnet, g_dotBnet, g_chkChaos, g_lblHint;
 static HFONT g_fontUI, g_fontTitle, g_fontSmall, g_fontMono;
 static HBRUSH g_brBG, g_brPanel;
+static int g_dpi = 96;
+static int Dpi(int v) { return MulDiv(v, g_dpi, 96); }
 static NOTIFYICONDATAW g_nid;
 static volatile BOOL g_gameRunning = FALSE;
 static COLORREF g_hintColor = COL_ORANGE;
@@ -96,7 +105,7 @@ static int g_logHead = 0;
 static int g_logStart = 0;
 static BOOL g_thrRunning = TRUE;
 static volatile BOOL g_chaosOn = FALSE;
-static volatile int g_chaosFixed = 0;       // 0 = random, 1..12 = fixed version
+static volatile int g_chaosFixed = 0;       // 0 = 随机，1..12 = 固定版本
 static CRITICAL_SECTION g_patchCS;
 static CRITICAL_SECTION g_pinCS;
 static struct { ULONGLONG time; int fixed; BOOL chaos; } g_history[64];
@@ -137,7 +146,7 @@ static int TargetForProcess(ULONGLONG startTime) {
     return TargetForMode();
 }
 
-// 12.1.7 Locale common_data signatures.
+// 12.1.7 Locale common_data 签名。
 static const unsigned char RAW_CDE[24] = {
     0x06,0,0,0, 0x06,0,0,0, 0x09,0,0,0, 0x01,0,0,0,
     0x10,0,0,0, 0x01,0,0,0
@@ -325,7 +334,7 @@ static int FindProcessesFast(BOOL (*match)(const wchar_t*), DWORD *pids, int max
         buf = malloc(size);
         if (!buf) return -1;
         ULONG ret = 0;
-        LONG st = qsi(5, buf, size, &ret);  // SystemProcessInformation
+        LONG st = qsi(5, buf, size, &ret);  // 5 = SystemProcessInformation（进程信息）
         if (st == 0) break;
         free(buf);
         buf = NULL;
@@ -497,8 +506,8 @@ static int WriteLocaleDword(HANDLE h, SIZE_T addr, unsigned cur, unsigned want, 
     BOOL verified = readOk && back == want;
     PinLog("loc write %s addr=%llx old=%u new=%u back=%u read=%d verified=%d rbase=%llx rsize=%llx",
            tag, (unsigned long long)addr, cur, want, back, (int)readOk, (int)verified, rb, rs);
-    if (!readOk) return 3;  // written, read-back unreadable
-    return verified ? 2 : 1;  // 2 verified, 1 read back a different value
+    if (!readOk) return 3;  // 已写入，但回读失败
+    return verified ? 2 : 1;  // 2 = 校验通过，1 = 回读值不同
 }
 static int IsValidMapCap(ULONGLONG cap) {
     return cap >= 4ULL && cap <= 64ULL && (cap & (cap - 1ULL)) == 0ULL;
@@ -517,9 +526,9 @@ static int MapHasSlotPair(const unsigned char *buckets, SIZE_T cap, const unsign
 static int IsValidUserPtr(ULONGLONG p) {
     return p >= 0x10000ULL && p < 0x0001000000000000ULL && (p & 7) == 0;
 }
-// 12.1.7+: three contiguous 0x28 map descriptors for Locale common_data.
-// They stay adjacent even when their bucket tables are megabytes apart, so
-// this path finds the runtime map without depending on t2 distance.
+// 12.1.7+：Locale common_data 的三个连续 0x28 映射描述符。
+// 即使各自的桶表相隔数 MB，它们仍紧挨在一起，所以这条路径
+// 不依赖 t2 距离也能找到运行时映射。
 static int CheckRetailDescAt(HANDLE h, const unsigned char *buf, SIZE_T size, int target, SIZE_T p,
                              int *parsedWritten, int *parsedVerified, int *parsedWriteFailed, int *parsedUnread) {
     if (p + 0x70 > size) return 0;
@@ -556,7 +565,7 @@ static int CheckRetailDescAt(HANDLE h, const unsigned char *buf, SIZE_T size, in
         memcpy(&k, b[0] + s * 8, 4);
         memcpy(&v, b[0] + s * 8 + 4, 4);
         if (k == 6 && v <= 11) {
-            if (hit >= 0) return 0;  // duplicate key 6: ambiguous
+            if (hit >= 0) return 0;  // 重复的 key 6：有歧义
             hit = (int)s;
             cur = v;
         }
@@ -571,7 +580,7 @@ static int CheckRetailDescAt(HANDLE h, const unsigned char *buf, SIZE_T size, in
     if (cur == (unsigned int)target) {
         if (parsedWritten) (*parsedWritten)++;
         if (parsedVerified) (*parsedVerified)++;
-        return 0;  // already correct; no write
+        return 0;  // 已经是目标值；无需写入
     }
     int wr = WriteLocaleDword(h, addr, cur, (unsigned int)target, "t3d");
     if (wr == 0) {
@@ -602,18 +611,17 @@ typedef struct {
 static void ProcessTag6(ScanCtx *c, SIZE_T j) {
     if (j + 24 > c->size || c->buf[j+1] != 0 || c->buf[j+2] != 0 || c->buf[j+3] != 0)
         return;
-    // 12.1.7+: the zhCN Locale row is 8 bytes = 4-byte Name_lang + packed
-    // ID | WowLocale<<6 | FontFileDataID<<10. ClientDisplayExpansion moved
-    // out of the row into the DB2 common_data map (ID 6 -> 6, Legion).
-    // Patch the raw common_data copy first (harmless; the client may keep
-    // several copies), then the parsed runtime map.
+    // 12.1.7+：zhCN Locale 行是 8 字节 = 4 字节 Name_lang + 打包的
+    // ID | WowLocale<<6 | FontFileDataID<<10。ClientDisplayExpansion 已
+    // 从该行移入 DB2 common_data 映射（ID 6 -> 6，Legion）。
+    // 先改原始 common_data 拷贝（无害；客户端可能保留多份拷贝），
+    // 再改解析后的运行时映射。
     if (memcmp(c->buf + j + 8, RAW_CDE + 8, 16) == 0) {
         unsigned int want = (unsigned int)c->target;
         unsigned int cur = 0;
         memcpy(&cur, c->buf + j + 4, 4);
-        // ClientDisplayExpansion is an enum 0..11. Anything else means
-        // this is a false positive in unrelated heap data (a pointer
-        // half or metadata); never write it.
+        // ClientDisplayExpansion 是 0..11 的枚举。其他值说明这是无关
+        // 堆数据里的误报（指针半截或元数据）；绝不能写入。
         if (cur <= 11) {
             // 即使已经是目标值也记下地址：运行时表可能还没出现，T2 近窗扫描要用它。
             if (c->t2rec) RecAddr(c->t2rec, c->t2n, c->t2cap, c->baseAddr + j + 4);
@@ -621,10 +629,10 @@ static void ProcessTag6(ScanCtx *c, SIZE_T j) {
                 c->patched++;
         }
     }
-    // Parsed common_data map entry for record 6: key (6, any) followed by
-    // the 0xFFFFFFFE sentinel; the Locale Cfg pairs (6,5) and (8,4) are
-    // nearby. The value can be any expansion (chaos mode), so match the key
-    // only. Patch the value, leaving the row ID and WowLocale untouched.
+    // 记录 6 的已解析 common_data 映射项：key（6，任意值）后跟
+    // 0xFFFFFFFE 哨兵；Locale Cfg 对 (6,5) 和 (8,4) 就在附近。
+    // 值可以是任意版本（混乱模式），所以只匹配 key。
+    // 只改值，不动行 ID 和 WowLocale。
     if (j + 12 <= c->size && memcmp(c->buf + j + 8, SENTINEL, 4) == 0) {
         int parsedOk = 0;
         SIZE_T lo = j > 0x100 ? j - 0x100 : 0;
@@ -989,8 +997,8 @@ static DWORD WINAPI T2ScanThread(LPVOID p) {
                 } else if (parsed > 0) {
                     VerifySetLocale(j->pid, 2);
                 }
-                // Keep sweeping briefly after the first hit so later copies are
-                // patched too, then stop; mirrors the 1.5 s stabilization pass.
+                // 首次命中后再扫一小会儿，确保之后出现的副本也被改到，
+                // 然后停止；与 1.5 秒稳定窗口的做法一致。
                 if (done && GetTickCount64() - verifyAt >= 1500) break;
                 if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
                 Sleep(done ? 50 : 20);
@@ -1199,17 +1207,39 @@ static void TrimPinLog(const wchar_t *path) {
 }
 
 static FILE *g_pinLog = NULL;
-static void PinLog(const char *fmt, ...) {
-    if (!g_pinLog) {
-        wchar_t wpath[MAX_PATH];
-        GetTempPathW(MAX_PATH, wpath);
-        wcscat(wpath, L"cnwow_pin.log");
-        TrimPinLog(wpath);
+static wchar_t g_pinLogPath[MAX_PATH];
+static wchar_t g_pinLogDir[MAX_PATH];
+static void PinLogInit(void) {
+    wchar_t tmp[MAX_PATH] = L"";
+    if (GetTempPathW(MAX_PATH, tmp)) {
+        wchar_t dir[MAX_PATH] = L"";
+        _snwprintf(dir, MAX_PATH, L"%lsCN-WoW Patcher", tmp);
+        CreateDirectoryW(dir, NULL);
+        wcscat(dir, L"\\");
+        wcscpy(g_pinLogDir, dir);
+        wcscpy(g_pinLogPath, dir);
+        wcscat(g_pinLogPath, L"cnwow_pin.log");
+        TrimPinLog(g_pinLogPath);
         char path[MAX_PATH * 4];
-        WideCharToMultiByte(CP_ACP, 0, wpath, -1, path, sizeof(path), NULL, NULL);
-        g_pinLog = fopen(path, "a");
-        if (!g_pinLog) return;
+        if (WideCharToMultiByte(CP_ACP, 0, g_pinLogPath, -1, path, sizeof(path), NULL, NULL))
+            g_pinLog = fopen(path, "a");
     }
+    if (!g_pinLog) {
+        wchar_t tmp2[MAX_PATH] = L"";
+        if (GetTempPathW(MAX_PATH, tmp2)) {
+            wcscpy(g_pinLogDir, tmp2);
+            wcscpy(g_pinLogPath, tmp2);
+            wcscat(g_pinLogPath, L"cnwow_pin.log");
+            TrimPinLog(g_pinLogPath);
+            char path[MAX_PATH * 4];
+            if (WideCharToMultiByte(CP_ACP, 0, g_pinLogPath, -1, path, sizeof(path), NULL, NULL))
+                g_pinLog = fopen(path, "a");
+        }
+    }
+}
+static void PinLog(const char *fmt, ...) {
+    if (!g_pinLog) PinLogInit();
+    if (!g_pinLog) return;
     SYSTEMTIME st; GetLocalTime(&st);
     fprintf(g_pinLog, "%02d:%02d:%02d.%03d ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
     va_list ap; va_start(ap, fmt); vfprintf(g_pinLog, fmt, ap); va_end(ap);
@@ -1744,7 +1774,7 @@ static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
     char block[4096];
     int bl = WideCharToMultiByte(CP_UTF8, 0, blockW, -1, block, sizeof(block), NULL, NULL);
     if (bl <= 1) return FALSE;
-    bl--;  // drop NUL
+    bl--;  // 去掉结尾 NUL
 
     char header[64];
     _snprintf(header, sizeof(header), "[%ls]", sec);
@@ -2115,6 +2145,7 @@ static DWORD WINAPI UncensorWriter(LPVOID param) {
 }
 
 static void ShowIniSaveWarn(void);
+static void PostToast(int id);
 // 标记载入界面验证是否适用：只有正式服 + textLocale=zhCN 才适用；
 // 反和谐被跳过时不能把零售 zhCN 的界面验证也标成“不适用”。
 static void VerifyMarkLocale(DWORD pid, ClientKind kind, const wchar_t *path, BOOL havePath, BOOL expired) {
@@ -2173,7 +2204,7 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
         if (saved) {
             PinLog("scan saved kind=%d", (int)kind);
             LogMsg(L"已抓取客户端偏移，请正常退出游戏，再次进入即可生效");
-            MessageBoxW(NULL, L"已抓取客户端偏移。\n\n请正常退出游戏，再次进入即可生效。", L"CN-WoW Patcher", MB_OK | MB_ICONINFORMATION);
+            PostToast(TOAST_OFFSETS_CAPTURED);
             VerifyUpdate(pid, (int)kind, 3, 2, 4, 4);
             VerifyMarkLocale(pid, kind, path, havePath, FALSE);
             CloseHandle(h);
@@ -2230,7 +2261,7 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
             if (saved) {
                 PinLog("rescan saved kind=%d (build changed)", (int)kind);
                 LogMsg(L"客户端版本已更新，已重新抓取偏移：请正常退出游戏，再次进入即可生效");
-                MessageBoxW(NULL, L"客户端版本已更新，已重新抓取偏移。\n\n请正常退出游戏，再次进入即可生效。", L"CN-WoW Patcher", MB_OK | MB_ICONINFORMATION);
+                PostToast(TOAST_CLIENT_UPDATED);
                 VerifyUpdate(pid, (int)kind, 3, 2, 4, 4);
                 VerifyMarkLocale(pid, kind, path, havePath, FALSE);
                 CloseHandle(h);
@@ -2292,7 +2323,7 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
         }
         if (saved) {
             LogMsg(L"已抓取客户端偏移，请正常退出游戏，再次进入即可生效");
-            MessageBoxW(NULL, L"已抓取客户端偏移。\n\n请正常退出游戏，再次进入即可生效。", L"CN-WoW Patcher", MB_OK | MB_ICONINFORMATION);
+            PostToast(TOAST_OFFSETS_CAPTURED);
             VerifyUpdate(pid, (int)kind, 3, 2, 4, 4);
             VerifyMarkLocale(pid, kind, path, havePath, FALSE);
             CloseHandle(h);
@@ -2402,7 +2433,7 @@ static void PrunePinPids(void) {
 
 // ini 保存失败时交给主线程弹右下角通知卡，不阻塞写入窗口。
 static void ShowIniSaveWarn(void) {
-    if (g_hwnd) PostMessageW(g_hwnd, WM_SHOW_INI_WARN, 0, 0);
+    PostToast(TOAST_INI_WARN);
 }
 static BOOL PinOnce(DWORD pid) {
     // 按 pid + 进程启动时间去重：pid 复用时新进程仍会被重新锁定
@@ -2625,6 +2656,11 @@ static BOOL g_clientSettled = FALSE;
 static HWND g_toast;
 static int g_toastX, g_toastStartY, g_toastTargetY;
 static ULONGLONG g_toastStartTick;
+static const wchar_t *g_toastTitle = L"";
+static const wchar_t *g_toastBody = L"";
+static ULONGLONG g_breathStart = 0;
+static BOOL g_hintShown = FALSE;
+static BOOL g_hintWarn = FALSE;
 static void SetDot(HWND dot, COLORREF *store, COLORREF c) {
     if (*store == c) return;
     *store = c;
@@ -2762,9 +2798,11 @@ static void UpdateUI(void) {
     SetTextIfChanged(g_lblBnet, bnet ? L"战网：运行中" : L"战网：未运行");
     SetDot(g_dotBnet, &g_bnetColor, bnet ? COL_GREEN : COL_GRAY);
     if (bnet) {
-        SetTextIfChanged(g_lblHint, L"多开/重开后若未生效，请反馈");
+        g_hintWarn = FALSE;
+        SetTextIfChanged(g_lblHint, L"如有问题请右击此处反馈");
         g_hintColor = COL_GOLD;
     } else {
+        g_hintWarn = TRUE;
         SetTextIfChanged(g_lblHint, L"⚠ 战网未运行");
         g_hintColor = COL_ORANGE;
     }
@@ -2845,13 +2883,26 @@ static wchar_t *BuildLogText(void) {
     LeaveCriticalSection(&g_logCS);
     return all;
 }
-// 深色标题栏（Win10 1809+ 的 DWMWA_USE_IMMERSIVE_DARK_MODE）。
+// 深色标题栏 + 圆角（Win10 1809+ 的 DWMWA_USE_IMMERSIVE_DARK_MODE）。
+static void EnableDarkMode(void) {
+    HMODULE ux = LoadLibraryW(L"uxtheme.dll");
+    if (!ux) return;
+    typedef int (WINAPI *SPAM)(int);
+    SPAM sp = (SPAM)(void*)GetProcAddress(ux, MAKEINTRESOURCEA(135));
+    if (sp) sp(2);  // ForceDark：强制深色模式
+}
 static void SetDarkTitle(HWND hwnd) {
     HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
     if (!dwm) return;
     HRESULT (WINAPI *dwa)(HWND, DWORD, const void*, DWORD) =
         (HRESULT(WINAPI*)(HWND,DWORD,const void*,DWORD))(void*)GetProcAddress(dwm, "DwmSetWindowAttribute");
-    if (dwa) { int pref = 2; dwa(hwnd, 33, &pref, sizeof(pref)); }
+    if (dwa) {
+        int dark = 1;
+        if (FAILED(dwa(hwnd, 20, &dark, sizeof(dark))))
+            dwa(hwnd, 19, &dark, sizeof(dark));  // 旧版 Win10
+        int corner = 2;  // DWMWCP_ROUND：圆角
+        dwa(hwnd, 33, &corner, sizeof(corner));
+    }
     FreeLibrary(dwm);
 }
 static void OpenLogWindow(void) {
@@ -2859,13 +2910,24 @@ static void OpenLogWindow(void) {
     g_logOpen = TRUE;
     g_hwndLog = CreateWindowExW(0, L"CNWoWPatcherLog", L"CN-WoW Patcher · Log",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, 675, 525, NULL, NULL, GetModuleHandleW(NULL), NULL);
+        CW_USEDEFAULT, CW_USEDEFAULT, Dpi(675), Dpi(525), NULL, NULL, GetModuleHandleW(NULL), NULL);
     SetDarkTitle(g_hwndLog);
     RECT cr; GetClientRect(g_hwndLog, &cr);
     g_logEdit = CreateWindowExW(0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL,
         0, 0, cr.right, cr.bottom, g_hwndLog, NULL, GetModuleHandleW(NULL), NULL);
     SendMessageW(g_logEdit, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
+    {
+        HMODULE ux = GetModuleHandleW(L"uxtheme.dll");
+        if (ux) {
+            typedef BOOL (WINAPI *ADMW)(HWND, BOOL);
+            ADMW ad = (ADMW)(void*)GetProcAddress(ux, MAKEINTRESOURCEA(133));
+            if (ad) ad(g_logEdit, TRUE);
+            typedef HRESULT (WINAPI *SWT)(HWND, LPCWSTR, LPCWSTR);
+            SWT swt = (SWT)(void*)GetProcAddress(ux, "SetWindowTheme");
+            if (swt) swt(g_logEdit, L"DarkMode_Explorer", NULL);
+        }
+    }
 
     RECT r; GetWindowRect(g_hwnd, &r);
     SetWindowPos(g_hwndLog, NULL, r.right + 8, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
@@ -2883,17 +2945,19 @@ static void RefreshLog(void) {
 }
 
 static void ShowChaosMenu(HWND h);
+static void ShowFeedbackMenu(HWND h);
 static void SlideHandleRect(HWND h, RECT *handle) {
     RECT rc;
     GetClientRect(h, &rc);
-    int left = SLIDE_MARGIN;
-    int span = rc.right - SLIDE_MARGIN - left - SLIDE_HANDLE_W;
+    int margin = Dpi(SLIDE_MARGIN);
+    int hw = Dpi(SLIDE_HANDLE_W), hh = Dpi(SLIDE_HANDLE_H);
+    int span = rc.right - margin - margin - hw;
     if (span < 1) span = 1;
-    int x = left + (int)((long long)g_slidePos * span / SLIDE_MAX);
+    int x = margin + (int)((long long)g_slidePos * span / SLIDE_MAX);
     handle->left = x;
-    handle->right = x + SLIDE_HANDLE_W;
-    handle->top = (rc.bottom - SLIDE_HANDLE_H) / 2;
-    handle->bottom = handle->top + SLIDE_HANDLE_H;
+    handle->right = x + hw;
+    handle->top = (rc.bottom - hh) / 2;
+    handle->bottom = handle->top + hh;
 }
 static void SlideTick(void) {
     if (!g_slideAnimating) return;
@@ -2920,12 +2984,16 @@ static LRESULT CALLBACK FwdProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         ShowChaosMenu(h);
         return 0;
     }
+    if (h == g_lblHint && (m == WM_RBUTTONUP || m == WM_CONTEXTMENU)) {
+        ShowFeedbackMenu(h);
+        return 0;
+    }
     if (h == g_btnStart) {
         int mx = (short)LOWORD(l), my = (short)HIWORD(l);
         if (m == WM_LBUTTONDOWN) {
             RECT handle;
             SlideHandleRect(h, &handle);
-            InflateRect(&handle, 4, 4);
+            InflateRect(&handle, Dpi(4), Dpi(4));
             POINT pt = { mx, my };
             if (PtInRect(&handle, pt)) {
                 if (g_slideAnimating) {
@@ -2951,9 +3019,9 @@ static LRESULT CALLBACK FwdProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (g_slideDragging) {
                 RECT rc;
                 GetClientRect(h, &rc);
-                int span = rc.right - 2 * SLIDE_MARGIN - SLIDE_HANDLE_W;
+                int span = rc.right - 2 * Dpi(SLIDE_MARGIN) - Dpi(SLIDE_HANDLE_W);
                 if (span < 1) span = 1;
-                int pos = (mx - g_slideGrabDx - SLIDE_MARGIN) * SLIDE_MAX / span;
+                int pos = (mx - g_slideGrabDx - Dpi(SLIDE_MARGIN)) * SLIDE_MAX / span;
                 if (pos < 0) pos = 0;
                 if (pos > SLIDE_MAX) pos = SLIDE_MAX;
                 g_slidePos = pos;
@@ -3016,6 +3084,7 @@ static void UpdateChaosLabel(void) {
         swprintf(label, 16, L"%d.0", g_chaosFixed);
         SetWindowTextW(g_chkChaos, label);
     }
+    InvalidateRect(g_chkChaos, NULL, FALSE);
 }
 static void ApplyChaosSelection(int id) {
     if (id == IDM_CHAOS_RANDOM) {
@@ -3025,7 +3094,6 @@ static void ApplyChaosSelection(int id) {
     } else {
         return;
     }
-    SendMessageW(g_chkChaos, BM_SETCHECK, BST_CHECKED, 0);
     g_chaosOn = TRUE;
     UpdateChaosLabel();
     RecordMode();
@@ -3065,20 +3133,20 @@ static BOOL FindBattleNetPath(wchar_t *out, int cap) {
     }
     return FALSE;
 }
-// Open the Battle.net launcher; the game is always started from Battle.net.
+// 打开战网启动器；游戏始终从战网启动。
 static void OpenBattleNet(void) {
     wchar_t bn[1024];
     if (!FindBattleNetPath(bn, 1024)) {
-        MessageBoxW(g_hwnd, L"找不到战网，请确认已安装 Battle.net。", L"错误", MB_ICONWARNING);
+        PostToast(TOAST_BNET_NOT_FOUND);
         return;
     }
     if ((INT_PTR)ShellExecuteW(g_hwnd, L"open", bn, NULL, NULL, SW_SHOWNORMAL) > 32)
         LogMsg(L"已打开战网");
     else
-        MessageBoxW(g_hwnd, L"打开战网失败", L"错误", MB_ICONERROR);
+        PostToast(TOAST_BNET_OPEN_FAILED);
 }
 
-// ---- Modern ini-save warning toast (top-level card at the bottom-right) ----
+// ---- 右下角通知卡（所有提示统一走这里） ----
 static void ToastHide(void) {
     if (!g_toast) return;
     KillTimer(g_toast, TIMER_TOAST_SLIDE);
@@ -3103,28 +3171,26 @@ static LRESULT CALLBACK ToastProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         HPEN border = CreatePen(PS_SOLID, 1, RGB(0x33, 0x37, 0x40));
         HGDIOBJ oldPen = SelectObject(mem, border);
         HGDIOBJ oldBrush = SelectObject(mem, GetStockObject(NULL_BRUSH));
-        RoundRect(mem, 0, 0, rc.right, rc.bottom, 12, 12);
+        RoundRect(mem, 0, 0, rc.right, rc.bottom, Dpi(12), Dpi(12));
         SetBkMode(mem, TRANSPARENT);
         HBRUSH badge = CreateSolidBrush(COL_ORANGE);
         SelectObject(mem, badge);
         SelectObject(mem, GetStockObject(NULL_PEN));
-        Ellipse(mem, 22, 20, 48, 46);
+        Ellipse(mem, Dpi(22), Dpi(20), Dpi(48), Dpi(46));
         SelectObject(mem, g_fontTitle);
         SetTextColor(mem, COL_BG);
-        RECT ir = { 22, 20, 48, 46 };
+        RECT ir = { Dpi(22), Dpi(20), Dpi(48), Dpi(46) };
         DrawTextW(mem, L"!", -1, &ir, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SetTextColor(mem, COL_MUTED);
-        RECT xr = { rc.right - 38, 6, rc.right - 10, 34 };
+        RECT xr = { rc.right - Dpi(38), Dpi(6), rc.right - Dpi(10), Dpi(34) };
         DrawTextW(mem, L"×", -1, &xr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SetTextColor(mem, COL_TEXT);
-        RECT tr = { 60, 12, rc.right - 44, 40 };
-        DrawTextW(mem, L"无法保存 ini 配置", -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        RECT tr = { Dpi(60), Dpi(12), rc.right - Dpi(44), Dpi(40) };
+        DrawTextW(mem, g_toastTitle, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         SelectObject(mem, g_fontSmall);
         SetTextColor(mem, COL_MUTED);
-        RECT b1 = { 60, 44, rc.right - 18, 68 };
-        DrawTextW(mem, L"当前位置不可写，请把程序换到可写位置（例如桌面）。", -1, &b1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        RECT b2 = { 60, 70, rc.right - 18, 94 };
-        DrawTextW(mem, L"本次仍会生效，下次启动会重新识别。", -1, &b2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        RECT br = { Dpi(60), Dpi(44), rc.right - Dpi(18), Dpi(96) };
+        DrawTextW(mem, g_toastBody, -1, &br, DT_LEFT | DT_TOP | DT_WORDBREAK);
         SelectObject(mem, oldBrush);
         SelectObject(mem, oldPen);
         DeleteObject(border);
@@ -3161,26 +3227,101 @@ static LRESULT CALLBACK ToastProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
-static void ShowIniWarnToast(void) {
+static void ShowToastId(int id) {
+    switch (id) {
+    case TOAST_INI_WARN:
+        g_toastTitle = L"无法保存 ini 配置";
+        g_toastBody = L"当前位置不可写，请把程序换到可写位置（例如桌面）。本次仍会生效，下次启动会重新识别。";
+        break;
+    case TOAST_BNET_NOT_FOUND:
+        g_toastTitle = L"找不到战网";
+        g_toastBody = L"请确认已安装 Battle.net，并把战网更新到最新版本。";
+        break;
+    case TOAST_BNET_OPEN_FAILED:
+        g_toastTitle = L"打开战网失败";
+        g_toastBody = L"请手动从开始菜单启动 Battle.net。";
+        break;
+    case TOAST_OFFSETS_CAPTURED:
+        g_toastTitle = L"已抓取客户端偏移";
+        g_toastBody = L"请正常退出游戏，再次进入即可生效。";
+        break;
+    case TOAST_CLIENT_UPDATED:
+        g_toastTitle = L"客户端版本已更新";
+        g_toastBody = L"已重新抓取偏移，请退出游戏后重新进入。";
+        break;
+    case TOAST_QQ_COPIED:
+        g_toastTitle = L"QQ 群";
+        g_toastBody = L"群号已复制：339651215。请在 QQ 中搜索加群。";
+        break;
+    }
     if (!g_toast) {
         g_toast = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                                   L"CNWoWToast", L"", WS_POPUP,
-                                  0, 0, TOAST_W, TOAST_H, NULL, NULL, GetModuleHandleW(NULL), NULL);
+                                  0, 0, Dpi(TOAST_W), Dpi(TOAST_H), NULL, NULL, GetModuleHandleW(NULL), NULL);
         if (!g_toast) return;
-        HRGN rgn = CreateRoundRectRgn(0, 0, TOAST_W + 1, TOAST_H + 1, 12, 12);
+        HRGN rgn = CreateRoundRectRgn(0, 0, Dpi(TOAST_W) + 1, Dpi(TOAST_H) + 1, Dpi(12), Dpi(12));
         if (rgn) SetWindowRgn(g_toast, rgn, TRUE);
     }
     RECT wa;
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-    g_toastX = wa.right - TOAST_W - 24;
-    g_toastTargetY = wa.bottom - TOAST_H - 24;
-    g_toastStartY = g_toastTargetY + 32;
+    g_toastX = wa.right - Dpi(TOAST_W) - Dpi(24);
+    g_toastTargetY = wa.bottom - Dpi(TOAST_H) - Dpi(24);
+    g_toastStartY = g_toastTargetY + Dpi(32);
     g_toastStartTick = GetTickCount64();
-    SetWindowPos(g_toast, HWND_TOPMOST, g_toastX, g_toastStartY, TOAST_W, TOAST_H,
+    SetWindowPos(g_toast, HWND_TOPMOST, g_toastX, g_toastStartY, Dpi(TOAST_W), Dpi(TOAST_H),
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(g_toast, NULL, FALSE);
     SetTimer(g_toast, TIMER_TOAST_SLIDE, 15, NULL);
     SetTimer(g_toast, TIMER_TOAST_HIDE, 15000, NULL);
+}
+static void PostToast(int id) {
+    if (g_hwnd) PostMessageW(g_hwnd, WM_SHOW_TOAST, (WPARAM)id, 0);
+}
+
+static void CopyTextToClipboard(const wchar_t *s) {
+    if (!OpenClipboard(g_hwnd)) return;
+    EmptyClipboard();
+    size_t n = (wcslen(s) + 1) * sizeof(wchar_t);
+    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, n);
+    if (h) {
+        void *p = GlobalLock(h);
+        if (p) {
+            memcpy(p, s, n);
+            GlobalUnlock(h);
+            SetClipboardData(CF_UNICODETEXT, h);
+        } else {
+            GlobalFree(h);
+        }
+    }
+    CloseClipboard();
+}
+
+static void ShowFeedbackMenu(HWND h) {
+    (void)h;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, IDM_FEEDBACK_GITHUB, L"新建 GitHub Issue");
+    AppendMenuW(menu, MF_STRING, IDM_FEEDBACK_QQ, L"QQ 群 339651215（复制群号）");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, IDM_FEEDBACK_LOG, L"打开日志目录");
+    POINT pt;
+    GetCursorPos(&pt);
+    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hwnd, NULL);
+    DestroyMenu(menu);
+    if (cmd == IDM_FEEDBACK_GITHUB) {
+        ShellExecuteW(g_hwnd, L"open", L"https://github.com/adavak/CNWoW_Patcher/issues/new", NULL, NULL, SW_SHOWNORMAL);
+    } else if (cmd == IDM_FEEDBACK_QQ) {
+        CopyTextToClipboard(L"339651215");
+        ShowToastId(TOAST_QQ_COPIED);
+    } else if (cmd == IDM_FEEDBACK_LOG) {
+        if (g_pinLogDir[0]) {
+            ShellExecuteW(g_hwnd, L"open", g_pinLogDir, NULL, NULL, SW_SHOWNORMAL);
+        } else {
+            wchar_t dir[MAX_PATH] = L"";
+            DWORD n = GetTempPathW(MAX_PATH, dir);
+            if (n) ShellExecuteW(g_hwnd, L"open", dir, NULL, NULL, SW_SHOWNORMAL);
+        }
+    }
 }
 
 static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -3189,44 +3330,45 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_hwnd = hwnd;
         g_brBG = CreateSolidBrush(COL_BG);
         g_brPanel = CreateSolidBrush(COL_PANEL);
-        g_fontUI = CreateFontW(-21, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-        g_fontTitle = CreateFontW(-24, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-        g_fontSmall = CreateFontW(-18, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-        g_fontMono = CreateFontW(-20, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        g_fontUI = CreateFontW(-Dpi(21), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        g_fontTitle = CreateFontW(-Dpi(24), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        g_fontSmall = CreateFontW(-Dpi(18), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        g_fontMono = CreateFontW(-Dpi(20), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
 
         RECT cr;
         GetClientRect(hwnd, &cr);
         int W = cr.right;
+        int bx = (W - Dpi(600)) / 2;
+        if (bx < Dpi(10)) bx = Dpi(10);
 
 
         CreateWindowExW(0, L"STATIC", L"从战网启动游戏，此程序保持后台运行",
-            WS_CHILD | WS_VISIBLE | SS_CENTER, 0, 21, W, 30, hwnd, (HMENU)IDC_TOP_LBL, NULL, NULL);
+            WS_CHILD | WS_VISIBLE | SS_CENTER, 0, Dpi(21), W, Dpi(30), hwnd, (HMENU)IDC_TOP_LBL, NULL, NULL);
         HWND topLbl = GetDlgItem(hwnd, IDC_TOP_LBL);
         SendMessageW(topLbl, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
 
 
         g_dotBnet = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
-            30, 75, 18, 18, hwnd, (HMENU)IDC_BNET_DOT, NULL, NULL);
+            bx, Dpi(75), Dpi(18), Dpi(18), hwnd, (HMENU)IDC_BNET_DOT, NULL, NULL);
         g_lblBnet = CreateWindowExW(0, L"STATIC", L"战网：检测中…", WS_CHILD | WS_VISIBLE,
-            60, 69, 300, 30, hwnd, (HMENU)IDC_BNET_LBL, NULL, NULL);
+            bx + Dpi(30), Dpi(69), Dpi(300), Dpi(30), hwnd, (HMENU)IDC_BNET_LBL, NULL, NULL);
         SendMessageW(g_lblBnet, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
 
 
-        int bx = (W - 600) / 2;
-        if (bx < 10) bx = 10;
         g_btnStart = CreateWindowExW(0, L"BUTTON", L"▶  打开战网",
-            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, bx, 114, 600, 69, hwnd, (HMENU)IDC_START_BTN, NULL, NULL);
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, bx, Dpi(114), Dpi(600), Dpi(69), hwnd, (HMENU)IDC_START_BTN, NULL, NULL);
         SendMessageW(g_btnStart, WM_SETFONT, (WPARAM)g_fontTitle, TRUE);
         SetClassLongPtrW(g_btnStart, GCLP_HCURSOR, (LONG_PTR)LoadCursorW(NULL, IDC_HAND));
 
 
         g_dotStatus = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
-            30, 207, 18, 18, hwnd, (HMENU)IDC_STATUS_DOT, NULL, NULL);
+            bx, Dpi(207), Dpi(18), Dpi(18), hwnd, (HMENU)IDC_STATUS_DOT, NULL, NULL);
         g_lblStatus = CreateWindowExW(0, L"STATIC", L"等待游戏启动…", WS_CHILD | WS_VISIBLE,
-            60, 201, 600, 30, hwnd, (HMENU)IDC_STATUS_LBL, NULL, NULL);
+            bx + Dpi(30), Dpi(201), Dpi(600), Dpi(30), hwnd, (HMENU)IDC_STATUS_LBL, NULL, NULL);
         SendMessageW(g_lblStatus, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
 
 
+        int cw = 0;
         {
             HDC hdc = GetDC(g_btnStart);
             HFONT old = (HFONT)SelectObject(hdc, g_fontUI);
@@ -3235,9 +3377,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             GetTextExtentPoint32W(hdc, chkText, 4, &sz);
             SelectObject(hdc, old);
             ReleaseDC(g_btnStart, hdc);
-            int cw = sz.cx + 30;
+            cw = Dpi(36) + Dpi(10) + sz.cx + Dpi(12);
             g_chkChaos = CreateWindowExW(0, L"BUTTON", L"混乱模式",
-                WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, bx + 600 - cw, 292, cw, 33, hwnd, (HMENU)IDC_CHAOS, NULL, NULL);
+                WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, bx + Dpi(600) - cw, Dpi(292), cw, Dpi(33), hwnd, (HMENU)IDC_CHAOS, NULL, NULL);
         }
 
         SendMessageW(g_chkChaos, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
@@ -3245,9 +3387,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Subclass(g_btnStart);
 
 
-        g_lblHint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
-            30, 296, W - 184 - 40, 26, hwnd, (HMENU)IDC_HINT_LBL, NULL, NULL);
+        g_lblHint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_CENTERIMAGE | SS_NOTIFY,
+            bx, Dpi(292), Dpi(600) - cw - Dpi(16), Dpi(33), hwnd, (HMENU)IDC_HINT_LBL, NULL, NULL);
         SendMessageW(g_lblHint, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        Subclass(g_lblHint);
 
 
         memset(&g_nid, 0, sizeof(g_nid));
@@ -3257,7 +3400,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         g_nid.uCallbackMessage = WM_TRAYICON;
         g_nid.hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
-        wcscpy(g_nid.szTip, L"CN-WoW Patcher   " APP_VER L"   Author: " APP_AUTH);
+        wcscpy(g_nid.szTip, L"CN-WoW Patcher " APP_VER);
 
         {
             HICON hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
@@ -3270,6 +3413,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RecordMode();
         CreateThread(NULL, 0, PollThread, NULL, 0, NULL);
         CreateThread(NULL, 0, UncensorWatchThread, NULL, 0, NULL);
+        g_breathStart = GetTickCount64();
+        SetTimer(hwnd, TIMER_BREATH, 50, NULL);
         SetTimer(hwnd, 1, 1000, NULL);
         return 0;
     }
@@ -3320,14 +3465,14 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 } else {
                     if (k > SLIDE_FADE) k = SLIDE_FADE;
                     txt = BlendColor(bg, COL_GOLD, 1.0 - (double)k / SLIDE_FADE);
-                    shift = -(k * SLIDE_DRIFT / SLIDE_FADE);
+                    shift = -(k * Dpi(SLIDE_DRIFT) / SLIDE_FADE);
                 }
             } else {
                 int k = pos - (mid - SLIDE_FADE);
                 if (k > 0) {
                     if (k > SLIDE_FADE) k = SLIDE_FADE;
                     txt = BlendColor(bg, RGB(255, 255, 255), 1.0 - (double)k / SLIDE_FADE);
-                    shift = k * SLIDE_DRIFT / SLIDE_FADE;
+                    shift = k * Dpi(SLIDE_DRIFT) / SLIDE_FADE;
                 }
             }
             if (disabled) txt = COL_MUTED;
@@ -3336,21 +3481,66 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetTextColor(mem, txt);
             DrawTextW(mem, label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-            RECT handle;
-            SlideHandleRect(di->hwndItem, &handle);
-            HBRUSH handleBr = CreateSolidBrush(BlendColor(bg, RGB(255, 255, 255), 0.62));
-            HGDIOBJ oldBrush = SelectObject(mem, handleBr);
-            HGDIOBJ oldPen = SelectObject(mem, GetStockObject(NULL_PEN));
-            RoundRect(mem, handle.left, handle.top, handle.right, handle.bottom, 8, 8);
-            SelectObject(mem, oldBrush);
-            SelectObject(mem, oldPen);
+            double breath = 1.0;
+            if (g_slidePos == 0 && !g_slideDragging && !g_closeWait && !g_closeAt && !g_btnHover) {
+                ULONGLONG cyc = (GetTickCount64() - g_breathStart) % 10000;
+                if (cyc < 8000) breath = 0.0;
+                else {
+                    double t = (double)(cyc - 8000) / 2000.0;
+                    breath = sin(t * 3.14159265358979323846);
+                }
+            }
+            if (breath > 0.001) {
+                RECT handle;
+                SlideHandleRect(di->hwndItem, &handle);
+                COLORREF base = BlendColor(bg, RGB(255, 255, 255), 0.62);
+                HBRUSH handleBr = CreateSolidBrush(BlendColor(bg, base, breath));
+                HGDIOBJ oldBrush = SelectObject(mem, handleBr);
+                HGDIOBJ oldPen = SelectObject(mem, GetStockObject(NULL_PEN));
+                RoundRect(mem, handle.left, handle.top, handle.right, handle.bottom, Dpi(8), Dpi(8));
+                SelectObject(mem, oldBrush);
+                SelectObject(mem, oldPen);
+                DeleteObject(handleBr);
+            }
 
             BitBlt(hdc, r.left, r.top, bw, bh, mem, r.left, r.top, SRCCOPY);
             SelectObject(mem, oldFont);
             SelectObject(mem, oldBmp);
-            DeleteObject(handleBr);
             DeleteObject(bmp);
             DeleteDC(mem);
+            return TRUE;
+        }
+        if (di->CtlType == ODT_BUTTON && di->CtlID == IDC_CHAOS) {
+            HDC hdc = di->hDC;
+            RECT r = di->rcItem;
+            HBRUSH bg = CreateSolidBrush(COL_BG);
+            FillRect(hdc, &r, bg);
+            DeleteObject(bg);
+            SetBkMode(hdc, TRANSPARENT);
+            int tw = Dpi(36), th = Dpi(20);
+            int tx = r.left, ty = r.top + (r.bottom - r.top - th) / 2;
+            HBRUSH track = CreateSolidBrush(g_chaosOn ? COL_ACCENT : RGB(0x3A, 0x40, 0x4D));
+            HPEN np = CreatePen(PS_NULL, 0, 0);
+            HGDIOBJ ob = SelectObject(hdc, track);
+            HGDIOBJ op = SelectObject(hdc, np);
+            RoundRect(hdc, tx, ty, tx + tw, ty + th, th, th);
+            int kd = Dpi(16);
+            int kx = g_chaosOn ? tx + tw - kd - Dpi(2) : tx + Dpi(2);
+            int ky = ty + (th - kd) / 2;
+            HBRUSH knob = CreateSolidBrush(RGB(0xF2, 0xF4, 0xF8));
+            SelectObject(hdc, knob);
+            Ellipse(hdc, kx, ky, kx + kd, ky + kd);
+            SelectObject(hdc, ob);
+            SelectObject(hdc, op);
+            DeleteObject(track);
+            DeleteObject(knob);
+            DeleteObject(np);
+            wchar_t text[32] = L"";
+            GetWindowTextW(di->hwndItem, text, 32);
+            SelectObject(hdc, g_fontUI);
+            SetTextColor(hdc, COL_TEXT);
+            RECT tr = { tx + tw + Dpi(10), r.top, r.right, r.bottom };
+            DrawTextW(hdc, text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             return TRUE;
         }
         if (di->CtlType == ODT_STATIC && (di->CtlID == IDC_BNET_DOT || di->CtlID == IDC_STATUS_DOT)) {
@@ -3398,6 +3588,25 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        if (wp == TIMER_BREATH) {
+            if (g_lblHint) {
+                POINT pt;
+                RECT cr;
+                GetCursorPos(&pt);
+                ScreenToClient(g_hwnd, &pt);
+                GetClientRect(g_hwnd, &cr);
+                BOOL over = PtInRect(&cr, pt);
+                BOOL show = g_hintWarn || over;
+                if (show != g_hintShown) {
+                    g_hintShown = show;
+                    ShowWindow(g_lblHint, show ? SW_SHOW : SW_HIDE);
+                }
+            }
+            if (g_btnStart && g_slidePos == 0 && !g_slideDragging &&
+                !g_closeWait && !g_closeAt && !g_btnHover)
+                InvalidateRect(g_btnStart, NULL, FALSE);
+            return 0;
+        }
         UpdateUI();
         return 0;
     case WM_COMMAND:
@@ -3416,7 +3625,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (LOWORD(wp) == IDC_CHAOS) {
-            g_chaosOn = (SendMessageW(g_chkChaos, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            g_chaosOn = !g_chaosOn;
             UpdateChaosLabel();
             RecordMode();
             return 0;
@@ -3481,8 +3690,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetForegroundWindow(hwnd);
         TrayHide();
         return 0;
-    case WM_SHOW_INI_WARN:
-        ShowIniWarnToast();
+    case WM_SHOW_TOAST:
+        ShowToastId((int)wp);
         return 0;
     case WM_CLOSE:
 
@@ -3559,6 +3768,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         BOOL (WINAPI *sda)(void*) = (BOOL(WINAPI*)(void*))(void*)GetProcAddress(u32, "SetProcessDpiAwarenessContext");
         if (sda) sda((void*)-4);
     }
+    // 固定 100% 布局：窗口保持 720×400，不随系统 DPI 放大。
+    // 进程仍是 per-monitor DPI aware，文字不会被系统位图拉伸。
+    g_dpi = 96;
+    EnableDarkMode();
     srand((unsigned)time(NULL) ^ GetCurrentProcessId());
     LoadOffsets();
     LoadExpanPairs();
@@ -3585,9 +3798,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     wc3.lpszClassName = L"CNWoWToast";
     RegisterClassW(&wc3);
 
-    HWND hwnd = CreateWindowExW(0, L"CNWoWPatcherMain", L"CN-WoW Patcher   " APP_VER L"   Author: " APP_AUTH,
+    HWND hwnd = CreateWindowExW(0, L"CNWoWPatcherMain", L"CN-WoW Patcher - Adavak " APP_VER,
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, 720, 400, NULL, NULL, hInst, NULL);
+        CW_USEDEFAULT, CW_USEDEFAULT, Dpi(720), Dpi(400), NULL, NULL, hInst, NULL);
     if (!hwnd) return 0;
     SetDarkTitle(hwnd);
     ShowWindow(hwnd, SW_SHOW);

@@ -176,7 +176,7 @@ def scan_offsets(exe_path, pid=None):
         if ".text" not in secs or ".rdata" not in secs:
             raise SystemExit("unexpected PE layout")
 
-        # 1) find "overrideArchive\0" in read-only data sections
+        # 1) 在只读数据节中查找 "overrideArchive\0"
         needle = b"overrideArchive\x00"
         str_rva = None
         for name, (va, size) in secs.items():
@@ -190,7 +190,7 @@ def scan_offsets(exe_path, pid=None):
         if str_rva is None:
             raise SystemExit("overrideArchive string not found (is the client running?)")
 
-        # 2) lea reg, [rip+disp] pointing at the string, inside .text
+        # 2) 在 .text 中查找指向该字符串的 lea reg, [rip+disp]
         text_va, text_size = secs[".text"]
         text = read_section(h, base, text_va, text_size)
         refs = []
@@ -226,9 +226,9 @@ def scan_offsets(exe_path, pid=None):
         if not sig_rva:
             raise SystemExit("registration signature (sete bl + store) not found")
 
-        # 3) svc pointer: same CVar block, 0xB8 before the default byte.
-        #    The service object holds the overrideArchive name at +0x88 and the
-        #    1.0/1/1 value trio right after it; svc_value_off is that offset.
+        # 3) svc 指针：同一个 CVar 块内，默认值字节前 0xB8。
+        #    服务对象在 +0x88 处保存 overrideArchive 名字，紧随其后是
+        #    1.0/1/1 三元组；svc_value_off 就是这个偏移。
         svc_rva = uncensor_rva - 0xB8
         svc_value_off = 0
         raw = rpm(h, base + svc_rva, 8)
@@ -242,7 +242,7 @@ def scan_offsets(exe_path, pid=None):
                         svc_value_off = k
                         break
 
-        # 4) region getter: tiny "mov eax,[rip]; ret" returning 5 (CN), with callers
+        # 4) region getter：极小的 "mov eax,[rip]; ret"，返回 5 (CN)，并结合调用方确认
         call_targets = {}
         for i in range(n - 5):
             if text[i] == 0xE8:
