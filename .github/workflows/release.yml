@@ -50,7 +50,7 @@ jobs:
           $prev = git describe --tags --abbrev=0 "$tag^" 2>$null
           if (-not $prev) { $prev = git rev-list --max-parents=0 HEAD }
           $changelog = git log --pretty=format:"- %s" "$prev..$tag" | Where-Object { $_ -notmatch '^- (ci|Revert|docs):' }
-          Compress-Archive -Path "WoW Harmonizer.exe","WoW Harmonizer.ini","README.md" -DestinationPath "WoWHarmonizer-$ver.zip"
+          Compress-Archive -Path "WoW Harmonizer.exe","WoW Harmonizer.ini","README.md","LICENSE","NOTICE" -DestinationPath "WoWHarmonizer-$ver.zip"
           echo "exe_sha=$exeSha" >> $env:GITHUB_OUTPUT
           echo "ver=$ver" >> $env:GITHUB_OUTPUT
           echo "changelog<<EOF" >> $env:GITHUB_OUTPUT

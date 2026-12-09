@@ -43,3 +43,9 @@ gcc -O2 -mconsole -finput-charset=UTF-8 -o selftest.exe tests/selftest.c -luser3
 ```
 
 The release workflow runs the same self-test before packaging.
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+Commercial use is permitted. Redistribution in source or binary form must keep the copyright notice and the NOTICE file, include a copy of the license, and state significant changes. Removing the author attribution is a license violation.
