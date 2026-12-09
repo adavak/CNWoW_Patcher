@@ -25,6 +25,11 @@ int main(void) {
 
     ClientOffsets off = { 1, 2, 0, 3, 4 };
     check(OffReady(&off) == TRUE, "OffReady ignores diagnostic region");
+    LoadExpanPairs();
+    check(g_expanPairsValid &&
+          g_expanPairs[0][0] == 0x06 && g_expanPairs[0][1] == 0x00 &&
+          g_expanPairs[1][0] == 0x40 && g_expanPairs[1][1] == 0x3F,
+          "expan_pairs loaded from ini");
     check(wcscmp(VerifySkipText(2), L"已抓取，重启游戏") == 0, "skip text: saved");
     check(wcscmp(VerifySkipText(6), L"抓取失败") == 0, "skip text: scan failed");
 
@@ -86,10 +91,30 @@ int main(void) {
     memcpy(scanbuf + sj + 8, RAW_CDE + 8, 16);
     int sw = 0, sv = 0, swf = 0, sun = 0;
     int sr = ScanRegion(GetCurrentProcess(), scanbuf, sizeof(scanbuf), (SIZE_T)(ULONG_PTR)scanbuf,
-                        7, sizeof(scanbuf), &sw, &sv, &swf, &sun, NULL, NULL, 0);
+                        7, sizeof(scanbuf), &sw, &sv, &swf, &sun, NULL, NULL, 0, 0);
     unsigned int afterScan = 0;
     memcpy(&afterScan, scanbuf + sj + 4, 4);
-    check(sr >= 1 && afterScan == 7, "ScanRegion patches raw CDE row");
+    check(sr >= 1 && afterScan == 7, "ScanRegion pair filter patches raw CDE row");
+
+    v0 = 0;
+    memcpy(scanbuf + sj + 4, &v0, 4);
+    int bw = 0, bv = 0, bwf = 0, bun = 0;
+    int br = ScanRegion(GetCurrentProcess(), scanbuf, sizeof(scanbuf), (SIZE_T)(ULONG_PTR)scanbuf,
+                        7, sizeof(scanbuf), &bw, &bv, &bwf, &bun, NULL, NULL, 0, 1);
+    unsigned int afterByte = 0;
+    memcpy(&afterByte, scanbuf + sj + 4, 4);
+    check(br >= 1 && afterByte == 7, "ScanRegion byte fallback patches raw CDE row");
+
+    g_expanPairsValid = FALSE;
+    v0 = 0;
+    memcpy(scanbuf + sj + 4, &v0, 4);
+    int iw = 0, iv = 0, iwf = 0, iun = 0;
+    int ir = ScanRegion(GetCurrentProcess(), scanbuf, sizeof(scanbuf), (SIZE_T)(ULONG_PTR)scanbuf,
+                        7, sizeof(scanbuf), &iw, &iv, &iwf, &iun, NULL, NULL, 0, 0);
+    unsigned int afterInvalid = 0;
+    memcpy(&afterInvalid, scanbuf + sj + 4, 4);
+    check(ir >= 1 && afterInvalid == 7, "ScanRegion falls back when expan_pairs invalid");
+    LoadExpanPairs();
 
     ScanJob qjobs[2];
     memset(qjobs, 0, sizeof(qjobs));

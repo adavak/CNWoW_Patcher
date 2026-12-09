@@ -49,7 +49,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.26.0"
+#define APP_VER  L"v1.27.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -65,6 +65,21 @@
 #define WM_TRAYICON  (WM_APP + 1)
 #define WM_APP_LOG   (WM_APP + 3)
 #define WM_SHOW_EXISTING (WM_APP + 4)
+#define WM_SHOW_INI_WARN (WM_APP + 5)
+#define TIMER_TOAST_SLIDE 1
+#define TIMER_TOAST_HIDE  2
+#define TOAST_W 580
+#define TOAST_H 104
+#define TIMER_SLIDE  2
+#define TIMER_CLOSE  3
+#define SLIDE_MAX    1000
+#define SLIDE_EXIT   960
+#define SLIDE_FADE   200
+#define SLIDE_DRIFT  56
+#define SLIDE_MARGIN 8
+#define SLIDE_HANDLE_W 12
+#define SLIDE_HANDLE_H 30
+#define CLOSE_SECONDS 20
 
 static HWND g_hwnd, g_hwndLog;
 static HWND g_btnStart, g_lblStatus, g_dotStatus, g_lblBnet, g_dotBnet, g_chkChaos, g_lblHint;
@@ -180,9 +195,11 @@ static int HasHashPairCluster(const unsigned char *buf, SIZE_T lo, SIZE_T hi,
 }
 
 #define MAX_PROC 16
-// 补丁窗口：进程启动后的前 10 秒决定一切（注册在 ~759 ms，载入界面的运行时表
-// 也在启动早期建立）。窗口结束后完全放手，只保留新进程监视。
-#define PATCH_ACTIVE_MS 10000
+// 补丁窗口：进程启动后的前 10 秒满速盲写抢注册（注册在 ~759 ms，载入界面的
+// 运行时表也在启动早期建立）；后 10 秒 50ms 低频补写，覆盖登录阶段可能的
+// 重新注册。窗口结束后完全放手，只保留新进程监视。
+#define PATCH_ACTIVE_MS 20000
+#define PATCH_FULL_MS   10000
 static struct { DWORD pid; ULONGLONG startTime; int target; BOOL parsedDone; BOOL t2Scan; } g_targets[MAX_PROC];
 static int g_targetCount = 0;
 static DWORD g_done[MAX_PROC];
@@ -671,9 +688,13 @@ static int Ctz32(unsigned m) {
 }
 #endif
 
+// 两字节扫描前缀：第一对用于 t2/t3 行，第二对用于 0.75f 描述符。
+// 两字节扫描前缀从 ini [retail] expan_pairs 读取；缺失/非法时退回单字节扫描。
+static unsigned char g_expanPairs[2][2];
+static BOOL g_expanPairsValid = FALSE;
 static int ScanRegion(HANDLE h, unsigned char *buf, SIZE_T size, SIZE_T baseAddr, int target, SIZE_T limit,
                       int *parsedWritten, int *parsedVerified, int *parsedWriteFailed, int *parsedUnread,
-                      SIZE_T *t2rec, int *t2n, int t2cap) {
+                      SIZE_T *t2rec, int *t2n, int t2cap, int byteMode) {
     ScanCtx c;
     c.h = h;
     c.buf = buf;
@@ -692,8 +713,41 @@ static int ScanRegion(HANDLE h, unsigned char *buf, SIZE_T size, SIZE_T baseAddr
     SIZE_T end = (limit < size) ? limit : size;
     SIZE_T i = 0;
 #if defined(CNWOW_SSE2)
-    // 一次向量扫描同时找 0x06（DB2 行/运行时表）和 0x40（0.75f 描述符），
-    // 替代原来两遍 memchr。SSE2 是 x64 基线，无需运行时检测。
+    if (!byteMode && g_expanPairsValid) {
+        // 两字节 SIMD 预筛：只进入完整前缀出现的块，减少大量伪候选。
+        const __m128i t2a = _mm_set1_epi8((char)g_expanPairs[0][0]);
+        const __m128i t2b = _mm_set1_epi8((char)g_expanPairs[0][1]);
+        const __m128i da = _mm_set1_epi8((char)g_expanPairs[1][0]);
+        const __m128i db = _mm_set1_epi8((char)g_expanPairs[1][1]);
+        for (; i + 16 <= end && i + 17 <= size; i += 16) {
+            __m128i va = _mm_loadu_si128((const __m128i*)(buf + i));
+            __m128i vb = _mm_loadu_si128((const __m128i*)(buf + i + 1));
+            unsigned m2 = (unsigned)_mm_movemask_epi8(
+                _mm_and_si128(_mm_cmpeq_epi8(va, t2a), _mm_cmpeq_epi8(vb, t2b)));
+            unsigned md = (unsigned)_mm_movemask_epi8(
+                _mm_and_si128(_mm_cmpeq_epi8(va, da), _mm_cmpeq_epi8(vb, db)));
+            while (m2 || md) {
+                int b2 = m2 ? Ctz32(m2) : 16;
+                int bd = md ? Ctz32(md) : 16;
+                if (b2 <= bd) {
+                    ProcessTag6(&c, i + (SIZE_T)b2);
+                    m2 &= m2 - 1;
+                } else {
+                    ProcessTag40(&c, i + (SIZE_T)bd, end);
+                    md &= md - 1;
+                }
+            }
+        }
+        for (; i < end; i++) {
+            if (i + 1 >= size) break;
+            if (buf[i] == g_expanPairs[0][0] && buf[i+1] == g_expanPairs[0][1])
+                ProcessTag6(&c, i);
+            if (buf[i] == g_expanPairs[1][0] && buf[i+1] == g_expanPairs[1][1])
+                ProcessTag40(&c, i, end);
+        }
+        return c.patched;
+    }
+    // byteMode：保留单字节预筛，作为 ini 前缀失效时的兜底。
     const __m128i six = _mm_set1_epi8(0x06);
     const __m128i forty = _mm_set1_epi8(0x40);
     for (; i + 16 <= end; i += 16) {
@@ -733,7 +787,7 @@ static int WritableRegion(const MEMORY_BASIC_INFORMATION *m) {
 
 typedef struct { HANDLE h; unsigned char *base; SIZE_T size; SIZE_T scan; int target; int result;
                  int parsedWritten; int parsedVerified; int parsedWriteFailed; int parsedUnread;
-                 SIZE_T t2rec[4]; int t2n; } ScanJob;
+                 int byteMode; SIZE_T t2rec[4]; int t2n; } ScanJob;
 static DWORD WINAPI ScanWorker(LPVOID p) {
     ScanJob *job = (ScanJob*)p;
     job->result = 0;
@@ -754,7 +808,7 @@ static DWORD WINAPI ScanWorker(LPVOID p) {
         if (ReadProcessMemory(job->h, job->base + off, buf, want, &read) && read > 0)
             job->result += ScanRegion(job->h, buf, read, (SIZE_T)(job->base + off), job->target, chunk,
                                       &job->parsedWritten, &job->parsedVerified, &job->parsedWriteFailed,
-                                      &job->parsedUnread, job->t2rec, &job->t2n, 4);
+                                      &job->parsedUnread, job->t2rec, &job->t2n, 4, job->byteMode);
     }
     free(buf);
     return 0;
@@ -790,7 +844,8 @@ static int RunScanJobs(ScanJob *jobs, const int *idx, int count) {
     return total;
 }
 static int PatchPid(DWORD pid, int target, int *outParsedWritten, int *outParsedVerified,
-                    int *outParsedWriteFailed, int *outParsedUnread, SIZE_T *outT2, int *outT2N) {
+                    int *outParsedWriteFailed, int *outParsedUnread, SIZE_T *outT2, int *outT2N,
+                    int byteMode) {
     *outParsedWritten = 0;
     *outParsedVerified = 0;
     *outParsedWriteFailed = 0;
@@ -843,6 +898,7 @@ static int PatchPid(DWORD pid, int target, int *outParsedWritten, int *outParsed
             jobs[nj].scan = scanLen;
             jobs[nj].target = target;
             jobs[nj].result = 0;
+            jobs[nj].byteMode = byteMode;
             if (mbi.Type == MEM_PRIVATE) idxP[nP++] = nj;
             else idxM[nM++] = nj;
             nj++;
@@ -873,7 +929,8 @@ static int PatchPid(DWORD pid, int target, int *outParsedWritten, int *outParsed
 #define T2_SCAN_RADIUS 0x1000000
 typedef struct { DWORD pid; int target; SIZE_T center[4]; int n; ULONGLONG endTick; } T2ScanJob;
 static int ScanWindow(HANDLE h, unsigned char *buf, SIZE_T lo, SIZE_T hi, int target,
-                      int *parsedWritten, int *parsedVerified, int *parsedWriteFailed, int *parsedUnread) {
+                      int *parsedWritten, int *parsedVerified, int *parsedWriteFailed, int *parsedUnread,
+                      int byteMode) {
     int patched = 0;
     unsigned char *addr = (unsigned char*)lo;
     MEMORY_BASIC_INFORMATION mbi;
@@ -889,7 +946,7 @@ static int ScanWindow(HANDLE h, unsigned char *buf, SIZE_T lo, SIZE_T hi, int ta
                 SIZE_T read = 0;
                 if (ReadProcessMemory(h, (BYTE*)off, buf, want, &read) && read > 0)
                     patched += ScanRegion(h, buf, read, off, target, chunk, parsedWritten, parsedVerified,
-                                          parsedWriteFailed, parsedUnread, NULL, NULL, 0);
+                                          parsedWriteFailed, parsedUnread, NULL, NULL, 0, byteMode);
             }
         }
         if (next <= (SIZE_T)addr) break;
@@ -910,7 +967,7 @@ static DWORD WINAPI T2ScanThread(LPVOID p) {
                 for (int c = 0; c < j->n; c++) {
                     SIZE_T lo = j->center[c] > T2_SCAN_RADIUS ? j->center[c] - T2_SCAN_RADIUS : 0;
                     ScanWindow(h, buf, lo, j->center[c] + T2_SCAN_RADIUS, j->target,
-                               &parsed, &parsedVerified, &parsedWriteFailed, &parsedUnread);
+                               &parsed, &parsedVerified, &parsedWriteFailed, &parsedUnread, 0);
                 }
                 if (parsedVerified > 0) {
                     VerifySetLocale(j->pid, 1);
@@ -966,7 +1023,14 @@ static DWORD WINAPI FullScanThread(LPVOID p) {
     SIZE_T t2[4]; int t2n = 0;
     ULONGLONG t0 = GetTickCount64();
     int c = PatchPid(j->pid, j->target, &parsedWritten, &parsedVerified, &parsedWriteFailed,
-                     &parsedUnread, t2, &t2n);
+                     &parsedUnread, t2, &t2n, 0);
+    // 两字节前缀一个候选都没有：可能是客户端格式变了，用单字节预筛重扫一次。
+    if (parsedWritten == 0 && parsedVerified == 0 && parsedWriteFailed == 0 &&
+        parsedUnread == 0 && t2n == 0) {
+        PinLog("scan pair miss pid=%lu, byte fallback", (unsigned long)j->pid);
+        c = PatchPid(j->pid, j->target, &parsedWritten, &parsedVerified, &parsedWriteFailed,
+                     &parsedUnread, t2, &t2n, 1);
+    }
     ULONGLONG dur = GetTickCount64() - t0;
     if (dur >= 500)
         PinLog("scan slow pid=%lu ms=%llu", (unsigned long)j->pid, (unsigned long long)dur);
@@ -1185,6 +1249,7 @@ static void LoadOffsets(void) {
     if (!slash) return;
     wcscpy(slash + 1, L"CN-WoW Patcher.ini");
     if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return;
+    PinLog("ini path=%ls", path);
     static const struct { const wchar_t *sec; ClientOffsets *off; } sections[] = {
         { L"retail",        &g_offRetail },
         { L"forever",       &g_offForever },
@@ -1451,6 +1516,53 @@ static void GetIniPath(wchar_t *path, DWORD cap) {
     wcscpy(slash + 1, L"CN-WoW Patcher.ini");
 }
 
+static BOOL ScanHex(wchar_t c, int *v) {
+    if (c >= L'0' && c <= L'9') { *v = c - L'0'; return TRUE; }
+    if (c >= L'a' && c <= L'f') { *v = c - L'a' + 10; return TRUE; }
+    if (c >= L'A' && c <= L'F') { *v = c - L'A' + 10; return TRUE; }
+    return FALSE;
+}
+// ini [retail] expan_pairs（0x0600, 0x403F 两个 16 位前缀，或 06 00, 40 3F 四个字节）。
+static void LoadExpanPairs(void) {
+    wchar_t ini[1200];
+    GetIniPath(ini, 1200);
+    wchar_t buf[128] = L"";
+    GetPrivateProfileStringW(L"retail", L"expan_pairs", L"", buf, 128, ini);
+    unsigned vals[4];
+    int n = 0;
+    const wchar_t *p = buf;
+    while (*p && n < 4) {
+        int nib = 0;
+        while (*p && !ScanHex(*p, &nib)) p++;
+        if (!*p) break;
+        wchar_t *end = NULL;
+        unsigned long v = wcstoul(p, &end, 16);
+        if (end == p || v > 0xFFFF) break;
+        vals[n++] = (unsigned)v;
+        p = end;
+    }
+    if (n == 2) {
+        g_expanPairs[0][0] = (unsigned char)(vals[0] >> 8);
+        g_expanPairs[0][1] = (unsigned char)(vals[0] & 0xFF);
+        g_expanPairs[1][0] = (unsigned char)(vals[1] >> 8);
+        g_expanPairs[1][1] = (unsigned char)(vals[1] & 0xFF);
+        g_expanPairsValid = TRUE;
+    } else if (n == 4 && vals[0] <= 0xFF && vals[1] <= 0xFF && vals[2] <= 0xFF && vals[3] <= 0xFF) {
+        g_expanPairs[0][0] = (unsigned char)vals[0];
+        g_expanPairs[0][1] = (unsigned char)vals[1];
+        g_expanPairs[1][0] = (unsigned char)vals[2];
+        g_expanPairs[1][1] = (unsigned char)vals[3];
+        g_expanPairsValid = TRUE;
+    } else {
+        g_expanPairsValid = FALSE;
+    }
+    if (g_expanPairsValid)
+        PinLog("expan_pairs t2=%02X%02X desc=%02X%02X",
+               g_expanPairs[0][0], g_expanPairs[0][1], g_expanPairs[1][0], g_expanPairs[1][1]);
+    else
+        PinLog("expan_pairs missing/invalid: %ls (using byte scan)", buf);
+}
+
 static const wchar_t *SectionForKind(ClientKind k) {
     switch (k) {
     case CK_RETAIL: return L"retail";
@@ -1606,13 +1718,13 @@ done:
     fclose(f);
 }
 
-static void SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exePath) {
+static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exePath) {
     const wchar_t *sec = SectionForKind(k);
     const ClientMeta *meta = MetaForKind(k);
-    if (!sec || !meta) return;
+    if (!sec || !meta) return FALSE;
     wchar_t ini[1200];
     GetIniPath(ini, 1200);
-    if (!ini[0]) return;
+    if (!ini[0]) return FALSE;
 
     wchar_t ver[64] = L"?";
     wchar_t sha[80] = L"?";
@@ -1631,7 +1743,7 @@ static void SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
         (unsigned long)o->svc_value_off);
     char block[4096];
     int bl = WideCharToMultiByte(CP_UTF8, 0, blockW, -1, block, sizeof(block), NULL, NULL);
-    if (bl <= 1) return;
+    if (bl <= 1) return FALSE;
     bl--;  // drop NUL
 
     char header[64];
@@ -1674,28 +1786,47 @@ static void SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
         }
     }
 
-    FILE *w = _wfopen(ini, L"wb");
-    if (!w) { free(data); return; }
+    wchar_t tmp[1280];
+    _snwprintf(tmp, 1280, L"%ls.tmp", ini);
+    FILE *w = _wfopen(tmp, L"wb");
+    if (!w) {
+        PinLog("ini save open failed path=%ls", tmp);
+        free(data);
+        return FALSE;
+    }
+    BOOL ok = TRUE;
     if (found != (size_t)-1) {
-        fwrite(data, 1, found, w);
-        fwrite(block, 1, (size_t)bl, w);
-        fwrite(data + blockEnd, 1, len - blockEnd, w);
+        if (fwrite(data, 1, found, w) != found) ok = FALSE;
+        if (ok && fwrite(block, 1, (size_t)bl, w) != (size_t)bl) ok = FALSE;
+        if (ok && fwrite(data + blockEnd, 1, len - blockEnd, w) != len - blockEnd) ok = FALSE;
     } else {
         if (data && len) {
-            fwrite(data, 1, len, w);
-            if (data[len - 1] != '\n') fputc('\n', w);
-            fputc('\n', w);
+            if (fwrite(data, 1, len, w) != len) ok = FALSE;
+            if (ok && data[len - 1] != '\n') fputc('\n', w);
+            if (ok) fputc('\n', w);
         }
-        fwrite(block, 1, (size_t)bl, w);
+        if (ok && fwrite(block, 1, (size_t)bl, w) != (size_t)bl) ok = FALSE;
     }
-    fclose(w);
+    if (fclose(w) != 0) ok = FALSE;
+    if (ok) {
+        if (!MoveFileExW(tmp, ini, MOVEFILE_REPLACE_EXISTING)) {
+            PinLog("ini save replace failed path=%ls", ini);
+            ok = FALSE;
+        }
+    } else {
+        PinLog("ini save write failed path=%ls", tmp);
+    }
+    if (!ok) DeleteFileW(tmp);
     free(data);
+    if (ok) PinLog("ini saved section=%ls", sec);
+    return ok;
 }
 
 // 重扫并写回 ini；成功返回 TRUE。
-static BOOL ScanAndSaveOffsets(HANDLE h, BYTE *base, ClientKind kind, const wchar_t *path, BOOL havePath, ClientOffsets *off) {
+static BOOL ScanAndSaveOffsets(HANDLE h, BYTE *base, ClientKind kind, const wchar_t *path, BOOL havePath, ClientOffsets *off, BOOL *saved) {
     ClientOffsets sc;
     BOOL scanOk = FALSE;
+    if (saved) *saved = FALSE;
     ULONGLONG scanEnd = GetTickCount64() + 5000;
     while (!scanOk && GetTickCount64() < scanEnd) {
         scanOk = ScanWowOffsets(h, base, &sc);
@@ -1705,8 +1836,10 @@ static BOOL ScanAndSaveOffsets(HANDLE h, BYTE *base, ClientKind kind, const wcha
         }
     }
     if (scanOk) {
-        SaveOffsets(kind, &sc, havePath ? path : NULL);
         *off = sc;
+        BOOL sv = SaveOffsets(kind, &sc, havePath ? path : NULL);
+        if (saved) *saved = sv;
+        PinLog("scan result kind=%d saved=%d", (int)kind, (int)sv);
     }
     return scanOk;
 }
@@ -1732,7 +1865,7 @@ static BOOL WriteFast(HANDLE h, PVOID addr, const void *buf, SIZE_T size) {
     return WriteProcessMemory(h, addr, buf, size, &wr);
 }
 
-typedef struct { DWORD pid; DWORD rva; BYTE *base; ULONGLONG endTick; } PinArg;
+typedef struct { DWORD pid; DWORD rva; BYTE *base; ULONGLONG endTick; ULONGLONG fullEndTick; } PinArg;
 
 // 从客户端自己的 WTF/Config.wtf 里读指定 SET 项的值；找到返回 TRUE
 // 按行解析 Config.wtf：只认行首 SET，最后一个同名项生效；最后一项写坏则作废。
@@ -1965,10 +2098,15 @@ static DWORD WINAPI UncensorWriter(LPVOID param) {
         while (g_thrRunning && GetTickCount64() < a->endTick) {
             if (WriteFast(h, a->base + a->rva, &zero, 1)) {
                 fails = 0;
+                if (GetTickCount64() >= a->fullEndTick) {
+                    if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
+                    Sleep(50);
+                }
             } else if (++fails > 64) {
                 break;
             }
-            if ((++iters & 0xFFF) == 0 && WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
+            if ((++iters & 0xFFF) == 0 && GetTickCount64() < a->fullEndTick &&
+                WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
         }
         CloseHandle(h);
     }
@@ -1976,6 +2114,7 @@ static DWORD WINAPI UncensorWriter(LPVOID param) {
     return 0;
 }
 
+static void ShowIniSaveWarn(void);
 // 标记载入界面验证是否适用：只有正式服 + textLocale=zhCN 才适用；
 // 反和谐被跳过时不能把零售 zhCN 的界面验证也标成“不适用”。
 static void VerifyMarkLocale(DWORD pid, ClientKind kind, const wchar_t *path, BOOL havePath, BOOL expired) {
@@ -2021,19 +2160,29 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
         PinLog("scan begin kind=%d pid=%lu", (int)kind, (unsigned long)pid);
         // .text 启动早期是加密的（约 190ms 才解密），刚 pin 上时扫描会失败；
         // 5 秒内重试，直到 .text 解密、注册代码和 svc 对象就绪。
-        BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off);
-        if (scanOk) {
+        BOOL saved = FALSE;
+        BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off, &saved);
+        if (!scanOk) {
+            PinLog("scan failed kind=%d pid=%lu", (int)kind, (unsigned long)pid);
+            LogMsg(L"偏移扫描失败，请确认游戏已到登录界面后重试");
+            VerifyUpdate(pid, (int)kind, 3, 6, 4, 4);
+            VerifyMarkLocale(pid, kind, path, havePath, FALSE);
+            CloseHandle(h);
+            return 0;
+        }
+        if (saved) {
             PinLog("scan saved kind=%d", (int)kind);
             LogMsg(L"已抓取客户端偏移，请正常退出游戏，再次进入即可生效");
             MessageBoxW(NULL, L"已抓取客户端偏移。\n\n请正常退出游戏，再次进入即可生效。", L"CN-WoW Patcher", MB_OK | MB_ICONINFORMATION);
-        } else {
-            PinLog("scan failed kind=%d pid=%lu", (int)kind, (unsigned long)pid);
-            LogMsg(L"偏移扫描失败，请确认游戏已到登录界面后重试");
+            VerifyUpdate(pid, (int)kind, 3, 2, 4, 4);
+            VerifyMarkLocale(pid, kind, path, havePath, FALSE);
+            CloseHandle(h);
+            return 0;
         }
-        VerifyUpdate(pid, (int)kind, 3, scanOk ? 2 : 6, 4, 4);
-        VerifyMarkLocale(pid, kind, path, havePath, FALSE);
-        CloseHandle(h);
-        return 0;
+        // 扫描成功但 ini 写不进去（目录只读/权限不足）：本次直接用新偏移继续
+        PinLog("scan unsaved kind=%d pid=%lu", (int)kind, (unsigned long)pid);
+        LogMsg(L"已抓取客户端偏移，但无法写入 ini；本次直接使用新偏移");
+        ShowIniSaveWarn();
     }
     DWORD rva = off->uncensor_rva;
     // 区域判断：读客户端 WTF 的 portal，非 CN 区域（美服等）天然不和谐，直接跳过
@@ -2068,8 +2217,17 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
         if (!ok) {
             // 客户端更新后偏移失效：自动重扫新版本并写回 ini（自更新开着时会走到）。
             PinLog("rescan begin kind=%d pid=%lu", (int)kind, (unsigned long)pid);
-            BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off);
-            if (scanOk) {
+            BOOL saved = FALSE;
+            BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off, &saved);
+            if (!scanOk) {
+                PinLog("skip unsupported build pid=%lu", (unsigned long)pid);
+                LogMsg(L"pid %lu: 未适配的客户端版本，已跳过反和谐", (unsigned long)pid);
+                VerifyUpdate(pid, (int)kind, 3, 4, 4, 4);
+                VerifyMarkLocale(pid, kind, path, havePath, FALSE);
+                CloseHandle(h);
+                return 0;
+            }
+            if (saved) {
                 PinLog("rescan saved kind=%d (build changed)", (int)kind);
                 LogMsg(L"客户端版本已更新，已重新抓取偏移：请正常退出游戏，再次进入即可生效");
                 MessageBoxW(NULL, L"客户端版本已更新，已重新抓取偏移。\n\n请正常退出游戏，再次进入即可生效。", L"CN-WoW Patcher", MB_OK | MB_ICONINFORMATION);
@@ -2078,12 +2236,10 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
                 CloseHandle(h);
                 return 0;
             }
-            PinLog("skip unsupported build pid=%lu", (unsigned long)pid);
-            LogMsg(L"pid %lu: 未适配的客户端版本，已跳过反和谐", (unsigned long)pid);
-            VerifyUpdate(pid, (int)kind, 3, 4, 4, 4);
-            VerifyMarkLocale(pid, kind, path, havePath, FALSE);
-            CloseHandle(h);
-            return 0;
+            rva = off->uncensor_rva;  // 用刚扫到的偏移继续
+            PinLog("rescan unsaved kind=%d pid=%lu", (int)kind, (unsigned long)pid);
+            LogMsg(L"客户端版本已更新，已抓取新偏移但无法写入 ini；本次直接使用新偏移");
+            ShowIniSaveWarn();
         }
     }
     // 运行时区域参考：该全局在 .data 的 BSS 段，启动早期可能是临时默认值
@@ -2094,14 +2250,14 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
         if (ReadProcessMemory(h, base + off->region_rva, &rv, 4, NULL))
             PinLog("region probe=%lu pid=%lu", (unsigned long)rv, (unsigned long)pid);
     }
-    ULONGLONG pinEnd;
+    ULONGLONG pinEnd, fullEnd;
     {
         ULONGLONG ct = GetProcStartTime(pid);
         FILETIME nowft; GetSystemTimeAsFileTime(&nowft);
         ULONGLONG now = ((ULONGLONG)nowft.dwHighDateTime << 32) | nowft.dwLowDateTime;
         ULONGLONG ageMs = ct ? (now - ct) / 10000 : 0;
         PinLog("pin start pid=%lu rva=0x%lX delta=%lldms", (unsigned long)pid, (unsigned long)rva, ct ? (long long)ageMs : -1LL);
-        // 启动 10 秒后注册已经结束，后续写入没有任何意义，直接放手
+        // 20 秒后注册窗口结束，后续写入没有任何意义，直接放手
         if (ct && ageMs >= PATCH_ACTIVE_MS) {
             PinLog("pin skip age=%lldms pid=%lu", (long long)ageMs, (unsigned long)pid);
             VerifyUpdate(pid, (int)kind, 3, 5, 4, 4);
@@ -2109,7 +2265,11 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
             CloseHandle(h);
             return 0;
         }
-        pinEnd = GetTickCount64() + (ct ? (PATCH_ACTIVE_MS - ageMs) : PATCH_ACTIVE_MS);
+        ULONGLONG tick = GetTickCount64();
+        pinEnd = tick + (ct ? (PATCH_ACTIVE_MS - ageMs) : PATCH_ACTIVE_MS);
+        ULONGLONG fullMs = (!ct || ageMs < PATCH_FULL_MS)
+                               ? (ct ? PATCH_FULL_MS - ageMs : PATCH_FULL_MS) : 0;
+        fullEnd = tick + fullMs;
     }
     // 写前地址守卫：默认值字节和服务对象指针槽必须落在可写 PE 节里。
     // PE 头读不到（-1）时放行，避免启动早期误判触发重扫。
@@ -2120,19 +2280,28 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
     if (uW == 0 || sW == 0) {
         PinLog("guard fail pid=%lu u=0x%lX svc=0x%lX", (unsigned long)pid,
                (unsigned long)off->uncensor_rva, (unsigned long)off->svc_rva);
-        BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off);
-        if (scanOk) {
-            LogMsg(L"已抓取客户端偏移，请正常退出游戏，再次进入即可生效");
-            MessageBoxW(NULL, L"已抓取客户端偏移。\n\n请正常退出游戏，再次进入即可生效。", L"CN-WoW Patcher", MB_OK | MB_ICONINFORMATION);
-            VerifyUpdate(pid, (int)kind, 3, 2, 4, 4);
-        } else {
+        BOOL saved = FALSE;
+        BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off, &saved);
+        if (!scanOk) {
             PinLog("guard rescan failed pid=%lu", (unsigned long)pid);
             LogMsg(L"偏移校验失败，请确认游戏已到登录界面后重试");
             VerifyUpdate(pid, (int)kind, 3, 4, 4, 4);
+            VerifyMarkLocale(pid, kind, path, havePath, FALSE);
+            CloseHandle(h);
+            return 0;
         }
-        VerifyMarkLocale(pid, kind, path, havePath, FALSE);
-        CloseHandle(h);
-        return 0;
+        if (saved) {
+            LogMsg(L"已抓取客户端偏移，请正常退出游戏，再次进入即可生效");
+            MessageBoxW(NULL, L"已抓取客户端偏移。\n\n请正常退出游戏，再次进入即可生效。", L"CN-WoW Patcher", MB_OK | MB_ICONINFORMATION);
+            VerifyUpdate(pid, (int)kind, 3, 2, 4, 4);
+            VerifyMarkLocale(pid, kind, path, havePath, FALSE);
+            CloseHandle(h);
+            return 0;
+        }
+        rva = off->uncensor_rva;  // 用刚扫到的偏移继续
+        PinLog("guard rescan unsaved pid=%lu", (unsigned long)pid);
+        LogMsg(L"偏移校验失败，已抓取新偏移但无法写入 ini；本次直接使用新偏移");
+        ShowIniSaveWarn();
     }
     VerifyUpdate(pid, (int)kind, 1, 0, 0, 0);
     // 载入界面只在正式服 + textLocale=zhCN 时适用；其余客户端标记为不适用。
@@ -2141,6 +2310,7 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
         PinArg *a = (PinArg*)malloc(sizeof(PinArg));
         if (!a) break;
         a->pid = pid; a->rva = rva; a->base = base; a->endTick = pinEnd;
+        a->fullEndTick = fullEnd;
         HANDLE t = CreateThread(NULL, 0, UncensorWriter, a, 0, NULL);
         if (t) CloseHandle(t); else free(a);
     }
@@ -2154,16 +2324,24 @@ static DWORD WINAPI UncensorPinThread(LPVOID param) {
     // 只有 12.x 正式服/无限服使用完整的服务对象视图；经典系只写扫描验证过的
     // 数值三元组，避免把不同布局里的指针写坏（5.5.4 实测崩溃）。
     BOOL fullViews = (kind == CK_RETAIL || kind == CK_FOREVER);
-    // 主线程：启动 10 秒内满速盲写默认值字节（ntdll 直写，另一个写线程
-    // 同时参与）。不压 region，游戏正常上报 CN。观察式实测抢不进 1~2µs
-    // 的存-读窗口，只能写覆盖。
+    // 主线程：前 10 秒满速盲写默认值字节（ntdll 直写，另一个写线程同时
+    // 参与）；后 10 秒降到 50ms 低频补写，覆盖登录阶段可能的重新注册。
+    // 不压 region，游戏正常上报 CN。观察式实测抢不进 1~2µs 的存-读窗口，
+    // 只能写覆盖。
     while (g_thrRunning && GetTickCount64() < pinEnd) {
         if (WriteFast(h, base + rva, &zero, 1)) {
             fails = 0;
             writes++;
-            if ((writes & 0xFF) == 0)
+            ULONGLONG now = GetTickCount64();
+            if (now < fullEnd) {
+                if ((writes & 0xFF) == 0)
+                    SvcNormalize(h, base, off->svc_rva, off->svc_value_off, &zeroStr, fullViews);
+                if ((writes & 0xFFF) == 0 && WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
+            } else {
                 SvcNormalize(h, base, off->svc_rva, off->svc_value_off, &zeroStr, fullViews);
-            if ((writes & 0xFFF) == 0 && WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
+                if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
+                Sleep(50);
+            }
         } else if (++fails > 64) {
             break;  // 目标已退出或不可访问，线程不再空转
         }
@@ -2222,6 +2400,10 @@ static void PrunePinPids(void) {
     LeaveCriticalSection(&g_pinCS);
 }
 
+// ini 保存失败时交给主线程弹右下角通知卡，不阻塞写入窗口。
+static void ShowIniSaveWarn(void) {
+    if (g_hwnd) PostMessageW(g_hwnd, WM_SHOW_INI_WARN, 0, 0);
+}
 static BOOL PinOnce(DWORD pid) {
     // 按 pid + 进程启动时间去重：pid 复用时新进程仍会被重新锁定
     ULONGLONG st = GetProcStartTime(pid);
@@ -2429,6 +2611,20 @@ static LRESULT WINAPI OnCtlColor(HWND hwnd, HDC hdc, HWND child, int) {
 }
 static COLORREF g_bnetColor = COL_GRAY, g_statusColor = COL_GRAY;
 static BOOL g_btnHover = FALSE;
+static int g_slidePos = 0;
+static BOOL g_slideDragging = FALSE;
+static BOOL g_slideAnimating = FALSE;
+static int g_slideAnimFrom = 0;
+static int g_slideGrabDx = 0;
+static ULONGLONG g_slideAnimStart = 0;
+static ULONGLONG g_closeAt = 0;
+static int g_closeShown = 0;
+static BOOL g_closeWait = FALSE;
+static BOOL g_runOk = FALSE;
+static BOOL g_clientSettled = FALSE;
+static HWND g_toast;
+static int g_toastX, g_toastStartY, g_toastTargetY;
+static ULONGLONG g_toastStartTick;
 static void SetDot(HWND dot, COLORREF *store, COLORREF c) {
     if (*store == c) return;
     *store = c;
@@ -2457,7 +2653,7 @@ static const wchar_t *VerifySkipText(int code) {
     return L"未配置";
 }
 // 只显示最新启动的客户端，一行。处理中的短窗口不显示文案，只报最终回读结果。
-static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor) {
+static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor, BOOL *outSettled) {
     PinRec recs[MAX_PROC];
     int nrec = 0;
     DWORD tPid[MAX_PROC];
@@ -2482,6 +2678,7 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor) {
     if (best < 0) {
         wcscpy(out, L"游戏运行中");
         *outColor = COL_GRAY;
+        *outSettled = FALSE;
         return;
     }
     PinRec *r = &recs[best];
@@ -2549,6 +2746,7 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor) {
     else if (ok == applicable) *outColor = COL_GREEN;
     else if (ok > 0 || bad > 0 || skipped > 0) *outColor = COL_ORANGE;
     else *outColor = COL_GRAY;
+    *outSettled = (pending == 0 && bad == 0 && unread == 0);
 }
 static void UpdateUI(void) {
     if (!g_hwnd) return;
@@ -2573,12 +2771,23 @@ static void UpdateUI(void) {
     if (g_gameRunning) {
         wchar_t buf[256];
         COLORREF dot = COL_GRAY;
-        BuildLatestClientStatus(buf, 256, &dot);
+        BOOL settled = FALSE;
+        BuildLatestClientStatus(buf, 256, &dot, &settled);
+        if (settled) g_runOk = TRUE;
+        g_clientSettled = settled;
         SetTextIfChanged(g_lblStatus, buf);
         SetDot(g_dotStatus, &g_statusColor, dot);
     } else {
+        g_clientSettled = FALSE;
         SetTextIfChanged(g_lblStatus, L"等待游戏启动…");
         SetDot(g_dotStatus, &g_statusColor, COL_GRAY);
+    }
+    if (g_closeWait && g_runOk && (!g_gameRunning || g_clientSettled)) {
+        g_closeWait = FALSE;
+        g_closeAt = GetTickCount64() + (ULONGLONG)CLOSE_SECONDS * 1000;
+        g_closeShown = CLOSE_SECONDS;
+        SetTimer(g_hwnd, TIMER_CLOSE, 200, NULL);
+        InvalidateRect(g_btnStart, NULL, FALSE);
     }
 }
 
@@ -2674,6 +2883,37 @@ static void RefreshLog(void) {
 }
 
 static void ShowChaosMenu(HWND h);
+static void SlideHandleRect(HWND h, RECT *handle) {
+    RECT rc;
+    GetClientRect(h, &rc);
+    int left = SLIDE_MARGIN;
+    int span = rc.right - SLIDE_MARGIN - left - SLIDE_HANDLE_W;
+    if (span < 1) span = 1;
+    int x = left + (int)((long long)g_slidePos * span / SLIDE_MAX);
+    handle->left = x;
+    handle->right = x + SLIDE_HANDLE_W;
+    handle->top = (rc.bottom - SLIDE_HANDLE_H) / 2;
+    handle->bottom = handle->top + SLIDE_HANDLE_H;
+}
+static void SlideTick(void) {
+    if (!g_slideAnimating) return;
+    int elapsed = (int)(GetTickCount64() - g_slideAnimStart);
+    if (elapsed >= 220) {
+        g_slidePos = 0;
+        g_slideAnimating = FALSE;
+        KillTimer(g_hwnd, TIMER_SLIDE);
+    } else {
+        double u = 1.0 - (double)elapsed / 220.0;
+        g_slidePos = (int)(g_slideAnimFrom * u * u * u);
+    }
+    if (g_btnStart) InvalidateRect(g_btnStart, NULL, FALSE);
+}
+static COLORREF BlendColor(COLORREF bg, COLORREF fg, double t) {
+    int r = (int)(GetRValue(bg) + (GetRValue(fg) - GetRValue(bg)) * t + 0.5);
+    int g = (int)(GetGValue(bg) + (GetGValue(fg) - GetGValue(bg)) * t + 0.5);
+    int b = (int)(GetBValue(bg) + (GetBValue(fg) - GetBValue(bg)) * t + 0.5);
+    return RGB(r, g, b);
+}
 static LRESULT CALLBACK FwdProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     WNDPROC old = (WNDPROC)GetPropW(h, L"OLDPROC");
     if (h == g_chkChaos && (m == WM_RBUTTONUP || m == WM_CONTEXTMENU)) {
@@ -2681,17 +2921,81 @@ static LRESULT CALLBACK FwdProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     if (h == g_btnStart) {
-        if (m == WM_MOUSEMOVE) {
+        int mx = (short)LOWORD(l), my = (short)HIWORD(l);
+        if (m == WM_LBUTTONDOWN) {
+            RECT handle;
+            SlideHandleRect(h, &handle);
+            InflateRect(&handle, 4, 4);
+            POINT pt = { mx, my };
+            if (PtInRect(&handle, pt)) {
+                if (g_slideAnimating) {
+                    g_slideAnimating = FALSE;
+                    KillTimer(g_hwnd, TIMER_SLIDE);
+                }
+                g_closeAt = 0;
+                g_closeWait = FALSE;
+                KillTimer(g_hwnd, TIMER_CLOSE);
+                SlideHandleRect(h, &handle);
+                g_slideGrabDx = mx - handle.left;
+                g_slideDragging = TRUE;
+                SetCapture(h);
+                return 0;
+            }
+        } else if (m == WM_MOUSEMOVE) {
             if (!g_btnHover) {
                 g_btnHover = TRUE;
                 TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, h, 0 };
                 TrackMouseEvent(&tme);
-                InvalidateRect(h, NULL, TRUE);
+                InvalidateRect(h, NULL, FALSE);
+            }
+            if (g_slideDragging) {
+                RECT rc;
+                GetClientRect(h, &rc);
+                int span = rc.right - 2 * SLIDE_MARGIN - SLIDE_HANDLE_W;
+                if (span < 1) span = 1;
+                int pos = (mx - g_slideGrabDx - SLIDE_MARGIN) * SLIDE_MAX / span;
+                if (pos < 0) pos = 0;
+                if (pos > SLIDE_MAX) pos = SLIDE_MAX;
+                g_slidePos = pos;
+                InvalidateRect(h, NULL, FALSE);
+                return 0;
+            }
+        } else if (m == WM_LBUTTONUP) {
+            if (g_slideDragging) {
+                g_slideDragging = FALSE;
+                if (GetCapture() == h) ReleaseCapture();
+                if (g_slidePos >= SLIDE_EXIT) {
+                    g_slidePos = SLIDE_MAX;
+                    if (g_runOk && (!g_gameRunning || g_clientSettled)) {
+                        g_closeAt = GetTickCount64() + (ULONGLONG)CLOSE_SECONDS * 1000;
+                        g_closeShown = CLOSE_SECONDS;
+                        SetTimer(g_hwnd, TIMER_CLOSE, 200, NULL);
+                    } else {
+                        g_closeWait = TRUE;
+                    }
+                    InvalidateRect(h, NULL, FALSE);
+                    return 0;
+                }
+                g_slideAnimFrom = g_slidePos;
+                g_slideAnimStart = GetTickCount64();
+                g_slideAnimating = TRUE;
+                SetTimer(g_hwnd, TIMER_SLIDE, 15, NULL);
+                return 0;
+            }
+        } else if (m == WM_CAPTURECHANGED) {
+            if (g_slideDragging) {
+                g_slideDragging = FALSE;
+                if (g_slidePos > 0) {
+                    g_slideAnimFrom = g_slidePos;
+                    g_slideAnimStart = GetTickCount64();
+                    g_slideAnimating = TRUE;
+                    SetTimer(g_hwnd, TIMER_SLIDE, 15, NULL);
+                }
             }
         } else if (m == WM_MOUSELEAVE) {
             if (g_btnHover) {
                 g_btnHover = FALSE;
-                InvalidateRect(h, NULL, TRUE);
+                InvalidateRect(h, NULL, FALSE);
             }
         }
     }
@@ -2772,6 +3076,111 @@ static void OpenBattleNet(void) {
         LogMsg(L"已打开战网");
     else
         MessageBoxW(g_hwnd, L"打开战网失败", L"错误", MB_ICONERROR);
+}
+
+// ---- Modern ini-save warning toast (top-level card at the bottom-right) ----
+static void ToastHide(void) {
+    if (!g_toast) return;
+    KillTimer(g_toast, TIMER_TOAST_SLIDE);
+    KillTimer(g_toast, TIMER_TOAST_HIDE);
+    ShowWindow(g_toast, SW_HIDE);
+}
+
+static LRESULT CALLBACK ToastProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(h, &ps);
+        RECT rc; GetClientRect(h, &rc);
+        HDC mem = CreateCompatibleDC(hdc);
+        HBITMAP bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+        HGDIOBJ oldBmp = SelectObject(mem, bmp);
+        HBRUSH bg = CreateSolidBrush(COL_PANEL);
+        FillRect(mem, &rc, bg);
+        DeleteObject(bg);
+        HPEN border = CreatePen(PS_SOLID, 1, RGB(0x33, 0x37, 0x40));
+        HGDIOBJ oldPen = SelectObject(mem, border);
+        HGDIOBJ oldBrush = SelectObject(mem, GetStockObject(NULL_BRUSH));
+        RoundRect(mem, 0, 0, rc.right, rc.bottom, 12, 12);
+        SetBkMode(mem, TRANSPARENT);
+        HBRUSH badge = CreateSolidBrush(COL_ORANGE);
+        SelectObject(mem, badge);
+        SelectObject(mem, GetStockObject(NULL_PEN));
+        Ellipse(mem, 22, 20, 48, 46);
+        SelectObject(mem, g_fontTitle);
+        SetTextColor(mem, COL_BG);
+        RECT ir = { 22, 20, 48, 46 };
+        DrawTextW(mem, L"!", -1, &ir, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SetTextColor(mem, COL_MUTED);
+        RECT xr = { rc.right - 38, 6, rc.right - 10, 34 };
+        DrawTextW(mem, L"×", -1, &xr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SetTextColor(mem, COL_TEXT);
+        RECT tr = { 60, 12, rc.right - 44, 40 };
+        DrawTextW(mem, L"无法保存 ini 配置", -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(mem, g_fontSmall);
+        SetTextColor(mem, COL_MUTED);
+        RECT b1 = { 60, 44, rc.right - 18, 68 };
+        DrawTextW(mem, L"当前位置不可写，请把程序换到可写位置（例如桌面）。", -1, &b1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        RECT b2 = { 60, 70, rc.right - 18, 94 };
+        DrawTextW(mem, L"本次仍会生效，下次启动会重新识别。", -1, &b2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(mem, oldBrush);
+        SelectObject(mem, oldPen);
+        DeleteObject(border);
+        DeleteObject(badge);
+        BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, oldBmp);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_LBUTTONUP:
+        ToastHide();
+        return 0;
+    case WM_TIMER:
+        if (w == TIMER_TOAST_SLIDE) {
+            int elapsed = (int)(GetTickCount64() - g_toastStartTick);
+            if (elapsed >= 200) {
+                KillTimer(h, TIMER_TOAST_SLIDE);
+                SetWindowPos(h, NULL, g_toastX, g_toastTargetY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            } else {
+                double u = (double)elapsed / 200.0;
+                int y = g_toastTargetY + (int)((g_toastStartY - g_toastTargetY) * (1.0 - u) * (1.0 - u));
+                SetWindowPos(h, NULL, g_toastX, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            return 0;
+        }
+        if (w == TIMER_TOAST_HIDE) {
+            ToastHide();
+            return 0;
+        }
+        break;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void ShowIniWarnToast(void) {
+    if (!g_toast) {
+        g_toast = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                                  L"CNWoWToast", L"", WS_POPUP,
+                                  0, 0, TOAST_W, TOAST_H, NULL, NULL, GetModuleHandleW(NULL), NULL);
+        if (!g_toast) return;
+        HRGN rgn = CreateRoundRectRgn(0, 0, TOAST_W + 1, TOAST_H + 1, 12, 12);
+        if (rgn) SetWindowRgn(g_toast, rgn, TRUE);
+    }
+    RECT wa;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    g_toastX = wa.right - TOAST_W - 24;
+    g_toastTargetY = wa.bottom - TOAST_H - 24;
+    g_toastStartY = g_toastTargetY + 32;
+    g_toastStartTick = GetTickCount64();
+    SetWindowPos(g_toast, HWND_TOPMOST, g_toastX, g_toastStartY, TOAST_W, TOAST_H,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(g_toast, NULL, FALSE);
+    SetTimer(g_toast, TIMER_TOAST_SLIDE, 15, NULL);
+    SetTimer(g_toast, TIMER_TOAST_HIDE, 15000, NULL);
 }
 
 static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2876,14 +3285,72 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (di->CtlType == ODT_BUTTON && di->CtlID == IDC_START_BTN) {
             HDC hdc = di->hDC;
             RECT r = di->rcItem;
+            int bw = r.right - r.left, bh = r.bottom - r.top;
             BOOL disabled = (di->itemState & ODS_DISABLED) != 0;
             BOOL down = !disabled && (di->itemState & ODS_SELECTED) != 0;
-            HBRUSH br = CreateSolidBrush(disabled ? COL_PANEL : (down ? COL_ACCENT_H : (g_btnHover ? COL_ACCENT_HV : COL_ACCENT)));
-            FillRect(hdc, &r, br);
+            COLORREF bg = disabled ? COL_PANEL : (down ? COL_ACCENT_H : (g_btnHover ? COL_ACCENT_HV : COL_ACCENT));
+
+            HDC mem = CreateCompatibleDC(hdc);
+            HBITMAP bmp = CreateCompatibleBitmap(hdc, bw, bh);
+            HGDIOBJ oldBmp = SelectObject(mem, bmp);
+            HGDIOBJ oldFont = SelectObject(mem, g_fontTitle);
+            SetWindowOrgEx(mem, r.left, r.top, NULL);
+
+            HBRUSH br = CreateSolidBrush(bg);
+            FillRect(mem, &r, br);
             DeleteObject(br);
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, disabled ? COL_MUTED : RGB(255,255,255));
-            DrawTextW(hdc, L"▶  打开战网", -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SetBkMode(mem, TRANSPARENT);
+
+            wchar_t closeLabel[32];
+            int pos = g_slidePos, mid = SLIDE_MAX / 2, shift = 0;
+            const wchar_t *label = L"▶  打开战网";
+            COLORREF txt = RGB(255, 255, 255);
+            if (g_closeAt) {
+                swprintf(closeLabel, 32, L"%d 秒后关闭", g_closeShown);
+                label = closeLabel;
+                txt = COL_GOLD;
+            } else if (g_closeWait) {
+                label = L"游戏成功运行后关闭…";
+                txt = COL_GOLD;
+            } else if (pos >= mid) {
+                label = L"彻底关闭";
+                int k = mid + SLIDE_FADE - pos;
+                if (k <= 0) {
+                    txt = COL_GOLD;
+                } else {
+                    if (k > SLIDE_FADE) k = SLIDE_FADE;
+                    txt = BlendColor(bg, COL_GOLD, 1.0 - (double)k / SLIDE_FADE);
+                    shift = -(k * SLIDE_DRIFT / SLIDE_FADE);
+                }
+            } else {
+                int k = pos - (mid - SLIDE_FADE);
+                if (k > 0) {
+                    if (k > SLIDE_FADE) k = SLIDE_FADE;
+                    txt = BlendColor(bg, RGB(255, 255, 255), 1.0 - (double)k / SLIDE_FADE);
+                    shift = k * SLIDE_DRIFT / SLIDE_FADE;
+                }
+            }
+            if (disabled) txt = COL_MUTED;
+            RECT tr = r;
+            OffsetRect(&tr, shift, 0);
+            SetTextColor(mem, txt);
+            DrawTextW(mem, label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+            RECT handle;
+            SlideHandleRect(di->hwndItem, &handle);
+            HBRUSH handleBr = CreateSolidBrush(BlendColor(bg, RGB(255, 255, 255), 0.62));
+            HGDIOBJ oldBrush = SelectObject(mem, handleBr);
+            HGDIOBJ oldPen = SelectObject(mem, GetStockObject(NULL_PEN));
+            RoundRect(mem, handle.left, handle.top, handle.right, handle.bottom, 8, 8);
+            SelectObject(mem, oldBrush);
+            SelectObject(mem, oldPen);
+
+            BitBlt(hdc, r.left, r.top, bw, bh, mem, r.left, r.top, SRCCOPY);
+            SelectObject(mem, oldFont);
+            SelectObject(mem, oldBmp);
+            DeleteObject(handleBr);
+            DeleteObject(bmp);
+            DeleteDC(mem);
             return TRUE;
         }
         if (di->CtlType == ODT_STATIC && (di->CtlID == IDC_BNET_DOT || di->CtlID == IDC_STATUS_DOT)) {
@@ -2910,11 +3377,42 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CTLCOLORBTN:
         return (LRESULT)OnCtlColor(hwnd, (HDC)wp, (HWND)lp, msg);
     case WM_TIMER:
+        if (wp == TIMER_SLIDE) {
+            SlideTick();
+            return 0;
+        }
+        if (wp == TIMER_CLOSE) {
+            if (!g_closeAt) {
+                KillTimer(g_hwnd, TIMER_CLOSE);
+                return 0;
+            }
+            ULONGLONG now = GetTickCount64();
+            if (now >= g_closeAt) {
+                DestroyWindow(g_hwnd);
+                return 0;
+            }
+            int rem = (int)((g_closeAt - now + 999) / 1000);
+            if (rem != g_closeShown) {
+                g_closeShown = rem;
+                InvalidateRect(g_btnStart, NULL, FALSE);
+            }
+            return 0;
+        }
         UpdateUI();
         return 0;
     case WM_COMMAND:
         if (LOWORD(wp) == IDC_START_BTN) {
-            OpenBattleNet();
+            if (g_closeAt || g_closeWait) {
+                g_closeAt = 0;
+                g_closeWait = FALSE;
+                KillTimer(g_hwnd, TIMER_CLOSE);
+                g_slideAnimFrom = g_slidePos;
+                g_slideAnimStart = GetTickCount64();
+                g_slideAnimating = TRUE;
+                SetTimer(g_hwnd, TIMER_SLIDE, 15, NULL);
+            } else {
+                OpenBattleNet();
+            }
             return 0;
         }
         if (LOWORD(wp) == IDC_CHAOS) {
@@ -2982,6 +3480,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ShowWindow(hwnd, SW_RESTORE);
         SetForegroundWindow(hwnd);
         TrayHide();
+        return 0;
+    case WM_SHOW_INI_WARN:
+        ShowIniWarnToast();
         return 0;
     case WM_CLOSE:
 
@@ -3060,6 +3561,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     }
     srand((unsigned)time(NULL) ^ GetCurrentProcessId());
     LoadOffsets();
+    LoadExpanPairs();
 
     WNDCLASSW wc = {0};
     wc.lpfnWndProc = MainWndProc;
@@ -3075,6 +3577,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     wc2.hCursor = LoadCursorW(NULL, IDC_ARROW);
     wc2.lpszClassName = L"CNWoWPatcherLog";
     RegisterClassW(&wc2);
+
+    WNDCLASSW wc3 = {0};
+    wc3.lpfnWndProc = ToastProc;
+    wc3.hInstance = hInst;
+    wc3.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc3.lpszClassName = L"CNWoWToast";
+    RegisterClassW(&wc3);
 
     HWND hwnd = CreateWindowExW(0, L"CNWoWPatcherMain", L"CN-WoW Patcher   " APP_VER L"   Author: " APP_AUTH,
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,

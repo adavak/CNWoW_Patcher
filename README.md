@@ -14,8 +14,8 @@
 
 ## 原理
 
-- **反和谐**：启动后 10 秒内把 `overrideArchive` 默认值持续写回 0，并把服务对象视图归零；经典系只改验证过的数值字段。不碰 region。
-- **载入界面**：仅正式服 + `textLocale=zhCN`。DB2 `ClientDisplayExpansion` 6 → 11；10 秒内私有堆优先、8 MB 分片队列、SSE2 同时找原始副本和描述符，t2 命中后补扫 1.5 秒。
+- **反和谐**：启动后前 10 秒满速、后 10 秒每 50ms 补写，把 `overrideArchive` 默认值持续写回 0，并把服务对象视图归零；经典系只改验证过的数值字段。不碰 region。
+- **载入界面**：仅正式服 + `textLocale=zhCN`。DB2 `ClientDisplayExpansion` 6 → 11；启动后私有堆优先、8 MB 分片队列、SSE2 同时找原始副本和描述符，t2 命中后补扫 1.5 秒。
 
 ## 偏移配置
 
@@ -29,7 +29,7 @@
 | `sig_rva` | 注册代码 `sete bl`（`0F 94 C3`）签名 |
 | `svc_value_off` | 服务对象默认值字段偏移（默认 `0x120`） |
 
-`version` / `sha256` 注释仅供人工核对；`.build.info` 只在扫描后写注释时读。更新检测靠签名和地址守卫，失败自动重扫。手动扫描：先到登录界面，再运行 `python tools/scan_offsets.py --write`（需 `pefile`）；`region_rva` 仅诊断。
+`version` / `sha256` 注释仅供人工核对；`.build.info` 只在扫描后写注释时读。更新检测靠签名和地址守卫，失败自动重扫。扫描前缀在 `[retail] expan_pairs`，代码不内置默认值；缺失或非法时退回单字节扫描。手动扫描：先到登录界面，再运行 `python tools/scan_offsets.py --write`（需 `pefile`）；`region_rva` 仅诊断。
 
 ## 编译与测试
 
