@@ -43,11 +43,16 @@ jobs:
         run: |
           $exeSha = (Get-FileHash "WoW Harmonizer.exe" -Algorithm SHA256).Hash
           $tag = $env:GITHUB_REF_NAME
+          # Git tags are repo-global, so the harmonizer tag carries a -han
+          # suffix. The suffix is internal: release title and asset use the
+          # plain version.
+          $ver = $tag -replace '-han$',''
           $prev = git describe --tags --abbrev=0 "$tag^" 2>$null
           if (-not $prev) { $prev = git rev-list --max-parents=0 HEAD }
-          $changelog = git log --pretty=format:"- %s" "$prev..$tag"
-          Compress-Archive -Path "WoW Harmonizer.exe","WoW Harmonizer.ini","README.md" -DestinationPath "WoWHarmonizer-$tag.zip"
+          $changelog = git log --pretty=format:"- %s" "$prev..$tag" | Where-Object { $_ -notmatch '^- (ci|Revert|docs):' }
+          Compress-Archive -Path "WoW Harmonizer.exe","WoW Harmonizer.ini","README.md" -DestinationPath "WoWHarmonizer-$ver.zip"
           echo "exe_sha=$exeSha" >> $env:GITHUB_OUTPUT
+          echo "ver=$ver" >> $env:GITHUB_OUTPUT
           echo "changelog<<EOF" >> $env:GITHUB_OUTPUT
           $changelog >> $env:GITHUB_OUTPUT
           echo "EOF" >> $env:GITHUB_OUTPUT
@@ -56,7 +61,7 @@ jobs:
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
-          name: WoW Harmonizer ${{ github.ref_name }}
+          name: WoW Harmonizer ${{ steps.checksums.outputs.ver }}
           body: |
             **WoW Harmonizer.exe**  SHA256: `${{ steps.checksums.outputs.exe_sha }}`
 
