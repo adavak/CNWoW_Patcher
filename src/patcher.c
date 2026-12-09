@@ -15,6 +15,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <time.h>
 
 #ifndef min
@@ -42,7 +43,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.3.0"
+#define APP_VER  L"v1.4.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_BNET_DOT   1001
@@ -56,13 +57,18 @@
 #define WM_TRAYICON  (WM_APP + 1)
 #define WM_APP_LOG   (WM_APP + 3)
 #define WM_SHOW_EXISTING (WM_APP + 4)
-#define WM_SHOW_INI_WARN (WM_APP + 5)
+#define WM_SHOW_TOAST (WM_APP + 5)
+#define IDM_FEEDBACK_GITHUB 2100
+#define IDM_FEEDBACK_LOG    2102
+enum { TOAST_INI_WARN, TOAST_BNET_NOT_FOUND, TOAST_BNET_OPEN_FAILED,
+       TOAST_OFFSETS_CAPTURED, TOAST_CLIENT_UPDATED };
 #define TIMER_TOAST_SLIDE 1
 #define TIMER_TOAST_HIDE  2
 #define TOAST_W 580
-#define TOAST_H 124
+#define TOAST_H 104
 #define TIMER_SLIDE  2
 #define TIMER_CLOSE  3
+#define TIMER_BREATH 4
 #define SLIDE_MAX    1000
 #define SLIDE_EXIT   960
 #define SLIDE_FADE   200
@@ -420,7 +426,7 @@ static BYTE *FindWowModuleBase(DWORD pid) {
 }
 
 // Keep only the last 20 runs in the log (each run starts with "session start");
-// a 4 MB cap is a hard backstop. Prevents %TEMP%\wowharmonizer_pin.log from
+// a 4 MB cap is a hard backstop. Prevents %TEMP%\WoW Harmonizer\wowharmonizer_pin.log from
 // growing without bound.
 #define PIN_LOG_MAX_SESSIONS 20
 #define PIN_LOG_MAX_BYTES (4 * 1024 * 1024)
@@ -479,17 +485,39 @@ static void TrimPinLog(const wchar_t *path) {
 }
 
 static FILE *g_pinLog = NULL;
-static void PinLog(const char *fmt, ...) {
-    if (!g_pinLog) {
-        wchar_t wpath[MAX_PATH];
-        GetTempPathW(MAX_PATH, wpath);
-        wcscat(wpath, L"wowharmonizer_pin.log");
-        TrimPinLog(wpath);
+static wchar_t g_pinLogPath[MAX_PATH];
+static wchar_t g_pinLogDir[MAX_PATH];
+static void PinLogInit(void) {
+    wchar_t tmp[MAX_PATH] = L"";
+    if (GetTempPathW(MAX_PATH, tmp)) {
+        wchar_t dir[MAX_PATH] = L"";
+        _snwprintf(dir, MAX_PATH, L"%lsWoW Harmonizer", tmp);
+        CreateDirectoryW(dir, NULL);
+        wcscat(dir, L"\\");
+        wcscpy(g_pinLogDir, dir);
+        wcscpy(g_pinLogPath, dir);
+        wcscat(g_pinLogPath, L"wowharmonizer_pin.log");
+        TrimPinLog(g_pinLogPath);
         char path[MAX_PATH * 4];
-        WideCharToMultiByte(CP_ACP, 0, wpath, -1, path, sizeof(path), NULL, NULL);
-        g_pinLog = fopen(path, "a");
-        if (!g_pinLog) return;
+        if (WideCharToMultiByte(CP_ACP, 0, g_pinLogPath, -1, path, sizeof(path), NULL, NULL))
+            g_pinLog = fopen(path, "a");
     }
+    if (!g_pinLog) {
+        wchar_t tmp2[MAX_PATH] = L"";
+        if (GetTempPathW(MAX_PATH, tmp2)) {
+            wcscpy(g_pinLogDir, tmp2);
+            wcscpy(g_pinLogPath, tmp2);
+            wcscat(g_pinLogPath, L"wowharmonizer_pin.log");
+            TrimPinLog(g_pinLogPath);
+            char path[MAX_PATH * 4];
+            if (WideCharToMultiByte(CP_ACP, 0, g_pinLogPath, -1, path, sizeof(path), NULL, NULL))
+                g_pinLog = fopen(path, "a");
+        }
+    }
+}
+static void PinLog(const char *fmt, ...) {
+    if (!g_pinLog) PinLogInit();
+    if (!g_pinLog) return;
     SYSTEMTIME st; GetLocalTime(&st);
     fprintf(g_pinLog, "%02d:%02d:%02d.%03d ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
     va_list ap; va_start(ap, fmt); vfprintf(g_pinLog, fmt, ap); va_end(ap);
@@ -1286,9 +1314,11 @@ static DWORD WINAPI HarmonizeWriter(LPVOID param) {
 
 // Show the warning from the UI thread as a bottom-right notification card,
 // so the write window is not blocked.
+static void PostToast(int id);
 static void ShowIniSaveWarn(void) {
-    if (g_hwnd) PostMessageW(g_hwnd, WM_SHOW_INI_WARN, 0, 0);
+    PostToast(TOAST_INI_WARN);
 }
+static void ShowFeedbackMenu(HWND h);
 static DWORD WINAPI HarmonizePinThread(LPVOID param) {
     DWORD pid = (DWORD)(ULONG_PTR)param;
     BYTE *base = NULL;
@@ -1331,7 +1361,7 @@ static DWORD WINAPI HarmonizePinThread(LPVOID param) {
         if (saved) {
             PinLog("scan saved kind=%d", (int)kind);
             LogMsg(L"Client offsets captured. Please exit the game normally and start it again.");
-            MessageBoxW(NULL, L"Client offsets captured.\n\nPlease exit the game normally and start it again.", L"WoW Harmonizer", MB_OK | MB_ICONINFORMATION);
+            PostToast(TOAST_OFFSETS_CAPTURED);
             VerifyUpdate(pid, (int)kind, 2, 2, 4, 4);
             CloseHandle(h);
             return 0;
@@ -1375,7 +1405,7 @@ static DWORD WINAPI HarmonizePinThread(LPVOID param) {
             if (saved) {
                 PinLog("rescan saved kind=%d (build changed)", (int)kind);
                 LogMsg(L"Client updated; offsets re-captured. Please exit the game normally and start it again.");
-                MessageBoxW(NULL, L"Client updated; offsets re-captured.\n\nPlease exit the game normally and start it again.", L"WoW Harmonizer", MB_OK | MB_ICONINFORMATION);
+                PostToast(TOAST_CLIENT_UPDATED);
                 VerifyUpdate(pid, (int)kind, 2, 2, 4, 4);
                 CloseHandle(h);
                 return 0;
@@ -1433,7 +1463,7 @@ static DWORD WINAPI HarmonizePinThread(LPVOID param) {
         }
         if (saved) {
             LogMsg(L"Client offsets captured. Please exit the game normally and start it again.");
-            MessageBoxW(NULL, L"Client offsets captured.\n\nPlease exit the game normally and start it again.", L"WoW Harmonizer", MB_OK | MB_ICONINFORMATION);
+            PostToast(TOAST_OFFSETS_CAPTURED);
             VerifyUpdate(pid, (int)kind, 2, 2, 4, 4);
             CloseHandle(h);
             return 0;
@@ -1619,6 +1649,11 @@ static BOOL g_clientSettled = FALSE;
 static HWND g_toast;
 static int g_toastX, g_toastStartY, g_toastTargetY;
 static ULONGLONG g_toastStartTick;
+static const wchar_t *g_toastTitle = L"";
+static const wchar_t *g_toastBody = L"";
+static ULONGLONG g_breathStart = 0;
+static BOOL g_hintShown = FALSE;
+static BOOL g_hintWarn = FALSE;
 static void SetDot(HWND dot, COLORREF *store, COLORREF c) {
     if (*store == c) return;
     *store = c;
@@ -1709,9 +1744,11 @@ static void UpdateUI(void) {
     SetTextIfChanged(g_lblBnet, bnetCached ? L"Battle.net: running" : L"Battle.net: not running");
     SetDot(g_dotBnet, &g_bnetColor, bnetCached ? COL_GREEN : COL_GRAY);
     if (bnetCached) {
-        SetTextIfChanged(g_lblHint, L"Tip: close and relaunch the game if it did not apply");
+        g_hintWarn = FALSE;
+        SetTextIfChanged(g_lblHint, L"Problems? Right-click here.");
         g_hintColor = COL_GOLD;
     } else {
+        g_hintWarn = TRUE;
         SetTextIfChanged(g_lblHint, L"⚠ Battle.net is not running");
         g_hintColor = COL_ORANGE;
     }
@@ -1798,13 +1835,26 @@ static wchar_t *BuildLogText(void) {
     LeaveCriticalSection(&g_logCS);
     return all;
 }
-// Dark title bar (Win10 1809+ DWMWA_USE_IMMERSIVE_DARK_MODE).
+// Dark title bar + rounded corners (Win10 1809+).
+static void EnableDarkMode(void) {
+    HMODULE ux = LoadLibraryW(L"uxtheme.dll");
+    if (!ux) return;
+    typedef int (WINAPI *SPAM)(int);
+    SPAM sp = (SPAM)(void*)GetProcAddress(ux, MAKEINTRESOURCEA(135));
+    if (sp) sp(2);  // ForceDark
+}
 static void SetDarkTitle(HWND hwnd) {
     HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
     if (!dwm) return;
     HRESULT (WINAPI *dwa)(HWND, DWORD, const void*, DWORD) =
         (HRESULT(WINAPI*)(HWND,DWORD,const void*,DWORD))(void*)GetProcAddress(dwm, "DwmSetWindowAttribute");
-    if (dwa) { int pref = 2; dwa(hwnd, 33, &pref, sizeof(pref)); }
+    if (dwa) {
+        int dark = 1;
+        if (FAILED(dwa(hwnd, 20, &dark, sizeof(dark))))
+            dwa(hwnd, 19, &dark, sizeof(dark));
+        int corner = 2;
+        dwa(hwnd, 33, &corner, sizeof(corner));
+    }
     FreeLibrary(dwm);
 }
 static void OpenLogWindow(void) {
@@ -1819,6 +1869,17 @@ static void OpenLogWindow(void) {
         WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL,
         0, 0, cr.right, cr.bottom, g_hwndLog, NULL, GetModuleHandleW(NULL), NULL);
     SendMessageW(g_logEdit, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
+    {
+        HMODULE ux = GetModuleHandleW(L"uxtheme.dll");
+        if (ux) {
+            typedef BOOL (WINAPI *ADMW)(HWND, BOOL);
+            ADMW ad = (ADMW)(void*)GetProcAddress(ux, MAKEINTRESOURCEA(133));
+            if (ad) ad(g_logEdit, TRUE);
+            typedef HRESULT (WINAPI *SWT)(HWND, LPCWSTR, LPCWSTR);
+            SWT swt = (SWT)(void*)GetProcAddress(ux, "SetWindowTheme");
+            if (swt) swt(g_logEdit, L"DarkMode_Explorer", NULL);
+        }
+    }
 
     RECT r; GetWindowRect(g_hwnd, &r);
     SetWindowPos(g_hwndLog, NULL, r.right + 8, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
@@ -1868,6 +1929,10 @@ static COLORREF BlendColor(COLORREF bg, COLORREF fg, double t) {
 }
 static LRESULT CALLBACK FwdProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     WNDPROC old = (WNDPROC)GetPropW(h, L"OLDPROC");
+    if (h == g_lblHint && (m == WM_RBUTTONUP || m == WM_CONTEXTMENU)) {
+        ShowFeedbackMenu(h);
+        return 0;
+    }
     if (h == g_btnStart) {
         int mx = (short)LOWORD(l), my = (short)HIWORD(l);
         if (m == WM_LBUTTONDOWN) {
@@ -1975,16 +2040,16 @@ static BOOL FindBattleNetPath(wchar_t *out, int cap) {
 static void OpenBattleNet(void) {
     wchar_t bn[1024];
     if (!FindBattleNetPath(bn, 1024)) {
-        MessageBoxW(g_hwnd, L"Battle.net was not found. Please install the Battle.net app first.", L"Error", MB_ICONWARNING);
+        PostToast(TOAST_BNET_NOT_FOUND);
         return;
     }
     if ((INT_PTR)ShellExecuteW(g_hwnd, L"open", bn, NULL, NULL, SW_SHOWNORMAL) > 32)
         LogMsg(L"Opened Battle.net");
     else
-        MessageBoxW(g_hwnd, L"Failed to open Battle.net", L"Error", MB_ICONERROR);
+        PostToast(TOAST_BNET_OPEN_FAILED);
 }
 
-// ---- Modern ini-save warning toast (top-level card at the bottom-right) ----
+// ---- Bottom-right notification card (shared by every prompt) ----
 static void ToastHide(void) {
     if (!g_toast) return;
     KillTimer(g_toast, TIMER_TOAST_SLIDE);
@@ -2023,16 +2088,12 @@ static LRESULT CALLBACK ToastProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         RECT xr = { rc.right - 38, 6, rc.right - 10, 34 };
         DrawTextW(mem, L"×", -1, &xr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SetTextColor(mem, COL_TEXT);
-        RECT tr = { 60, 10, rc.right - 44, 38 };
-        DrawTextW(mem, L"Cannot save ini settings", -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        RECT tr = { 60, 12, rc.right - 44, 40 };
+        DrawTextW(mem, g_toastTitle, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         SelectObject(mem, g_fontSmall);
         SetTextColor(mem, COL_MUTED);
-        RECT b1 = { 60, 42, rc.right - 18, 64 };
-        DrawTextW(mem, L"Current location is not writable.", -1, &b1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        RECT b2 = { 60, 64, rc.right - 18, 86 };
-        DrawTextW(mem, L"Move the program to a writable folder, e.g. Desktop.", -1, &b2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        RECT b3 = { 60, 86, rc.right - 18, 108 };
-        DrawTextW(mem, L"Works this session; next launch detects again.", -1, &b3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        RECT br = { 60, 44, rc.right - 18, 96 };
+        DrawTextW(mem, g_toastBody, -1, &br, DT_LEFT | DT_TOP | DT_WORDBREAK);
         SelectObject(mem, oldBrush);
         SelectObject(mem, oldPen);
         DeleteObject(border);
@@ -2069,7 +2130,29 @@ static LRESULT CALLBACK ToastProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
-static void ShowIniWarnToast(void) {
+static void ShowToastId(int id) {
+    switch (id) {
+    case TOAST_INI_WARN:
+        g_toastTitle = L"Cannot save ini settings";
+        g_toastBody = L"Not writable here. Move the program to a writable folder, e.g. Desktop. Works this session; next launch rescans.";
+        break;
+    case TOAST_BNET_NOT_FOUND:
+        g_toastTitle = L"Battle.net not found";
+        g_toastBody = L"Please install the Battle.net app and update it to the latest version.";
+        break;
+    case TOAST_BNET_OPEN_FAILED:
+        g_toastTitle = L"Failed to open Battle.net";
+        g_toastBody = L"Please start Battle.net manually from the Start menu.";
+        break;
+    case TOAST_OFFSETS_CAPTURED:
+        g_toastTitle = L"Client offsets captured";
+        g_toastBody = L"Please exit the game normally and start it again.";
+        break;
+    case TOAST_CLIENT_UPDATED:
+        g_toastTitle = L"Client updated";
+        g_toastBody = L"Offsets re-captured. Please exit the game normally and start it again.";
+        break;
+    }
     if (!g_toast) {
         g_toast = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                                   L"WoWHarmonizerToast", L"", WS_POPUP,
@@ -2091,6 +2174,34 @@ static void ShowIniWarnToast(void) {
     SetTimer(g_toast, TIMER_TOAST_HIDE, 15000, NULL);
 }
 
+static void PostToast(int id) {
+    if (g_hwnd) PostMessageW(g_hwnd, WM_SHOW_TOAST, (WPARAM)id, 0);
+}
+
+static void ShowFeedbackMenu(HWND h) {
+    (void)h;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, IDM_FEEDBACK_GITHUB, L"New GitHub Issue");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, IDM_FEEDBACK_LOG, L"Open log folder");
+    POINT pt;
+    GetCursorPos(&pt);
+    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hwnd, NULL);
+    DestroyMenu(menu);
+    if (cmd == IDM_FEEDBACK_GITHUB) {
+        ShellExecuteW(g_hwnd, L"open", L"https://github.com/adavak/CNWoW_Patcher/issues/new", NULL, NULL, SW_SHOWNORMAL);
+    } else if (cmd == IDM_FEEDBACK_LOG) {
+        if (g_pinLogDir[0]) {
+            ShellExecuteW(g_hwnd, L"open", g_pinLogDir, NULL, NULL, SW_SHOWNORMAL);
+        } else {
+            wchar_t dir[MAX_PATH] = L"";
+            DWORD n = GetTempPathW(MAX_PATH, dir);
+            if (n) ShellExecuteW(g_hwnd, L"open", dir, NULL, NULL, SW_SHOWNORMAL);
+        }
+    }
+}
+
 static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
@@ -2105,6 +2216,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RECT cr;
         GetClientRect(hwnd, &cr);
         int W = cr.right;
+        int bx = (W - 600) / 2;
+        if (bx < 10) bx = 10;
 
 
         CreateWindowExW(0, L"STATIC", L"Start the game from Battle.net; keep this tool running in the background",
@@ -2114,14 +2227,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 
         g_dotBnet = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
-            30, 75, 18, 18, hwnd, (HMENU)IDC_BNET_DOT, NULL, NULL);
+            bx, 75, 18, 18, hwnd, (HMENU)IDC_BNET_DOT, NULL, NULL);
         g_lblBnet = CreateWindowExW(0, L"STATIC", L"Battle.net: checking…", WS_CHILD | WS_VISIBLE,
-            60, 69, 300, 30, hwnd, (HMENU)IDC_BNET_LBL, NULL, NULL);
+            bx + 30, 69, 300, 30, hwnd, (HMENU)IDC_BNET_LBL, NULL, NULL);
         SendMessageW(g_lblBnet, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
 
 
-        int bx = (W - 600) / 2;
-        if (bx < 10) bx = 10;
         g_btnStart = CreateWindowExW(0, L"BUTTON", L"▶  Open Battle.net",
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, bx, 114, 600, 69, hwnd, (HMENU)IDC_START_BTN, NULL, NULL);
         SendMessageW(g_btnStart, WM_SETFONT, (WPARAM)g_fontTitle, TRUE);
@@ -2129,17 +2240,18 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 
         g_dotStatus = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
-            30, 207, 18, 18, hwnd, (HMENU)IDC_STATUS_DOT, NULL, NULL);
+            bx, 207, 18, 18, hwnd, (HMENU)IDC_STATUS_DOT, NULL, NULL);
         g_lblStatus = CreateWindowExW(0, L"STATIC", L"Waiting for the game…", WS_CHILD | WS_VISIBLE,
-            60, 201, 600, 30, hwnd, (HMENU)IDC_STATUS_LBL, NULL, NULL);
+            bx + 30, 201, 600, 30, hwnd, (HMENU)IDC_STATUS_LBL, NULL, NULL);
         SendMessageW(g_lblStatus, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
 
         Subclass(g_btnStart);
 
 
-        g_lblHint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
-            30, 296, W - 184 - 40, 26, hwnd, (HMENU)IDC_HINT_LBL, NULL, NULL);
+        g_lblHint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_CENTERIMAGE | SS_NOTIFY,
+            bx, 292, 600, 33, hwnd, (HMENU)IDC_HINT_LBL, NULL, NULL);
         SendMessageW(g_lblHint, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        Subclass(g_lblHint);
 
 
         memset(&g_nid, 0, sizeof(g_nid));
@@ -2149,7 +2261,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         g_nid.uCallbackMessage = WM_TRAYICON;
         g_nid.hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
-        wcscpy(g_nid.szTip, L"WoW Harmonizer   " APP_VER L"   Author: " APP_AUTH);
+        wcscpy(g_nid.szTip, L"WoW Harmonizer " APP_VER);
 
         {
             HICON hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
@@ -2159,6 +2271,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         InitializeCriticalSection(&g_logCS);
         InitializeCriticalSection(&g_pinCS);
         CreateThread(NULL, 0, HarmonizeWatchThread, NULL, 0, NULL);
+        g_breathStart = GetTickCount64();
+        SetTimer(hwnd, TIMER_BREATH, 50, NULL);
         SetTimer(hwnd, 1, 1000, NULL);
         return 0;
     }
@@ -2225,19 +2339,31 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetTextColor(mem, txt);
             DrawTextW(mem, label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-            RECT handle;
-            SlideHandleRect(di->hwndItem, &handle);
-            HBRUSH handleBr = CreateSolidBrush(BlendColor(bg, RGB(255, 255, 255), 0.62));
-            HGDIOBJ oldBrush = SelectObject(mem, handleBr);
-            HGDIOBJ oldPen = SelectObject(mem, GetStockObject(NULL_PEN));
-            RoundRect(mem, handle.left, handle.top, handle.right, handle.bottom, 8, 8);
-            SelectObject(mem, oldBrush);
-            SelectObject(mem, oldPen);
+            double breath = 1.0;
+            if (g_slidePos == 0 && !g_slideDragging && !g_closeWait && !g_closeAt && !g_btnHover) {
+                ULONGLONG cyc = (GetTickCount64() - g_breathStart) % 10000;
+                if (cyc < 8000) breath = 0.0;
+                else {
+                    double t = (double)(cyc - 8000) / 2000.0;
+                    breath = sin(t * 3.14159265358979323846);
+                }
+            }
+            if (breath > 0.001) {
+                RECT handle;
+                SlideHandleRect(di->hwndItem, &handle);
+                COLORREF base = BlendColor(bg, RGB(255, 255, 255), 0.62);
+                HBRUSH handleBr = CreateSolidBrush(BlendColor(bg, base, breath));
+                HGDIOBJ oldBrush = SelectObject(mem, handleBr);
+                HGDIOBJ oldPen = SelectObject(mem, GetStockObject(NULL_PEN));
+                RoundRect(mem, handle.left, handle.top, handle.right, handle.bottom, 8, 8);
+                SelectObject(mem, oldBrush);
+                SelectObject(mem, oldPen);
+                DeleteObject(handleBr);
+            }
 
             BitBlt(hdc, r.left, r.top, bw, bh, mem, r.left, r.top, SRCCOPY);
             SelectObject(mem, oldFont);
             SelectObject(mem, oldBmp);
-            DeleteObject(handleBr);
             DeleteObject(bmp);
             DeleteDC(mem);
             return TRUE;
@@ -2285,6 +2411,25 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_closeShown = rem;
                 InvalidateRect(g_btnStart, NULL, FALSE);
             }
+            return 0;
+        }
+        if (wp == TIMER_BREATH) {
+            if (g_lblHint) {
+                POINT pt;
+                RECT cr;
+                GetCursorPos(&pt);
+                ScreenToClient(g_hwnd, &pt);
+                GetClientRect(g_hwnd, &cr);
+                BOOL over = PtInRect(&cr, pt);
+                BOOL show = g_hintWarn || over;
+                if (show != g_hintShown) {
+                    g_hintShown = show;
+                    ShowWindow(g_lblHint, show ? SW_SHOW : SW_HIDE);
+                }
+            }
+            if (g_btnStart && g_slidePos == 0 && !g_slideDragging &&
+                !g_closeWait && !g_closeAt && !g_btnHover)
+                InvalidateRect(g_btnStart, NULL, FALSE);
             return 0;
         }
         UpdateUI();
@@ -2360,8 +2505,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetForegroundWindow(hwnd);
         TrayHide();
         return 0;
-    case WM_SHOW_INI_WARN:
-        ShowIniWarnToast();
+    case WM_SHOW_TOAST:
+        ShowToastId((int)wp);
         return 0;
     case WM_CLOSE:
 
@@ -2438,6 +2583,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         BOOL (WINAPI *sda)(void*) = (BOOL(WINAPI*)(void*))(void*)GetProcAddress(u32, "SetProcessDpiAwarenessContext");
         if (sda) sda((void*)-4);
     }
+    EnableDarkMode();
     srand((unsigned)time(NULL) ^ GetCurrentProcessId());
     LoadOffsets();
 
@@ -2463,7 +2609,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     wc3.lpszClassName = L"WoWHarmonizerToast";
     RegisterClassW(&wc3);
 
-    HWND hwnd = CreateWindowExW(0, L"WoWHarmonizerMain", L"WoW Harmonizer   " APP_VER L"   Author: " APP_AUTH,
+    HWND hwnd = CreateWindowExW(0, L"WoWHarmonizerMain", L"WoW Harmonizer - Adavak " APP_VER,
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 720, 400, NULL, NULL, hInst, NULL);
     if (!hwnd) return 0;

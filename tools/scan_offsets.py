@@ -314,7 +314,7 @@ def write_ini(path, section, values, version, sha):
         eol = "\r\n" if line.endswith("\r\n") else "\n"
         m = re.match(r"^\[(.+?)\]$", s)
         if m:
-            # 旧 ini 没有 svc_value_off 行时，在节末尾补上
+            # append svc_value_off at the end of the section if an old ini lacks it
             if cur == section and not seen_svc:
                 out.append(f"svc_value_off = {keys['svc_value_off'] % values['svc_value_off']}{eol_default}")
                 seen_svc = True
