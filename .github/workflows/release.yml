@@ -12,10 +12,16 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - name: Checkout
+      - name: Checkout patcher
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Checkout harmonizer
+        uses: actions/checkout@v4
+        with:
+          ref: harmonize
+          path: harmonizer
 
       - name: Setup w64devkit
         shell: pwsh
@@ -24,44 +30,80 @@ jobs:
           .\w64devkit.exe -y -oC:\w64devkit
           echo "C:\w64devkit\w64devkit\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8
 
-      - name: Build
+      - name: Build patcher
         shell: pwsh
         run: |
           windres -c 65001 src/resource.rc -O coff -o resource.o
           gcc -O2 -s -municode -finput-charset=UTF-8 -o "CN-WoW Patcher.exe" src/patcher.c resource.o -luser32 -lkernel32 -ladvapi32 -lshell32 -lcomctl32 -lole32 -loleaut32 -lwbemuuid -lbcrypt -lversion -mwindows
           Get-Item "CN-WoW Patcher.exe" | Select-Object Length
 
-      - name: Self-test
+      - name: Build harmonizer
+        shell: pwsh
+        run: |
+          Push-Location harmonizer
+          windres -c 65001 src/resource.rc -O coff -o resource.o
+          gcc -O2 -s -municode -finput-charset=UTF-8 -o "WoW Harmonizer.exe" src/patcher.c resource.o -luser32 -lkernel32 -ladvapi32 -lshell32 -lcomctl32 -lole32 -loleaut32 -lwbemuuid -lbcrypt -lversion -mwindows
+          Get-Item "WoW Harmonizer.exe" | Select-Object Length
+          Pop-Location
+
+      - name: Self-test patcher
         shell: pwsh
         run: |
           gcc -O2 -mconsole -finput-charset=UTF-8 -o selftest.exe tests/selftest.c -luser32 -lgdi32 -lkernel32 -ladvapi32 -lshell32 -lcomctl32 -lole32 -loleaut32 -lwbemuuid -lbcrypt -lversion
           .\selftest.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Self-test harmonizer
+        shell: pwsh
+        run: |
+          Push-Location harmonizer
+          gcc -O2 -mconsole -finput-charset=UTF-8 -o selftest.exe tests/selftest.c -luser32 -lgdi32 -lkernel32 -ladvapi32 -lshell32 -lcomctl32 -lole32 -loleaut32 -lwbemuuid -lbcrypt -lversion
+          .\selftest.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+
       - name: Checksums
         shell: pwsh
         run: |
           $exeSha = (Get-FileHash "CN-WoW Patcher.exe" -Algorithm SHA256).Hash
+          $hanSha = (Get-FileHash "harmonizer/WoW Harmonizer.exe" -Algorithm SHA256).Hash
           $tag = $env:GITHUB_REF_NAME
           $prev = git describe --tags --abbrev=0 "$tag^" 2>$null
           if (-not $prev) { $prev = git rev-list --max-parents=0 HEAD }
           $changelog = git log --pretty=format:"- %s" "$prev..$tag"
+          # Harmonizer: one squashed release commit per version on the harmonize
+          # branch, so the release note is that commit's subject.
+          $hanLog = git -C harmonizer log -1 --pretty=format:"- %s"
           Compress-Archive -Path "CN-WoW Patcher.exe","CN-WoW Patcher.ini","README.md" -DestinationPath "CNWoW_Patcher-$tag.zip"
+          Push-Location harmonizer
+          Compress-Archive -Path "WoW Harmonizer.exe","WoW Harmonizer.ini","README.md" -DestinationPath "..\WoWHarmonizer-$tag.zip"
+          Pop-Location
           echo "exe_sha=$exeSha" >> $env:GITHUB_OUTPUT
+          echo "han_sha=$hanSha" >> $env:GITHUB_OUTPUT
           echo "changelog<<EOF" >> $env:GITHUB_OUTPUT
           $changelog >> $env:GITHUB_OUTPUT
+          echo "EOF" >> $env:GITHUB_OUTPUT
+          echo "hanlog<<EOF" >> $env:GITHUB_OUTPUT
+          $hanLog >> $env:GITHUB_OUTPUT
           echo "EOF" >> $env:GITHUB_OUTPUT
         id: checksums
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
-          name: CN-WoW Patcher ${{ github.ref_name }}
+          name: CN-WoW Patcher + WoW Harmonizer ${{ github.ref_name }}
           body: |
             **CN-WoW Patcher.exe**  SHA256: `${{ steps.checksums.outputs.exe_sha }}`
 
-            ## 更新
+            ## Patcher 更新
             ${{ steps.checksums.outputs.changelog }}
+
+            **WoW Harmonizer.exe**  SHA256: `${{ steps.checksums.outputs.han_sha }}`
+
+            ## Harmonizer changes
+            ${{ steps.checksums.outputs.hanlog }}
+          overwrite_files: true
           generate_release_notes: true
           files: |
             CNWoW_Patcher-*.zip
+            WoWHarmonizer-*.zip
