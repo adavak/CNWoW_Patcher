@@ -10,7 +10,7 @@
 - 游戏若以管理员权限运行（战网或启动器提权启动），本工具也需「以管理员身份运行」，否则无法写入游戏内存。
 - 游戏可多开；CN-WoW Patcher 只能运行一个，重复启动会把已有窗口叫到前面。
 - 反和谐只处理 `portal=CN`；写前校验签名和可写节，失败自动重扫。
-- 状态栏显示最新启动客户端的回读结果（界面 / 默认值 / CVar），日志在 `%TEMP%\CN-WoW Patcher\cnwow_pin.log`。
+- 状态栏显示最新启动客户端的回读结果（界面 / 默认值 / CVar），日志在 `%LOCALAPPDATA%\CN-WoW Patcher\cnwow_pin.log`。
 - macOS 移植：[vecelli12/CNWoW-Patcher-Mac](https://github.com/vecelli12/CNWoW-Patcher-Mac)。
 
 ## 原理
@@ -20,7 +20,9 @@
 
 ## 偏移配置
 
-`CN-WoW Patcher.ini` 与 exe 同目录，按客户端分段：
+发版时 `CN-WoW Patcher.ini` 会编译进 exe 作为内置默认值；运行时自动扫描到的新偏移写到 `%LOCALAPPDATA%\CN-WoW Patcher\CN-WoW Patcher.ini`，所以程序放在只读目录、中文目录或 Program Files 下都能自动更新偏移。
+
+需要手动覆盖时，把 `CN-WoW Patcher.ini` 放在 exe 同目录；它必须比当前 exe 和缓存都新才生效（升级后忘删的旧 ini 会被忽略）。两份文件都按客户端分段：
 
 | 键 | 含义 |
 |---|---|
@@ -30,7 +32,7 @@
 | `sig_rva` | 注册代码 `sete bl`（`0F 94 C3`）签名 |
 | `svc_value_off` | 服务对象默认值字段偏移（默认 `0x120`） |
 
-`version` / `sha256` 注释仅供人工核对；`.build.info` 只在扫描后写注释时读。更新检测靠签名和地址守卫，失败自动重扫。扫描前缀在 `[retail] expan_pairs`，代码不内置默认值；缺失或非法时退回单字节扫描。手动扫描：先到登录界面，再运行 `python tools/scan_offsets.py --write`（需 `pefile`）；`region_rva` 仅诊断。
+`version` / `sha256` 注释仅供人工核对；`.build.info` 只在扫描后写注释时读。更新检测靠签名和地址守卫，失败自动重扫。扫描前缀在 `[retail] expan_pairs`。手动扫描：先到登录界面，再运行 `python tools/scan_offsets.py --write`（需 `pefile`）；`region_rva` 仅诊断。
 
 ## 编译与测试
 
