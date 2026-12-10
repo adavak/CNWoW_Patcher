@@ -10,7 +10,7 @@ Run `WoW Harmonizer.exe` in the background; start the game from Battle.net.
 - If the game runs elevated (launched as administrator through Battle.net or a launcher), run WoW Harmonizer as administrator too; otherwise it cannot write to the game process.
 - Multiple game clients can run at once; only one WoW Harmonizer, relaunching brings the existing window forward.
 - Signature and writable-section checks before writing; failures rescan the offsets.
-- Status line shows the newest client's read-back result; log: `%TEMP%\WoW Harmonizer\wowharmonizer_pin.log`.
+- Status line shows the newest client's read-back result; log: `%LOCALAPPDATA%\WoW Harmonizer\wowharmonizer_pin.log`.
 
 ## How it works
 
@@ -19,7 +19,9 @@ Run `WoW Harmonizer.exe` in the background; start the game from Battle.net.
 
 ## Offsets
 
-`WoW Harmonizer.ini` lives next to the exe, split into per-client sections:
+At release time `WoW Harmonizer.ini` is compiled into the exe as the built-in defaults; offsets found by auto-scan are written to `%LOCALAPPDATA%\WoW Harmonizer\WoW Harmonizer.ini`, so the program can live in a read-only, non-ASCII or Program Files folder and still update itself.
+
+To override manually, put `WoW Harmonizer.ini` next to the exe; it is used only when newer than both the current exe and the cache (a leftover ini from a previous install is ignored). Both files use the same per-client sections:
 
 | Key | Meaning |
 |---|---|

@@ -22,6 +22,48 @@ int main(void) {
           "kind: classic era");
     check(KindFromPath(L"C:\\Games\\World of Warcraft\\_forever_\\Wow.exe") == CK_FOREVER,
           "kind: forever");
+    {
+        PinRec r;
+        memset(&r, 0, sizeof(r));
+        DWORD pids[1] = { GetCurrentProcessId() };
+        ULONGLONG st = GetProcStartTime(GetCurrentProcessId());
+        r.pid = GetCurrentProcessId();
+        r.start = st;
+        check(st != 0 && LiveRecMatches(&r, pids, 1), "live rec matches same start");
+        r.start = st + 1;
+        check(!LiveRecMatches(&r, pids, 1), "live rec rejects reused pid");
+    }
+    {
+        ULONGLONG u = 100, e = 200, c = 50;
+        check(!IniUseUserFile(u, e, c), "ini: older than exe is ignored");
+        check(IniUseUserFile(u + 200, e, c), "ini: newer than exe and cache wins");
+        check(!IniUseUserFile(u + 200, e, u + 300), "ini: older than cache is ignored");
+        check(IniUseUserFile(u + 200, 0, 0), "ini: unknown exe time still usable");
+        check(!IniUseUserFile(0, e, 0), "ini: missing user file is ignored");
+    }
+    {
+        static const char fakeIni[] = "[retail]\r\nuncensor_rva = 0x123456\r\n";
+        char vb[64];
+        g_resIni = (const BYTE*)fakeIni;
+        g_resIniSize = (DWORD)(sizeof(fakeIni) - 1);
+        check(ResIniString("retail", "uncensor_rva", vb, sizeof(vb)) && strcmp(vb, "0x123456") == 0,
+              "embedded ini parse");
+        g_resIni = NULL;
+        g_resIniSize = 0;
+    }
+    {
+        ClientOffsets so = { 0x123456, 0x123460, 0x123470, 0x123480, 0x120 };
+        const ClientMeta *meta = MetaForKind(CK_RETAIL);
+        wchar_t tmpIni[512] = L"";
+        DWORD tn = GetTempPathW(512, tmpIni);
+        if (tn && tn < 500) wcscat(tmpIni, L"wowharmonizer_selftest_ini.tmp");
+        DeleteFileW(tmpIni);
+        check(meta && tmpIni[0] && SaveOffsetsTo(tmpIni, L"retail", meta, &so, NULL), "save offsets writes ini");
+        DWORD rv = 0;
+        check(IniTryFile(tmpIni, L"retail", L"uncensor_rva", FALSE, &rv) && rv == 0x123456,
+              "saved ini reads back");
+        DeleteFileW(tmpIni);
+    }
 
     wchar_t dir[MAX_PATH], sub[MAX_PATH], exe[MAX_PATH], ver[64];
     GetTempPathW(MAX_PATH, dir);
