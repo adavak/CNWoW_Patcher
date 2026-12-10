@@ -16,14 +16,16 @@
 CN-WoW Patcher CLI.exe
 ```
 
-- 后台常驻，无参数；数据库缺失或客户端更新后会自动扫描并写回。
+- 后台常驻，无参数；数据库已内置在 exe 里，客户端更新后自动扫描并写回 `%LOCALAPPDATA%\CN-WoW Patcher\CN-WoW Patcher CLI.db`。
 - 要在游戏启动前运行；游戏已超过 20 秒写入窗口时只能读回状态。
 - 游戏/战网以管理员权限运行时，CLI 也必须以管理员身份运行。
 - 默认包含正式服载入界面修复（仅正式服 + `textLocale=zhCN`）。
 
 ### 偏移数据库
 
-`CN-WoW Patcher CLI.db` 与 exe 同目录，格式是 24 字节头 + 192 字节定长记录 + CRC32，小端，零第三方依赖：
+发版时 `CN-WoW Patcher CLI.db` 会编译进 exe 作为内置默认值；运行时自动扫描到的新偏移写到 `%LOCALAPPDATA%\CN-WoW Patcher\CN-WoW Patcher CLI.db`，所以程序放在只读目录、中文目录或 Program Files 下都能自动更新。需要手动覆盖时，把 `CN-WoW Patcher CLI.db` 放在 exe 同目录；它比缓存新时才生效。
+
+数据库格式是 24 字节头 + 192 字节定长记录 + CRC32，小端，零第三方依赖：
 
 ```text
 header: magic[8]="CNWOWDB1", u32 version=1, u32 rec_size=192, u32 count, u32 crc32(records)
@@ -31,7 +33,7 @@ record: name[16], u32 uncensor_rva/svc_rva/region_rva/sig_rva/svc_value_off,
         u16 expan_pairs[2], u16 flags, char version[32], char sha256[64], ...
 ```
 
-`CN-WoW Patcher CLI.db` 直接随仓库提供，发布包原样携带；客户端更新后运行模式会自动扫描并写回新的 db。
+发布包不再携带 db 文件；客户端更新后运行模式会自动扫描并写回新的缓存 db。
 
 ### 编译
 

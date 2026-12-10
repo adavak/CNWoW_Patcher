@@ -1,7 +1,8 @@
 // Keep FILEVERSION and the version strings in sync with APP_VER in src/patcher.c.
+1 RCDATA "CN-WoW Patcher CLI.db"
 1 VERSIONINFO
-FILEVERSION     1,30,1,0
-PRODUCTVERSION  1,30,1,0
+FILEVERSION     1,32,0,0
+PRODUCTVERSION  1,32,0,0
 FILEOS          0x40004L
 FILETYPE        0x1L
 {
@@ -12,12 +13,12 @@ FILETYPE        0x1L
             VALUE "CompanyName", "Adavak\0"
             VALUE "Comments", "作者：Adavak  来源：https://github.com/adavak/CNWoW_Patcher  再分发请保留本人信息和来源。\0"
             VALUE "FileDescription", "CN-WoW Patcher CLI\0"
-            VALUE "FileVersion", "1.30.1.0\0"
+            VALUE "FileVersion", "1.32.0.0\0"
             VALUE "InternalName", "CN-WoW Patcher CLI\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 Adavak\0"
             VALUE "OriginalFilename", "CN-WoW Patcher CLI.exe\0"
             VALUE "ProductName", "CN-WoW Patcher CLI\0"
-            VALUE "ProductVersion", "1.30.1.0\0"
+            VALUE "ProductVersion", "1.32.0.0\0"
         }
     }
     BLOCK "VarFileInfo"

@@ -28,7 +28,7 @@
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #endif
 
-#define APP_VER  L"v1.30.1"
+#define APP_VER  L"v1.32.0"
 #define CFG_NAME L"数据库"
 #define LogMsg(...) ((void)0)
 #define PinLog(...) ((void)0)
@@ -1057,23 +1057,38 @@ static void DbPath(wchar_t *path, DWORD cap) {
     if (!slash) { path[0] = 0; return; }
     wcscpy(slash + 1, L"CN-WoW Patcher CLI.db");
 }
-static BOOL DbRead(const wchar_t *path, DbRecord *recs, int *count) {
+static BOOL DbParse(const BYTE *data, SIZE_T size, DbRecord *recs, int *count) {
     *count = 0;
-    FILE *f = _wfopen(path, L"rb");
-    if (!f) return FALSE;
+    if (!data || size < sizeof(DbHeader)) return FALSE;
     DbHeader h;
-    BOOL ok = fread(&h, sizeof(h), 1, f) == 1 &&
-              memcmp(h.magic, DB_MAGIC, 8) == 0 &&
-              h.version == DB_VERSION && h.recSize == DB_REC_SIZE && h.recCount <= DB_MAX_REC;
+    memcpy(&h, data, sizeof(h));
+    BOOL ok = memcmp(h.magic, DB_MAGIC, 8) == 0 &&
+              h.version == DB_VERSION && h.recSize == DB_REC_SIZE && h.recCount <= DB_MAX_REC &&
+              size >= sizeof(DbHeader) + (SIZE_T)h.recCount * DB_REC_SIZE;
     if (ok && h.recCount) {
-        ok = fread(recs, DB_REC_SIZE, h.recCount, f) == h.recCount &&
-             DbCrc32(recs, (size_t)h.recCount * DB_REC_SIZE) == h.recCrc;
+        memcpy(recs, data + sizeof(DbHeader), (size_t)h.recCount * DB_REC_SIZE);
+        ok = DbCrc32(recs, (size_t)h.recCount * DB_REC_SIZE) == h.recCrc;
     }
-    fclose(f);
     if (!ok) return FALSE;
     for (DWORD i = 0; i < h.recCount; i++) recs[i].name[sizeof(recs[i].name) - 1] = 0;
     *count = (int)h.recCount;
     return TRUE;
+}
+static BOOL DbRead(const wchar_t *path, DbRecord *recs, int *count) {
+    *count = 0;
+    FILE *f = _wfopen(path, L"rb");
+    if (!f) return FALSE;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < (long)sizeof(DbHeader)) { fclose(f); return FALSE; }
+    BYTE *buf = (BYTE*)malloc((size_t)sz);
+    if (!buf) { fclose(f); return FALSE; }
+    size_t got = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    BOOL ok = got == (size_t)sz && DbParse(buf, got, recs, count);
+    free(buf);
+    return ok;
 }
 static BOOL DbWrite(const wchar_t *path, const DbRecord *recs, int count) {
     DbHeader h;
@@ -1107,28 +1122,107 @@ static void DbInitEmpty(DbRecord *recs, int *count) {
     }
     *count = n;
 }
-static void LoadOffsets(void) {
-    wchar_t path[1200];
-    DbPath(path, 1200);
-    if (!path[0]) { PinLog("db path unavailable"); return; }
-    PinLog("db path=%ls", path);
-    DbRecord recs[DB_MAX_REC];
-    int n = 0;
-    if (!DbRead(path, recs, &n)) { PinLog("db missing/invalid: %ls", path); return; }
+static const BYTE *g_resDb = NULL;
+static DWORD g_resDbSize = 0;
+static BOOL g_resDbTried = FALSE;
+static BOOL LoadResDb(void) {
+    if (g_resDb) return TRUE;
+    if (g_resDbTried) return FALSE;
+    g_resDbTried = TRUE;
+    HRSRC r = FindResourceW(NULL, MAKEINTRESOURCEW(1), RT_RCDATA);
+    if (!r) return FALSE;
+    DWORD sz = SizeofResource(NULL, r);
+    HGLOBAL h = LoadResource(NULL, r);
+    if (!h || !sz) return FALSE;
+    const BYTE *p = (const BYTE*)LockResource(h);
+    if (!p) return FALSE;
+    g_resDb = p;
+    g_resDbSize = sz;
+    return TRUE;
+}
+static BOOL DbReadRes(DbRecord *recs, int *count) {
+    *count = 0;
+    return LoadResDb() && DbParse(g_resDb, g_resDbSize, recs, count);
+}
+
+static wchar_t g_dbUserPath[1200];
+static wchar_t g_dbCachePath[1200];
+static wchar_t g_dbActivePath[1200];
+static BOOL g_dbResolved = FALSE;
+static BOOL g_dbActiveIsCache = FALSE;
+static DbRecord g_dbRecs[DB_MAX_REC];
+static int g_dbCount = 0;
+
+static BOOL CliDataDir(wchar_t *dir, DWORD cap) {
+    wchar_t base[MAX_PATH] = L"";
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+    if (!n || n >= MAX_PATH) return FALSE;
+    if (_snwprintf(dir, cap, L"%ls\\CN-WoW Patcher", base) <= 0) return FALSE;
+    CreateDirectoryW(dir, NULL);
+    return TRUE;
+}
+static ULONGLONG DbFileTime(const wchar_t *path) {
+    WIN32_FILE_ATTRIBUTE_DATA fd;
+    if (!path || !path[0] || !GetFileAttributesExW(path, GetFileExInfoStandard, &fd)) return 0;
+    return ((ULONGLONG)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime;
+}
+static void ResolveDbSources(void) {
+    if (g_dbResolved) return;
+    g_dbResolved = TRUE;
+    g_dbUserPath[0] = 0;
+    g_dbCachePath[0] = 0;
+    g_dbActivePath[0] = 0;
+    DbPath(g_dbUserPath, 1200);
+    wchar_t dir[MAX_PATH] = L"";
+    if (CliDataDir(dir, MAX_PATH))
+        _snwprintf(g_dbCachePath, 1200, L"%ls\\CN-WoW Patcher CLI.db", dir);
+    ULONGLONG userT = DbFileTime(g_dbUserPath);
+    ULONGLONG cacheT = DbFileTime(g_dbCachePath);
+    if (userT && (!cacheT || userT > cacheT)) {
+        wcscpy(g_dbActivePath, g_dbUserPath);
+        g_dbActiveIsCache = FALSE;
+    } else if (cacheT) {
+        wcscpy(g_dbActivePath, g_dbCachePath);
+        g_dbActiveIsCache = TRUE;
+    }
+}
+static void DbMerge(const DbRecord *src, int n) {
     for (int i = 0; i < n; i++) {
-        ClientKind k = DbKindForName(recs[i].name);
+        int idx = -1;
+        for (int j = 0; j < g_dbCount; j++) {
+            if (strncmp(g_dbRecs[j].name, src[i].name, sizeof(g_dbRecs[j].name)) == 0) { idx = j; break; }
+        }
+        if (idx < 0) {
+            if (g_dbCount >= DB_MAX_REC) continue;
+            idx = g_dbCount++;
+        }
+        g_dbRecs[idx] = src[i];
+    }
+}
+
+static void LoadOffsets(void) {
+    ResolveDbSources();
+    g_dbCount = 0;
+    if (!DbReadRes(g_dbRecs, &g_dbCount)) DbInitEmpty(g_dbRecs, &g_dbCount);
+    if (g_dbActivePath[0]) {
+        DbRecord tmp[DB_MAX_REC];
+        int tn = 0;
+        if (DbRead(g_dbActivePath, tmp, &tn)) DbMerge(tmp, tn);
+    }
+    for (int i = 0; i < g_dbCount; i++) {
+        ClientKind k = DbKindForName(g_dbRecs[i].name);
         ClientOffsets *o = DbOffSlot(k);
         if (!o) continue;
-        o->uncensor_rva  = recs[i].uncensor_rva;
-        o->svc_rva       = recs[i].svc_rva;
-        o->region_rva    = recs[i].region_rva;
-        o->sig_rva       = recs[i].sig_rva;
-        o->svc_value_off = recs[i].svc_value_off;
-        if ((recs[i].flags & 1) && recs[i].expan_pairs[0] && recs[i].expan_pairs[1]) {
-            g_expanPairs[0][0] = (unsigned char)(recs[i].expan_pairs[0] >> 8);
-            g_expanPairs[0][1] = (unsigned char)(recs[i].expan_pairs[0] & 0xFF);
-            g_expanPairs[1][0] = (unsigned char)(recs[i].expan_pairs[1] >> 8);
-            g_expanPairs[1][1] = (unsigned char)(recs[i].expan_pairs[1] & 0xFF);
+        o->uncensor_rva  = g_dbRecs[i].uncensor_rva;
+        o->svc_rva       = g_dbRecs[i].svc_rva;
+        o->region_rva    = g_dbRecs[i].region_rva;
+        o->sig_rva       = g_dbRecs[i].sig_rva;
+        o->svc_value_off = g_dbRecs[i].svc_value_off;
+        if ((g_dbRecs[i].flags & 1) && g_dbRecs[i].expan_pairs[0] && g_dbRecs[i].expan_pairs[1]) {
+            g_expanPairs[0][0] = (unsigned char)(g_dbRecs[i].expan_pairs[0] >> 8);
+            g_expanPairs[0][1] = (unsigned char)(g_dbRecs[i].expan_pairs[0] & 0xFF);
+            g_expanPairs[1][0] = (unsigned char)(g_dbRecs[i].expan_pairs[1] >> 8);
+            g_expanPairs[1][1] = (unsigned char)(g_dbRecs[i].expan_pairs[1] & 0xFF);
             g_expanPairsValid = TRUE;
         }
     }
@@ -1525,27 +1619,30 @@ done:
     fclose(f);
 }
 
-// 写回数据库：只更新目标客户端记录，保留其余记录；文件不存在时按六个客户端初始化。
+// 写回数据库：只更新目标客户端记录，保留其余记录；缓存和 exe 同目录 db 各写一份。
 static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exePath) {
     const char *name = DbNameForKind(k);
     if (!name) return FALSE;
-    wchar_t path[1200];
-    DbPath(path, 1200);
-    if (!path[0]) return FALSE;
-    DbRecord recs[DB_MAX_REC];
-    int n = 0;
-    if (!DbRead(path, recs, &n)) DbInitEmpty(recs, &n);
+    ResolveDbSources();
+    if (g_dbCount <= 0) {
+        if (!DbReadRes(g_dbRecs, &g_dbCount)) DbInitEmpty(g_dbRecs, &g_dbCount);
+        if (g_dbActivePath[0]) {
+            DbRecord tmp[DB_MAX_REC];
+            int tn = 0;
+            if (DbRead(g_dbActivePath, tmp, &tn)) DbMerge(tmp, tn);
+        }
+    }
     int idx = -1;
-    for (int i = 0; i < n; i++) {
-        if (strncmp(recs[i].name, name, sizeof(recs[i].name)) == 0) { idx = i; break; }
+    for (int i = 0; i < g_dbCount; i++) {
+        if (strncmp(g_dbRecs[i].name, name, sizeof(g_dbRecs[i].name)) == 0) { idx = i; break; }
     }
     if (idx < 0) {
-        if (n >= DB_MAX_REC) return FALSE;
-        idx = n++;
-        memset(&recs[idx], 0, sizeof(recs[idx]));
-        strncpy(recs[idx].name, name, sizeof(recs[idx].name) - 1);
+        if (g_dbCount >= DB_MAX_REC) return FALSE;
+        idx = g_dbCount++;
+        memset(&g_dbRecs[idx], 0, sizeof(g_dbRecs[idx]));
+        strncpy(g_dbRecs[idx].name, name, sizeof(g_dbRecs[idx].name) - 1);
     }
-    DbRecord *r = &recs[idx];
+    DbRecord *r = &g_dbRecs[idx];
     r->uncensor_rva  = o->uncensor_rva;
     r->svc_rva       = o->svc_rva;
     r->region_rva    = o->region_rva;
@@ -1572,9 +1669,12 @@ static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
     size_t sl = strlen(sha);
     if (sl > sizeof(r->sha256)) sl = sizeof(r->sha256);
     memcpy(r->sha256, sha, sl);
-    BOOL ok = DbWrite(path, recs, n);
-    PinLog("db saved section=%s ok=%d", name, (int)ok);
-    return ok;
+    BOOL any = FALSE;
+    if (g_dbCachePath[0]) any |= DbWrite(g_dbCachePath, g_dbRecs, g_dbCount);
+    if (g_dbUserPath[0] && GetFileAttributesW(g_dbUserPath) != INVALID_FILE_ATTRIBUTES)
+        any |= DbWrite(g_dbUserPath, g_dbRecs, g_dbCount);
+    PinLog("db saved section=%s ok=%d", name, (int)any);
+    return any;
 }
 // 重扫并写回 ini；成功返回 TRUE。
 static BOOL ScanAndSaveOffsets(HANDLE h, BYTE *base, ClientKind kind, const wchar_t *path, BOOL havePath, ClientOffsets *off, BOOL *saved) {

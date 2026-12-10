@@ -49,7 +49,7 @@ jobs:
           $prev = git describe --tags --match "v*-cli" --abbrev=0 "$tag^" 2>$null
           if (-not $prev) { $prev = git rev-parse "$tag^" }
           $changelog = git log --pretty=format:"- %s" "$prev..$tag"
-          Compress-Archive -Path "CN-WoW Patcher CLI.exe","CN-WoW Patcher CLI.db","README.md","LICENSE","NOTICE" -DestinationPath "CNWoW_Patcher_CLI-$ver.zip"
+          Compress-Archive -Path "CN-WoW Patcher CLI.exe","README.md","LICENSE","NOTICE" -DestinationPath "CNWoW_Patcher_CLI-$ver.zip"
           echo "exe_sha=$exeSha" >> $env:GITHUB_OUTPUT
           echo "changelog<<EOF" >> $env:GITHUB_OUTPUT
           $changelog >> $env:GITHUB_OUTPUT
@@ -58,12 +58,12 @@ jobs:
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
+          make_latest: false
           name: CN-WoW Patcher CLI v${{ env.ver }}
           body: |
             **CN-WoW Patcher CLI.exe**  SHA256: `${{ steps.pack.outputs.exe_sha }}`
 
             ## 更新
             ${{ steps.pack.outputs.changelog }}
-          generate_release_notes: true
           files: |
             CNWoW_Patcher_CLI-*.zip
