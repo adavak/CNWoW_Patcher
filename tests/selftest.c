@@ -25,13 +25,13 @@ int main(void) {
 
     ClientOffsets off = { 1, 2, 0, 3, 4 };
     check(OffReady(&off) == TRUE, "OffReady ignores diagnostic region");
-    LoadExpanPairs();
+    g_expanPairs[0][0] = 0x06; g_expanPairs[0][1] = 0x00;
+    g_expanPairs[1][0] = 0x40; g_expanPairs[1][1] = 0x3F;
+    g_expanPairsValid = TRUE;
     check(g_expanPairsValid &&
           g_expanPairs[0][0] == 0x06 && g_expanPairs[0][1] == 0x00 &&
           g_expanPairs[1][0] == 0x40 && g_expanPairs[1][1] == 0x3F,
-          "expan_pairs loaded from ini");
-    check(wcscmp(VerifySkipText(2), L"已抓取，重启游戏") == 0, "skip text: saved");
-    check(wcscmp(VerifySkipText(6), L"抓取失败") == 0, "skip text: scan failed");
+          "expan_pairs fixed values");
 
     unsigned char table[64];
     for (int i = 0; i < 8; i++) memcpy(table + i * 8, EMPTY8, 8);
@@ -114,7 +114,9 @@ int main(void) {
     unsigned int afterInvalid = 0;
     memcpy(&afterInvalid, scanbuf + sj + 4, 4);
     check(ir >= 1 && afterInvalid == 7, "ScanRegion falls back when expan_pairs invalid");
-    LoadExpanPairs();
+    g_expanPairs[0][0] = 0x06; g_expanPairs[0][1] = 0x00;
+    g_expanPairs[1][0] = 0x40; g_expanPairs[1][1] = 0x3F;
+    g_expanPairsValid = TRUE;
 
     ScanJob qjobs[2];
     memset(qjobs, 0, sizeof(qjobs));
@@ -177,10 +179,10 @@ int main(void) {
     }
     swprintf(exe2, MAX_PATH, L"%ls\\_retail_\\Wow.exe", dir);
     GetExeVersion(exe2, ver, 64);
-    check(wcscmp(ver, L"12.1.7.71319") == 0, "ini version comment picks retail row");
+    check(wcscmp(ver, L"12.1.7.71319") == 0, "build info picks retail row");
     swprintf(exe2, MAX_PATH, L"%ls\\_classic_era_\\WowClassic.exe", dir);
     GetExeVersion(exe2, ver, 64);
-    check(wcscmp(ver, L"1.15.9.71313") == 0, "ini version comment picks classic_era row");
+    check(wcscmp(ver, L"1.15.9.71313") == 0, "build info picks classic_era row");
 
     HMODULE base = GetModuleHandleW(NULL);
     size_t rva = (size_t)((BYTE*)&failures - (BYTE*)base);

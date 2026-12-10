@@ -2,48 +2,56 @@
 
 国服《魔兽世界》客户端修复工具：解除模型和谐、恢复当前版本载入界面。C / Win32 单文件 exe，零依赖，只改内存。
 
-## 使用
+> 作者：Adavak　来源：https://github.com/adavak/CNWoW_Patcher　再分发请保留本人信息和来源。
 
-运行 `CN-WoW Patcher.exe` 并保持后台运行，游戏从战网启动。
+> **headless 分支**：提供无 GUI 的 `CN-WoW Patcher CLI.exe`，只保留常驻运行（含正式服载入界面修复，偏移数据库自动更新）；无窗口、无日志、无参数。配置为二进制数据库 `CN-WoW Patcher CLI.db`。这是 CLI 专用分支，无 GUI 代码；GUI 版本在 `master` 分支。
 
-- 支持全部国服客户端；首次运行自动扫描偏移，客户端更新后自动重扫。
-- 游戏若以管理员权限运行（战网或启动器提权启动），本工具也需「以管理员身份运行」，否则无法写入游戏内存。
-- 游戏可多开；CN-WoW Patcher 只能运行一个，重复启动会把已有窗口叫到前面。
-- 反和谐只处理 `portal=CN`；写前校验签名和可写节，失败自动重扫。
-- 状态栏显示最新启动客户端的回读结果（界面 / 默认值 / CVar），日志在 `%TEMP%\CN-WoW Patcher\cnwow_pin.log`。
-- macOS 移植：[vecelli12/CNWoW-Patcher-Mac](https://github.com/vecelli12/CNWoW-Patcher-Mac)。
+## CN-WoW Patcher CLI（headless 分支）
 
-## 原理
+没有窗口、托盘、控制台和日志，做反和谐和正式服载入界面修复，适合被第三方启动器调用。
 
-- **反和谐**：启动后前 10 秒满速、后 10 秒每 50ms 补写，把 `overrideArchive` 默认值持续写回 0，并把服务对象视图归零；经典系只改验证过的数值字段。不碰 region。
-- **载入界面**：仅正式服 + `textLocale=zhCN`。DB2 `ClientDisplayExpansion` 6 → 11；启动后私有堆优先、8 MB 分片队列、SSE2 同时找原始副本和描述符，t2 命中后补扫 1.5 秒。
+### 用法
 
-## 偏移配置
+```text
+CN-WoW Patcher CLI.exe
+```
 
-`CN-WoW Patcher.ini` 与 exe 同目录，按客户端分段：
+- 后台常驻，无参数；数据库缺失或客户端更新后会自动扫描并写回。
+- 要在游戏启动前运行；游戏已超过 20 秒写入窗口时只能读回状态。
+- 游戏/战网以管理员权限运行时，CLI 也必须以管理员身份运行。
+- 默认包含正式服载入界面修复（仅正式服 + `textLocale=zhCN`）。
 
-| 键 | 含义 |
-|---|---|
-| `uncensor_rva` | overrideArchive 默认值字节 |
-| `svc_rva` | StartupService 服务对象指针 |
-| `region_rva` | region 全局（仅诊断，不参与写入） |
-| `sig_rva` | 注册代码 `sete bl`（`0F 94 C3`）签名 |
-| `svc_value_off` | 服务对象默认值字段偏移（默认 `0x120`） |
+### 偏移数据库
 
-`version` / `sha256` 注释仅供人工核对；`.build.info` 只在扫描后写注释时读。更新检测靠签名和地址守卫，失败自动重扫。扫描前缀在 `[retail] expan_pairs`，代码不内置默认值；缺失或非法时退回单字节扫描。手动扫描：先到登录界面，再运行 `python tools/scan_offsets.py --write`（需 `pefile`）；`region_rva` 仅诊断。
+`CN-WoW Patcher CLI.db` 与 exe 同目录，格式是 24 字节头 + 192 字节定长记录 + CRC32，小端，零第三方依赖：
 
-## 编译与测试
+```text
+header: magic[8]="CNWOWDB1", u32 version=1, u32 rec_size=192, u32 count, u32 crc32(records)
+record: name[16], u32 uncensor_rva/svc_rva/region_rva/sig_rva/svc_value_off,
+        u16 expan_pairs[2], u16 flags, char version[32], char sha256[64], ...
+```
 
-需要 [w64devkit](https://github.com/skeeto/w64devkit)：
+`CN-WoW Patcher CLI.db` 直接随仓库提供，发布包原样携带；客户端更新后运行模式会自动扫描并写回新的 db。
+
+### 编译
+
+需要 [w64devkit](https://github.com/skeeto/w64devkit)。
 
 ```sh
-windres -c 65001 src/resource.rc -O coff -o resource.o
-gcc -O2 -s -municode -finput-charset=UTF-8 -o "CN-WoW Patcher.exe" src/patcher.c resource.o -luser32 -lkernel32 -ladvapi32 -lshell32 -lcomctl32 -lole32 -loleaut32 -lwbemuuid -lbcrypt -lversion -mwindows
+windres -c 65001 src/cli.rc -O coff -o cli-resource.o
+gcc -O2 -s -municode -mwindows -finput-charset=UTF-8 -o "CN-WoW Patcher CLI.exe" src/patcher.c cli-resource.o -lkernel32 -ladvapi32 -lbcrypt -lversion
 gcc -O2 -mconsole -finput-charset=UTF-8 -o selftest.exe tests/selftest.c -luser32 -lgdi32 -lkernel32 -ladvapi32 -lshell32 -lcomctl32 -lole32 -loleaut32 -lwbemuuid -lbcrypt -lversion
 ./selftest.exe
 ```
 
-发布工作流打包前会跑同一套自测。
+正式服载入界面修复固定开启。
+
+`src/patcher.c` 是 CLI 单文件实现，`tests/selftest.c` 覆盖扫描/写入逻辑；headless 分支用 `cli-v*` tag 发布 CLI 包。
+
+## 原理
+
+- **反和谐**：启动后前 10 秒满速、后 10 秒每 50ms 补写，把 `overrideArchive` 默认值持续写回 0，并把服务对象视图归零；经典系只改验证过的数值字段。不碰 region。
+- **载入界面**：CLI 固定开启，仅正式服 + `textLocale=zhCN`。DB2 `ClientDisplayExpansion` 6 → 11；启动后私有堆优先、8 MB 分片队列、SSE2 同时找原始副本和描述符，t2 命中后补扫 1.5 秒。
 
 ## 许可证
 
