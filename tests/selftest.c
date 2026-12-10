@@ -70,7 +70,7 @@ int main(void) {
         memcpy(desc + 0x30, &cap, 8); memcpy(desc + 0x38, &p1, 8); memcpy(desc + 0x40, &c1, 8);
         memcpy(desc + 0x58, &cap, 8); memcpy(desc + 0x60, &p2, 8); memcpy(desc + 0x68, &c2, 8);
         int pw = 0, pv = 0, pwf = 0, pun = 0;
-        int wr = CheckRetailDescAt(GetCurrentProcess(), desc, sizeof(desc), 7, 0, &pw, &pv, &pwf, &pun);
+        int wr = CheckRetailDescAt(GetCurrentProcess(), desc, sizeof(desc), 7, 0, &pw, &pv, &pwf, &pun, FALSE);
         DWORD after = 0;
         memcpy(&after, b0 + 4, 4);
         check(wr == 1 && pw == 1 && pv == 1 && after == 7,
@@ -91,7 +91,7 @@ int main(void) {
     memcpy(scanbuf + sj + 8, RAW_CDE + 8, 16);
     int sw = 0, sv = 0, swf = 0, sun = 0;
     int sr = ScanRegion(GetCurrentProcess(), scanbuf, sizeof(scanbuf), (SIZE_T)(ULONG_PTR)scanbuf,
-                        7, sizeof(scanbuf), &sw, &sv, &swf, &sun, NULL, NULL, 0, 0);
+                        7, sizeof(scanbuf), &sw, &sv, &swf, &sun, NULL, NULL, 0, 0, FALSE);
     unsigned int afterScan = 0;
     memcpy(&afterScan, scanbuf + sj + 4, 4);
     check(sr >= 1 && afterScan == 7, "ScanRegion pair filter patches raw CDE row");
@@ -100,7 +100,7 @@ int main(void) {
     memcpy(scanbuf + sj + 4, &v0, 4);
     int bw = 0, bv = 0, bwf = 0, bun = 0;
     int br = ScanRegion(GetCurrentProcess(), scanbuf, sizeof(scanbuf), (SIZE_T)(ULONG_PTR)scanbuf,
-                        7, sizeof(scanbuf), &bw, &bv, &bwf, &bun, NULL, NULL, 0, 1);
+                        7, sizeof(scanbuf), &bw, &bv, &bwf, &bun, NULL, NULL, 0, 1, FALSE);
     unsigned int afterByte = 0;
     memcpy(&afterByte, scanbuf + sj + 4, 4);
     check(br >= 1 && afterByte == 7, "ScanRegion byte fallback patches raw CDE row");
@@ -110,7 +110,7 @@ int main(void) {
     memcpy(scanbuf + sj + 4, &v0, 4);
     int iw = 0, iv = 0, iwf = 0, iun = 0;
     int ir = ScanRegion(GetCurrentProcess(), scanbuf, sizeof(scanbuf), (SIZE_T)(ULONG_PTR)scanbuf,
-                        7, sizeof(scanbuf), &iw, &iv, &iwf, &iun, NULL, NULL, 0, 0);
+                        7, sizeof(scanbuf), &iw, &iv, &iwf, &iun, NULL, NULL, 0, 0, FALSE);
     unsigned int afterInvalid = 0;
     memcpy(&afterInvalid, scanbuf + sj + 4, 4);
     check(ir >= 1 && afterInvalid == 7, "ScanRegion falls back when expan_pairs invalid");
