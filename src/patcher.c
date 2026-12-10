@@ -50,7 +50,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.30.0"
+#define APP_VER  L"v1.30.1"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
@@ -72,9 +72,8 @@
 #define TIMER_TOAST_HIDE  2
 #define TOAST_W 580
 #define TOAST_H 104
-enum { TOAST_INI_WARN, TOAST_BNET_NOT_FOUND, TOAST_BNET_OPEN_FAILED,
-       TOAST_OFFSETS_CAPTURED, TOAST_CLIENT_UPDATED, TOAST_QQ_COPIED,
-       TOAST_ADMIN_REQUIRED };
+enum { TOAST_INI_WARN, TOAST_OFFSETS_CAPTURED, TOAST_CLIENT_UPDATED,
+       TOAST_QQ_COPIED, TOAST_ADMIN_REQUIRED };
 #define TIMER_SLIDE  2
 #define TIMER_CLOSE  3
 #define TIMER_BREATH 4
@@ -3223,17 +3222,28 @@ static BOOL FindBattleNetPath(wchar_t *out, int cap) {
     }
     return FALSE;
 }
+static BOOL BattleNetProtocolRegistered(void) {
+    HKEY k = NULL;
+    if (RegOpenKeyExW(HKEY_CLASSES_ROOT, L"battlenet\\shell\\open\\command", 0, KEY_READ, &k) != ERROR_SUCCESS)
+        return FALSE;
+    RegCloseKey(k);
+    return TRUE;
+}
 // 打开战网启动器；游戏始终从战网启动。
+// 找不到 exe 或启动失败时退回安装器注册的 battlenet:// 协议，不再弹提示卡。
 static void OpenBattleNet(void) {
     wchar_t bn[1024];
-    if (!FindBattleNetPath(bn, 1024)) {
-        PostToast(TOAST_BNET_NOT_FOUND);
+    if (FindBattleNetPath(bn, 1024) &&
+        (INT_PTR)ShellExecuteW(g_hwnd, L"open", bn, NULL, NULL, SW_SHOWNORMAL) > 32) {
+        LogMsg(L"已打开战网");
         return;
     }
-    if ((INT_PTR)ShellExecuteW(g_hwnd, L"open", bn, NULL, NULL, SW_SHOWNORMAL) > 32)
-        LogMsg(L"已打开战网");
-    else
-        PostToast(TOAST_BNET_OPEN_FAILED);
+    if (BattleNetProtocolRegistered() &&
+        (INT_PTR)ShellExecuteW(g_hwnd, L"open", L"battlenet://", NULL, NULL, SW_SHOWNORMAL) > 32) {
+        LogMsg(L"已通过 battlenet:// 打开战网");
+        return;
+    }
+    LogMsg(L"未找到战网，请从开始菜单手动启动");
 }
 
 // ---- 右下角通知卡（所有提示统一走这里） ----
@@ -3322,14 +3332,6 @@ static void ShowToastId(int id) {
     case TOAST_INI_WARN:
         g_toastTitle = L"无法保存 ini 配置";
         g_toastBody = L"当前位置不可写，请把程序换到可写位置（例如桌面）。本次仍会生效，下次启动会重新识别。";
-        break;
-    case TOAST_BNET_NOT_FOUND:
-        g_toastTitle = L"找不到战网";
-        g_toastBody = L"请确认已安装 Battle.net，并把战网更新到最新版本。";
-        break;
-    case TOAST_BNET_OPEN_FAILED:
-        g_toastTitle = L"打开战网失败";
-        g_toastBody = L"请手动从开始菜单启动 Battle.net。";
         break;
     case TOAST_OFFSETS_CAPTURED:
         g_toastTitle = L"已抓取客户端偏移";
