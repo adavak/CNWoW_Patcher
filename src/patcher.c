@@ -43,11 +43,9 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.29.0"
+#define APP_VER  L"v1.30.0"
 #define APP_AUTH L"Adavak"
 
-#define IDC_BNET_DOT   1001
-#define IDC_BNET_LBL   1002
 #define IDC_START_BTN  1003
 #define IDC_STATUS_DOT 1004
 #define IDC_STATUS_LBL 1005
@@ -61,7 +59,7 @@
 #define IDM_FEEDBACK_GITHUB 2100
 #define IDM_FEEDBACK_LOG    2102
 enum { TOAST_INI_WARN, TOAST_BNET_NOT_FOUND, TOAST_BNET_OPEN_FAILED,
-       TOAST_OFFSETS_CAPTURED, TOAST_CLIENT_UPDATED };
+       TOAST_OFFSETS_CAPTURED, TOAST_CLIENT_UPDATED, TOAST_ADMIN_REQUIRED };
 #define TIMER_TOAST_SLIDE 1
 #define TIMER_TOAST_HIDE  2
 #define TOAST_W 580
@@ -79,7 +77,7 @@ enum { TOAST_INI_WARN, TOAST_BNET_NOT_FOUND, TOAST_BNET_OPEN_FAILED,
 #define CLOSE_SECONDS 20
 
 static HWND g_hwnd, g_hwndLog;
-static HWND g_btnStart, g_lblStatus, g_dotStatus, g_lblBnet, g_dotBnet, g_lblHint;
+static HWND g_btnStart, g_lblStatus, g_dotStatus, g_lblHint;
 static HFONT g_fontUI, g_fontTitle, g_fontSmall, g_fontMono;
 static HBRUSH g_brBG, g_brPanel;
 static NOTIFYICONDATAW g_nid;
@@ -288,11 +286,6 @@ static ULONGLONG GetProcStartTime(DWORD pid) {
         t = ((ULONGLONG)ct.dwHighDateTime << 32) | ct.dwLowDateTime;
     CloseHandle(h);
     return t;
-}
-
-static BOOL BattleNetRunning(void) {
-    DWORD pids[16];
-    return FindProcesses(IsBnetName, pids, 16) > 0;
 }
 
 static int GetProcessPath(DWORD pid, wchar_t *buf, int cap) {
@@ -1311,8 +1304,13 @@ static void PinMarkAccessFail(DWORD pid, const char *stage, DWORD err) {
     // q=1 means the process is alive and limited queries work; only the
     // full-access handle was denied (a classic elevation problem).
     PinLog("pin %s fail pid=%lu err=%lu q=%d", stage, (unsigned long)pid, (unsigned long)err, havePath ? 1 : 0);
-    LogMsg(L"pid %lu: cannot access the game process (error %lu). Run WoW Harmonizer as administrator.",
+    LogMsg(L"pid %lu: cannot access the game process (error %lu). Exit the game and this tool, then run this tool as administrator.",
            (unsigned long)pid, (unsigned long)err);
+    if (err == ERROR_ACCESS_DENIED) {
+        static LONG lastAdminPid = 0;
+        LONG oldPid = InterlockedExchange(&lastAdminPid, (LONG)pid);
+        if ((DWORD)oldPid != pid) PostToast(TOAST_ADMIN_REQUIRED);
+    }
     VerifyUpdate(pid, (int)kind, 2, 7, 4, 4);
 }
 
@@ -1448,8 +1446,24 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
         // Twenty seconds after start the registration window is over; later
         // writes are pointless, so let go.
         if (ct && ageMs >= PATCH_ACTIVE_MS) {
-            PinLog("pin skip age=%lldms pid=%lu", (long long)ageMs, (unsigned long)pid);
-            VerifyUpdate(pid, (int)kind, 2, 5, 4, 4);
+            // Too late to write, but read the current memory to report the real state.
+            DWORD voff = off->svc_value_off ? off->svc_value_off : 0x120;
+            int vDefault = 3, vCvar = 3;
+            unsigned char db = 0;
+            if (ReadProcessMemory(h, base + off->uncensor_rva, &db, 1, NULL))
+                vDefault = (db == 0) ? 1 : 2;
+            DWORD cur[3] = {0};
+            ULONGLONG svcObj = RealSvcPtr(h, base, off->svc_rva);
+            if (svcObj) {
+                SIZE_T got = 0;
+                if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff, cur, sizeof(cur), &got) && got == sizeof(cur))
+                    vCvar = (cur[0] == 0 && cur[1] == 0 && cur[2] == 0) ? 1 : 2;
+            }
+            PinLog("probe age=%lldms pid=%lu default=%d cvar=%d val=%u/%u/%u",
+                   (long long)ageMs, (unsigned long)pid, vDefault, vCvar, cur[0], cur[1], cur[2]);
+            LogMsg(L"pid %lu: patch window already passed; current state default=%d cvar=%d",
+                   (unsigned long)pid, vDefault, vCvar);
+            VerifyUpdate(pid, (int)kind, 1, 0, vDefault, vCvar);
             CloseHandle(h);
             return 0;
         }
@@ -1593,8 +1607,7 @@ static BOOL PinOnce(DWORD pid) {
     if (!st) return FALSE;  // no start time (just exited / access denied): retry next round to avoid duplicate pins
     FILETIME nft; GetSystemTimeAsFileTime(&nft);
     ULONGLONG nnow = ((ULONGLONG)nft.dwHighDateTime << 32) | nft.dwLowDateTime;
-    ULONGLONG ageMs = nnow > st ? (nnow - st) / 10000 : 0;
-    BOOL inWindow = ageMs < PATCH_ACTIVE_MS;
+    BOOL inWindow = (nnow > st ? (nnow - st) / 10000 : 0) < PATCH_ACTIVE_MS;
     ULONGLONG now = GetTickCount64();
     EnterCriticalSection(&g_pinCS);
     int idx = -1;
@@ -1632,23 +1645,6 @@ static BOOL PinOnce(DWORD pid) {
     g_pinPids[idx].active = TRUE;
     g_pinPids[idx].lastTry = now;
     LeaveCriticalSection(&g_pinCS);
-    if (!inWindow) {
-        // Window is over: the old code skipped right at thread start; skip
-        // without spawning a thread and record the result so the status line
-        // shows "patch window already passed" instead of "Game running".
-        wchar_t path[1024] = L"";
-        BOOL havePath = FALSE;
-        ClientKind kind = ResolvePinKind(pid, path, 1024, &havePath);
-        PinLog("pin skip age=%lldms pid=%lu", (long long)ageMs, (unsigned long)pid);
-        VerifyUpdate(pid, (int)kind, 2, 5, 4, 4);
-        EnterCriticalSection(&g_pinCS);
-        idx = -1;
-        for (int i = 0; i < g_pinN; i++)
-            if (g_pinPids[i].pid == pid && g_pinPids[i].start == st) { idx = i; break; }
-        if (idx >= 0) g_pinPids[idx].active = FALSE;
-        LeaveCriticalSection(&g_pinCS);
-        return FALSE;
-    }
     HANDLE t = CreateThread(NULL, 0, HarmonizePinThread, (LPVOID)(ULONG_PTR)pid, 0, NULL);
     if (t) { CloseHandle(t); return TRUE; }
     // Thread creation failed: release active so the next round can retry.
@@ -1684,7 +1680,7 @@ static void TrayHide(void) { Shell_NotifyIconW(NIM_DELETE, &g_nid); }
 static LRESULT WINAPI OnCtlColor(HWND hwnd, HDC hdc, HWND child, int) {
     int id = GetDlgCtrlID(child);
     SetBkMode(hdc, TRANSPARENT);
-    if (id == IDC_STATUS_LBL || id == IDC_BNET_LBL || id == IDC_HINT_LBL || id == IDC_TOP_LBL) {
+    if (id == IDC_STATUS_LBL || id == IDC_HINT_LBL || id == IDC_TOP_LBL) {
         if (id == IDC_HINT_LBL) SetTextColor(hdc, g_hintColor);
         else if (id == IDC_TOP_LBL) SetTextColor(hdc, COL_MUTED);
         else SetTextColor(hdc, COL_TEXT);
@@ -1692,7 +1688,7 @@ static LRESULT WINAPI OnCtlColor(HWND hwnd, HDC hdc, HWND child, int) {
     }
     return DefWindowProcW(hwnd, WM_CTLCOLORBTN, (WPARAM)hdc, (LPARAM)child);
 }
-static COLORREF g_bnetColor = COL_GRAY, g_statusColor = COL_GRAY;
+static COLORREF g_statusColor = COL_GRAY;
 static BOOL g_btnHover = FALSE;
 static int g_slidePos = 0;
 static BOOL g_slideDragging = FALSE;
@@ -1712,7 +1708,6 @@ static const wchar_t *g_toastTitle = L"";
 static const wchar_t *g_toastBody = L"";
 static ULONGLONG g_breathStart = 0;
 static BOOL g_hintShown = FALSE;
-static BOOL g_hintWarn = FALSE;
 static void SetDot(HWND dot, COLORREF *store, COLORREF c) {
     if (*store == c) return;
     *store = c;
@@ -1740,78 +1735,88 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor, B
     EnterCriticalSection(&g_pinCS);
     for (int i = 0; i < g_pinN && nrec < MAX_PROC; i++) recs[nrec++] = g_pinPids[i];
     LeaveCriticalSection(&g_pinCS);
-    int best = -1;
-    for (int i = 0; i < nrec; i++) {
-        if (recs[i].kind < 0) continue;
-        if (best < 0 || recs[i].start > recs[best].start) best = i;
-    }
-    if (best < 0) {
+    int validIdx[MAX_PROC];
+    int valid = 0;
+    for (int i = 0; i < nrec; i++)
+        if (recs[i].kind >= 0 && valid < MAX_PROC) validIdx[valid++] = i;
+    if (valid == 0) {
         wcscpy(out, L"Game running");
         *outColor = COL_GRAY;
         return;
     }
-    PinRec *r = &recs[best];
+    // Newest first; with multiple clients rotate through this order.
+    for (int a = 1; a < valid; a++) {
+        int key = validIdx[a];
+        int b = a - 1;
+        while (b >= 0 && recs[validIdx[b]].start < recs[key].start) {
+            validIdx[b + 1] = validIdx[b];
+            b--;
+        }
+        validIdx[b + 1] = key;
+    }
+    BOOL multi = valid > 1;
+    static int cycleIdx = 0;
+    static ULONGLONG cycleAt = 0;
+    ULONGLONG nowTick = GetTickCount64();
+    if (!multi) {
+        cycleIdx = 0;
+        cycleAt = 0;
+    } else {
+        if (cycleAt == 0) cycleAt = nowTick;
+        else if (nowTick - cycleAt >= 5000) {
+            cycleAt = nowTick;
+            cycleIdx++;
+        }
+        cycleIdx %= valid;
+    }
+    PinRec *r = &recs[validIdx[multi ? cycleIdx : 0]];
     const ClientMeta *cm = MetaForKind((ClientKind)r->kind);
     const wchar_t *label = cm ? cm->label : L"client";
+    wchar_t who[96];
+    if (multi) swprintf(who, 96, L"%ls (pid %lu)", label, (unsigned long)r->pid);
+    else { wcsncpy(who, label, 95); who[95] = 0; }
     if (r->state == 0) {
-        swprintf(out, cap, L"%ls · active", label);
-        *outColor = COL_GREEN;
+        swprintf(out, cap, L"%ls · active", who);
+        *outColor = COL_GRAY;
         return;
     }
     if (r->state == 2) {
-        swprintf(out, cap, L"%ls · %ls", label, SkipText(r->code));
+        swprintf(out, cap, L"%ls · %ls", who, SkipText(r->code));
         *outColor = COL_ORANGE;
         return;
     }
     int a = r->vDefault, b = r->vCvar;
     if (a == 1 && b == 1) {
-        swprintf(out, cap, L"%ls · harmonized", label);
+        swprintf(out, cap, L"%ls · harmonized", who);
         *outColor = COL_GREEN;
         *outSettled = TRUE;
     } else if (a != 0 && b != 0) {
         int ok = (a == 1) + (b == 1);
         if (ok > 0) {
-            swprintf(out, cap, L"%ls · partial (%d/2)", label, ok);
+            swprintf(out, cap, L"%ls · partial (%d/2)", who, ok);
             *outColor = COL_ORANGE;
         } else if (a == 2 || b == 2) {
-            swprintf(out, cap, L"%ls · value mismatch", label);
+            swprintf(out, cap, L"%ls · value mismatch", who);
             *outColor = COL_ORANGE;
         } else {
-            swprintf(out, cap, L"%ls · unread", label);
+            swprintf(out, cap, L"%ls · unread", who);
             *outColor = COL_GRAY;
         }
     } else if (a == 2 || b == 2) {
-        swprintf(out, cap, L"%ls · value mismatch", label);
+        swprintf(out, cap, L"%ls · value mismatch", who);
         *outColor = COL_ORANGE;
     } else if (a == 3 || b == 3) {
-        swprintf(out, cap, L"%ls · unread", label);
+        swprintf(out, cap, L"%ls · unread", who);
         *outColor = COL_GRAY;
     } else {
-        swprintf(out, cap, L"%ls · active", label);
-        *outColor = COL_GREEN;
+        swprintf(out, cap, L"%ls · active", who);
+        *outColor = COL_GRAY;
     }
 }
 static void UpdateUI(void) {
     if (!g_hwnd) return;
-    static ULONGLONG lastProbe = 0;
-    static BOOL bnetCached = FALSE;
     static ULONGLONG probeAt = 0;
     ULONGLONG now = GetTickCount64();
-    if (now - lastProbe >= 5000) {
-        lastProbe = now;
-        bnetCached = BattleNetRunning();
-    }
-    SetTextIfChanged(g_lblBnet, bnetCached ? L"Battle.net: running" : L"Battle.net: not running");
-    SetDot(g_dotBnet, &g_bnetColor, bnetCached ? COL_GREEN : COL_GRAY);
-    if (bnetCached) {
-        g_hintWarn = FALSE;
-        SetTextIfChanged(g_lblHint, L"Problems? Right-click here.");
-        g_hintColor = COL_GOLD;
-    } else {
-        g_hintWarn = TRUE;
-        SetTextIfChanged(g_lblHint, L"⚠ Battle.net is not running");
-        g_hintColor = COL_ORANGE;
-    }
     // Refresh the running-client list every second (cheap: a few processes).
     if (now - probeAt >= 1000) {
         probeAt = now;
@@ -2212,6 +2217,10 @@ static void ShowToastId(int id) {
         g_toastTitle = L"Client updated";
         g_toastBody = L"Offsets re-captured. Please exit the game normally and start it again.";
         break;
+    case TOAST_ADMIN_REQUIRED:
+        g_toastTitle = L"Administrator access required";
+        g_toastBody = L"Close the game and this tool, then right-click this tool and choose Run as administrator. If the game and Battle.net are elevated, this tool must be too.";
+        break;
     }
     if (!g_toast) {
         g_toast = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
@@ -2286,13 +2295,6 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(topLbl, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
 
 
-        g_dotBnet = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
-            bx, 75, 18, 18, hwnd, (HMENU)IDC_BNET_DOT, NULL, NULL);
-        g_lblBnet = CreateWindowExW(0, L"STATIC", L"Battle.net: checking…", WS_CHILD | WS_VISIBLE,
-            bx + 30, 69, 300, 30, hwnd, (HMENU)IDC_BNET_LBL, NULL, NULL);
-        SendMessageW(g_lblBnet, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
-
-
         g_btnStart = CreateWindowExW(0, L"BUTTON", L"▶  Open Battle.net",
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, bx, 114, 600, 69, hwnd, (HMENU)IDC_START_BTN, NULL, NULL);
         SendMessageW(g_btnStart, WM_SETFONT, (WPARAM)g_fontTitle, TRUE);
@@ -2312,6 +2314,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             bx, 292, 600, 33, hwnd, (HMENU)IDC_HINT_LBL, NULL, NULL);
         SendMessageW(g_lblHint, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         Subclass(g_lblHint);
+        SetWindowTextW(g_lblHint, L"Problems? Right-click here.");
+        g_hintColor = COL_GOLD;
 
 
         memset(&g_nid, 0, sizeof(g_nid));
@@ -2428,10 +2432,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DeleteDC(mem);
             return TRUE;
         }
-        if (di->CtlType == ODT_STATIC && (di->CtlID == IDC_BNET_DOT || di->CtlID == IDC_STATUS_DOT)) {
+        if (di->CtlType == ODT_STATIC && di->CtlID == IDC_STATUS_DOT) {
             HDC hdc = di->hDC;
             RECT r = di->rcItem;
-            COLORREF c = (di->CtlID == IDC_BNET_DOT) ? g_bnetColor : g_statusColor;
+            COLORREF c = g_statusColor;
             HBRUSH bg = CreateSolidBrush(COL_BG);
             FillRect(hdc, &r, bg);
             DeleteObject(bg);
@@ -2481,10 +2485,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ScreenToClient(g_hwnd, &pt);
                 GetClientRect(g_hwnd, &cr);
                 BOOL over = PtInRect(&cr, pt);
-                BOOL show = g_hintWarn || over;
-                if (show != g_hintShown) {
-                    g_hintShown = show;
-                    ShowWindow(g_lblHint, show ? SW_SHOW : SW_HIDE);
+                if (over != g_hintShown) {
+                    g_hintShown = over;
+                    ShowWindow(g_lblHint, over ? SW_SHOW : SW_HIDE);
                 }
             }
             if (g_btnStart && g_slidePos == 0 && !g_slideDragging &&
