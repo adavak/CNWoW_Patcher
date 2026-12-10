@@ -43,7 +43,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.30.0"
+#define APP_VER  L"v1.30.1"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
@@ -58,8 +58,8 @@
 #define WM_SHOW_TOAST (WM_APP + 5)
 #define IDM_FEEDBACK_GITHUB 2100
 #define IDM_FEEDBACK_LOG    2102
-enum { TOAST_INI_WARN, TOAST_BNET_NOT_FOUND, TOAST_BNET_OPEN_FAILED,
-       TOAST_OFFSETS_CAPTURED, TOAST_CLIENT_UPDATED, TOAST_ADMIN_REQUIRED };
+enum { TOAST_INI_WARN, TOAST_OFFSETS_CAPTURED, TOAST_CLIENT_UPDATED,
+       TOAST_ADMIN_REQUIRED };
 #define TIMER_TOAST_SLIDE 1
 #define TIMER_TOAST_HIDE  2
 #define TOAST_W 580
@@ -2101,17 +2101,29 @@ static BOOL FindBattleNetPath(wchar_t *out, int cap) {
     }
     return FALSE;
 }
+static BOOL BattleNetProtocolRegistered(void) {
+    HKEY k = NULL;
+    if (RegOpenKeyExW(HKEY_CLASSES_ROOT, L"battlenet\\shell\\open\\command", 0, KEY_READ, &k) != ERROR_SUCCESS)
+        return FALSE;
+    RegCloseKey(k);
+    return TRUE;
+}
 // Open the Battle.net launcher; the game is always started from Battle.net.
+// If the exe cannot be found or launched, fall back to the installer-registered
+// battlenet:// protocol. No notification card on failure.
 static void OpenBattleNet(void) {
     wchar_t bn[1024];
-    if (!FindBattleNetPath(bn, 1024)) {
-        PostToast(TOAST_BNET_NOT_FOUND);
+    if (FindBattleNetPath(bn, 1024) &&
+        (INT_PTR)ShellExecuteW(g_hwnd, L"open", bn, NULL, NULL, SW_SHOWNORMAL) > 32) {
+        LogMsg(L"Opened Battle.net");
         return;
     }
-    if ((INT_PTR)ShellExecuteW(g_hwnd, L"open", bn, NULL, NULL, SW_SHOWNORMAL) > 32)
-        LogMsg(L"Opened Battle.net");
-    else
-        PostToast(TOAST_BNET_OPEN_FAILED);
+    if (BattleNetProtocolRegistered() &&
+        (INT_PTR)ShellExecuteW(g_hwnd, L"open", L"battlenet://", NULL, NULL, SW_SHOWNORMAL) > 32) {
+        LogMsg(L"Opened Battle.net via battlenet://");
+        return;
+    }
+    LogMsg(L"Could not open Battle.net; start it manually from the Start menu");
 }
 
 // ---- Bottom-right notification card (shared by every prompt) ----
@@ -2200,14 +2212,6 @@ static void ShowToastId(int id) {
     case TOAST_INI_WARN:
         g_toastTitle = L"Cannot save ini settings";
         g_toastBody = L"Not writable here. Move the program to a writable folder, e.g. Desktop. Works this session; next launch rescans.";
-        break;
-    case TOAST_BNET_NOT_FOUND:
-        g_toastTitle = L"Battle.net not found";
-        g_toastBody = L"Please install the Battle.net app and update it to the latest version.";
-        break;
-    case TOAST_BNET_OPEN_FAILED:
-        g_toastTitle = L"Failed to open Battle.net";
-        g_toastBody = L"Please start Battle.net manually from the Start menu.";
         break;
     case TOAST_OFFSETS_CAPTURED:
         g_toastTitle = L"Client offsets captured";
