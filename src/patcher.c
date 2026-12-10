@@ -43,7 +43,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.30.1"
+#define APP_VER  L"v1.31.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
@@ -1304,7 +1304,7 @@ static void PinMarkAccessFail(DWORD pid, const char *stage, DWORD err) {
     // q=1 means the process is alive and limited queries work; only the
     // full-access handle was denied (a classic elevation problem).
     PinLog("pin %s fail pid=%lu err=%lu q=%d", stage, (unsigned long)pid, (unsigned long)err, havePath ? 1 : 0);
-    LogMsg(L"pid %lu: cannot access the game process (error %lu). Exit the game and this tool, then run this tool as administrator.",
+    LogMsg(L"PID %lu: cannot access the game process (error %lu). Exit the game and this tool, then run this tool as administrator.",
            (unsigned long)pid, (unsigned long)err);
     if (err == ERROR_ACCESS_DENIED) {
         static LONG lastAdminPid = 0;
@@ -1411,7 +1411,7 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
             BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off, &saved);
             if (!scanOk) {
                 PinLog("skip unsupported build pid=%lu", (unsigned long)pid);
-                LogMsg(L"pid %lu: unsupported client version, skipped", (unsigned long)pid);
+                LogMsg(L"PID %lu: unsupported client version, skipped", (unsigned long)pid);
                 VerifyUpdate(pid, (int)kind, 2, 4, 4, 4);
                 CloseHandle(h);
                 return 0;
@@ -1461,7 +1461,7 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
             }
             PinLog("probe age=%lldms pid=%lu default=%d cvar=%d val=%u/%u/%u",
                    (long long)ageMs, (unsigned long)pid, vDefault, vCvar, cur[0], cur[1], cur[2]);
-            LogMsg(L"pid %lu: patch window already passed; current state default=%d cvar=%d",
+            LogMsg(L"PID %lu: patch window already passed; current state default=%d cvar=%d",
                    (unsigned long)pid, vDefault, vCvar);
             VerifyUpdate(pid, (int)kind, 1, 0, vDefault, vCvar);
             CloseHandle(h);
@@ -1564,9 +1564,9 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
     VerifyUpdate(pid, (int)kind, 1, 0, vDefault, vCvar);
     if (writes > 0) {
         if (vDefault == 1 && vCvar == 1)
-            LogMsg(L"Harmonized: overrideArchive verified (pid %lu, %ld writes, rva 0x%lX)", (unsigned long)pid, writes, (unsigned long)rva);
+            LogMsg(L"Harmonized: overrideArchive verified (PID %lu, %ld writes, rva 0x%lX)", (unsigned long)pid, writes, (unsigned long)rva);
         else
-            LogMsg(L"Harmonized: written, read-back failed (pid %lu, default=%d cvar=%d)", (unsigned long)pid, vDefault, vCvar);
+            LogMsg(L"Harmonized: written, read-back failed (PID %lu, default=%d cvar=%d)", (unsigned long)pid, vDefault, vCvar);
     }
     CloseHandle(h);
     return 0;
@@ -1728,6 +1728,8 @@ static const wchar_t *SkipText(int code) {
     return L"offset scan failed";
 }
 // Show only the newest client, one line. No transient "processing" text.
+static const wchar_t kWaitText[] = L"Waiting for the game…";
+
 static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor, BOOL *outSettled) {
     PinRec recs[MAX_PROC];
     int nrec = 0;
@@ -1735,10 +1737,25 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor, B
     EnterCriticalSection(&g_pinCS);
     for (int i = 0; i < g_pinN && nrec < MAX_PROC; i++) recs[nrec++] = g_pinPids[i];
     LeaveCriticalSection(&g_pinCS);
+    // Only count clients that are still running; stale records must not look like multi-client.
+    DWORD livePids[MAX_PROC];
+    int liveN = FindProcesses(IsWowName, livePids, MAX_PROC);
+    if (liveN == 0) {
+        g_gameRunning = FALSE;
+        wcscpy(out, kWaitText);
+        *outColor = COL_GRAY;
+        return;
+    }
     int validIdx[MAX_PROC];
     int valid = 0;
-    for (int i = 0; i < nrec; i++)
-        if (recs[i].kind >= 0 && valid < MAX_PROC) validIdx[valid++] = i;
+    for (int i = 0; i < nrec; i++) {
+        if (recs[i].kind < 0 || valid >= MAX_PROC) continue;
+        BOOL live = FALSE;
+        for (int k = 0; k < liveN; k++) {
+            if (livePids[k] == recs[i].pid) { live = TRUE; break; }
+        }
+        if (live) validIdx[valid++] = i;
+    }
     if (valid == 0) {
         wcscpy(out, L"Game running");
         *outColor = COL_GRAY;
@@ -1757,23 +1774,36 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor, B
     BOOL multi = valid > 1;
     static int cycleIdx = 0;
     static ULONGLONG cycleAt = 0;
+    static ULONGLONG lastSig = 0;
+    static int lastValid = 0;
     ULONGLONG nowTick = GetTickCount64();
+    // Reset the rotation when a client joins or leaves; new PIDs show immediately.
+    ULONGLONG sig = 1469598103934665603ULL;
+    for (int i = 0; i < valid; i++) {
+        sig ^= (ULONGLONG)recs[validIdx[i]].pid;
+        sig *= 1099511628211ULL;
+        sig ^= recs[validIdx[i]].start;
+        sig *= 1099511628211ULL;
+    }
+    if (sig != lastSig || valid != lastValid) {
+        lastSig = sig;
+        lastValid = valid;
+        cycleIdx = 0;
+        cycleAt = nowTick;
+    }
     if (!multi) {
         cycleIdx = 0;
         cycleAt = 0;
-    } else {
-        if (cycleAt == 0) cycleAt = nowTick;
-        else if (nowTick - cycleAt >= 5000) {
-            cycleAt = nowTick;
-            cycleIdx++;
-        }
-        cycleIdx %= valid;
+    } else if (nowTick - cycleAt >= 5000) {
+        cycleAt = nowTick;
+        cycleIdx++;
     }
+    cycleIdx %= valid;
     PinRec *r = &recs[validIdx[multi ? cycleIdx : 0]];
     const ClientMeta *cm = MetaForKind((ClientKind)r->kind);
     const wchar_t *label = cm ? cm->label : L"client";
     wchar_t who[96];
-    if (multi) swprintf(who, 96, L"%ls (pid %lu)", label, (unsigned long)r->pid);
+    if (multi) swprintf(who, 96, L"%ls (PID %lu)", label, (unsigned long)r->pid);
     else { wcsncpy(who, label, 95); who[95] = 0; }
     if (r->state == 0) {
         swprintf(out, cap, L"%ls · active", who);
@@ -1825,7 +1855,7 @@ static void UpdateUI(void) {
     }
     if (!g_gameRunning) {
         g_clientSettled = FALSE;
-        SetTextIfChanged(g_lblStatus, L"Waiting for the game…");
+        SetTextIfChanged(g_lblStatus, kWaitText);
         SetDot(g_dotStatus, &g_statusColor, COL_GRAY);
     } else {
         wchar_t buf[192];
@@ -2275,6 +2305,8 @@ static void ShowFeedbackMenu(HWND h) {
     }
 }
 
+static const wchar_t kOpenBnetText[] = L"▶  Open Battle.net";
+
 static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
@@ -2299,7 +2331,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(topLbl, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
 
 
-        g_btnStart = CreateWindowExW(0, L"BUTTON", L"▶  Open Battle.net",
+        g_btnStart = CreateWindowExW(0, L"BUTTON", kOpenBnetText,
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, bx, 114, 600, 69, hwnd, (HMENU)IDC_START_BTN, NULL, NULL);
         SendMessageW(g_btnStart, WM_SETFONT, (WPARAM)g_fontTitle, TRUE);
         SetClassLongPtrW(g_btnStart, GCLP_HCURSOR, (LONG_PTR)LoadCursorW(NULL, IDC_HAND));
@@ -2307,7 +2339,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         g_dotStatus = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
             bx, 207, 18, 18, hwnd, (HMENU)IDC_STATUS_DOT, NULL, NULL);
-        g_lblStatus = CreateWindowExW(0, L"STATIC", L"Waiting for the game…", WS_CHILD | WS_VISIBLE,
+        g_lblStatus = CreateWindowExW(0, L"STATIC", kWaitText, WS_CHILD | WS_VISIBLE,
             bx + 30, 201, 600, 30, hwnd, (HMENU)IDC_STATUS_LBL, NULL, NULL);
         SendMessageW(g_lblStatus, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
 
@@ -2374,7 +2406,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             wchar_t closeLabel[32];
             int pos = g_slidePos, mid = SLIDE_MAX / 2, shift = 0;
-            const wchar_t *label = L"▶  Open Battle.net";
+            const wchar_t *label = kOpenBnetText;
             COLORREF txt = RGB(255, 255, 255);
             if (g_closeAt) {
                 swprintf(closeLabel, 32, L"Closing in %d s", g_closeShown);
@@ -2420,13 +2452,40 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 RECT handle;
                 SlideHandleRect(di->hwndItem, &handle);
                 COLORREF base = BlendColor(bg, RGB(255, 255, 255), 0.62);
-                HBRUSH handleBr = CreateSolidBrush(BlendColor(bg, base, breath));
-                HGDIOBJ oldBrush = SelectObject(mem, handleBr);
-                HGDIOBJ oldPen = SelectObject(mem, GetStockObject(NULL_PEN));
-                RoundRect(mem, handle.left, handle.top, handle.right, handle.bottom, 8, 8);
-                SelectObject(mem, oldBrush);
-                SelectObject(mem, oldPen);
-                DeleteObject(handleBr);
+                COLORREF hc = BlendColor(bg, base, breath);
+                int hw = handle.right - handle.left, hh = handle.bottom - handle.top;
+                const int SS = 4;
+                HDC hmem = CreateCompatibleDC(hdc);
+                HBITMAP hbmp = hmem ? CreateCompatibleBitmap(hdc, hw * SS, hh * SS) : NULL;
+                if (hmem && hbmp) {
+                    HGDIOBJ oldHB = SelectObject(hmem, hbmp);
+                    RECT hr = { 0, 0, hw * SS, hh * SS };
+                    HBRUSH hbg = CreateSolidBrush(bg);
+                    FillRect(hmem, &hr, hbg);
+                    DeleteObject(hbg);
+                    HBRUSH handleBr = CreateSolidBrush(hc);
+                    HGDIOBJ oldBrush = SelectObject(hmem, handleBr);
+                    HGDIOBJ oldPen = SelectObject(hmem, GetStockObject(NULL_PEN));
+                    RoundRect(hmem, 0, 0, hw * SS, hh * SS, 8 * SS, 8 * SS);
+                    SelectObject(hmem, oldBrush);
+                    SelectObject(hmem, oldPen);
+                    DeleteObject(handleBr);
+                    int oldMode = SetStretchBltMode(mem, HALFTONE);
+                    SetBrushOrgEx(mem, 0, 0, NULL);
+                    StretchBlt(mem, handle.left, handle.top, hw, hh, hmem, 0, 0, hw * SS, hh * SS, SRCCOPY);
+                    if (oldMode) SetStretchBltMode(mem, oldMode);
+                    SelectObject(hmem, oldHB);
+                } else {
+                    HBRUSH handleBr = CreateSolidBrush(hc);
+                    HGDIOBJ oldBrush = SelectObject(mem, handleBr);
+                    HGDIOBJ oldPen = SelectObject(mem, GetStockObject(NULL_PEN));
+                    RoundRect(mem, handle.left, handle.top, handle.right, handle.bottom, 8, 8);
+                    SelectObject(mem, oldBrush);
+                    SelectObject(mem, oldPen);
+                    DeleteObject(handleBr);
+                }
+                if (hbmp) DeleteObject(hbmp);
+                if (hmem) DeleteDC(hmem);
             }
 
             BitBlt(hdc, r.left, r.top, bw, bh, mem, r.left, r.top, SRCCOPY);
@@ -2439,19 +2498,48 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (di->CtlType == ODT_STATIC && di->CtlID == IDC_STATUS_DOT) {
             HDC hdc = di->hDC;
             RECT r = di->rcItem;
+            int bw = r.right - r.left, bh = r.bottom - r.top;
+            if (bw < 1 || bh < 1) return TRUE;
             COLORREF c = g_statusColor;
-            HBRUSH bg = CreateSolidBrush(COL_BG);
-            FillRect(hdc, &r, bg);
-            DeleteObject(bg);
-            HBRUSH br = CreateSolidBrush(c);
-            HPEN pen = CreatePen(PS_NULL, 0, 0);
-            HGDIOBJ ob = SelectObject(hdc, br);
-            HGDIOBJ op = SelectObject(hdc, pen);
-            Ellipse(hdc, r.left, r.top, r.right, r.bottom);
-            SelectObject(hdc, ob);
-            SelectObject(hdc, op);
-            DeleteObject(br);
-            DeleteObject(pen);
+            const int SS = 4;
+            HDC mem = CreateCompatibleDC(hdc);
+            HBITMAP bmp = mem ? CreateCompatibleBitmap(hdc, bw * SS, bh * SS) : NULL;
+            if (mem && bmp) {
+                HGDIOBJ oldBmp = SelectObject(mem, bmp);
+                RECT mr = { 0, 0, bw * SS, bh * SS };
+                HBRUSH bg = CreateSolidBrush(COL_BG);
+                FillRect(mem, &mr, bg);
+                DeleteObject(bg);
+                HBRUSH br = CreateSolidBrush(c);
+                HPEN pen = CreatePen(PS_NULL, 0, 0);
+                HGDIOBJ ob = SelectObject(mem, br);
+                HGDIOBJ op = SelectObject(mem, pen);
+                Ellipse(mem, 0, 0, bw * SS, bh * SS);
+                SelectObject(mem, ob);
+                SelectObject(mem, op);
+                DeleteObject(br);
+                DeleteObject(pen);
+                int oldMode = SetStretchBltMode(hdc, HALFTONE);
+                SetBrushOrgEx(hdc, 0, 0, NULL);
+                StretchBlt(hdc, r.left, r.top, bw, bh, mem, 0, 0, bw * SS, bh * SS, SRCCOPY);
+                if (oldMode) SetStretchBltMode(hdc, oldMode);
+                SelectObject(mem, oldBmp);
+            } else {
+                HBRUSH bg = CreateSolidBrush(COL_BG);
+                FillRect(hdc, &r, bg);
+                DeleteObject(bg);
+                HBRUSH br = CreateSolidBrush(c);
+                HPEN pen = CreatePen(PS_NULL, 0, 0);
+                HGDIOBJ ob = SelectObject(hdc, br);
+                HGDIOBJ op = SelectObject(hdc, pen);
+                Ellipse(hdc, r.left, r.top, r.right, r.bottom);
+                SelectObject(hdc, ob);
+                SelectObject(hdc, op);
+                DeleteObject(br);
+                DeleteObject(pen);
+            }
+            if (bmp) DeleteObject(bmp);
+            if (mem) DeleteDC(mem);
             return TRUE;
         }
         break;
