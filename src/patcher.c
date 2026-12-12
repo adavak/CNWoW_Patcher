@@ -51,7 +51,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.35.0"
+#define APP_VER  L"v1.35.1"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
@@ -74,7 +74,7 @@
 #define TOAST_W 580
 #define TOAST_H 104
 enum { TOAST_INI_WARN, TOAST_OFFSETS_CAPTURED, TOAST_CLIENT_UPDATED,
-       TOAST_QQ_COPIED, TOAST_ADMIN_REQUIRED };
+       TOAST_QQ_COPIED, TOAST_ADMIN_REQUIRED, TOAST_INJECT_HINT };
 #define TIMER_SLIDE  2
 #define TIMER_CLOSE  3
 #define TIMER_BREATH 4
@@ -2660,16 +2660,6 @@ static DWORD WINAPI InjectThread(LPVOID param) {
     return 0;
 }
 
-static DWORD WINAPI InjectHintThread(LPVOID param) {
-    (void)param;
-    MessageBoxW(NULL,
-                L"检测到机器启动较慢，已自动开启注入模式。\n\n"
-                L"请在一分钟内重新启动游戏；超时会恢复默认。\n"
-                L"注入模式可能需要给本程序加杀软白名单。",
-                L"CN-WoW Patcher", MB_ICONWARNING | MB_OK | MB_TOPMOST);
-    return 0;
-}
-
 // 辅助写线程：启动 10 秒内满速写默认值字节（多线程提高抢中概率）。
 // ABOVE_NORMAL：略高于游戏，但不抢系统线程。
 static DWORD WINAPI UncensorWriter(LPVOID param) {
@@ -3169,8 +3159,7 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
             if (rt) CloseHandle(rt); else free(ra);
         }
         LogMsg(L"机器较慢，已自动开启注入模式（一分钟内重开游戏生效）");
-        HANDLE ht = CreateThread(NULL, 0, InjectHintThread, NULL, 0, NULL);
-        if (ht) CloseHandle(ht);
+        PostToast(TOAST_INJECT_HINT);
     }
     VerifyUpdate(pid, (int)kind, 1, 0, vDefault, vCvar);
     if (writes > 0) {
@@ -4364,6 +4353,10 @@ static void ShowToastId(int id) {
     case TOAST_ADMIN_REQUIRED:
         g_toastTitle = L"需要管理员权限";
         g_toastBody = L"请完全退出游戏和本程序，再右键本程序选择「以管理员身份运行」；游戏和战网若已提权，本程序也必须提权。";
+        break;
+    case TOAST_INJECT_HINT:
+        g_toastTitle = L"已自动开启注入模式";
+        g_toastBody = L"机器较慢，请在一分钟内重开游戏；超时会恢复默认。注入可能需给杀软加白名单。";
         break;
     }
     if (!g_toast) {
