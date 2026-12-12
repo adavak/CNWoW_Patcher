@@ -226,6 +226,29 @@ def scan_offsets(exe_path, pid=None):
         if not sig_rva:
             raise SystemExit("registration signature (sete bl + store) not found")
 
+        # 2.5) violenceLevel 回调：zhCN/koKR 把档位上限写成 1（绿血）。
+        #      cmp eax,4; je L1; mov ecx,2; cmp eax,1; jne L2; L1: mov ecx,1;
+        #      L2: mov eax,[rip+disp]  -> 运行时 violenceLevel 全局。
+        violence_rva = None
+        for i in range(n - 26):
+            if text[i:i + 3] != b"\x83\xf8\x04" or text[i + 3] != 0x74:
+                continue
+            if text[i + 5] != 0xB9 or struct.unpack_from("<I", text, i + 6)[0] != 2:
+                continue
+            if text[i + 10:i + 13] != b"\x83\xf8\x01" or text[i + 13] != 0x75:
+                continue
+            if text[i + 15] != 0xB9 or struct.unpack_from("<I", text, i + 16)[0] != 1:
+                continue
+            if text[i + 20:i + 22] != b"\x8b\x05":
+                continue
+            if i + 5 + struct.unpack_from("<b", text, i + 4)[0] != i + 15:
+                continue
+            if i + 15 + struct.unpack_from("<b", text, i + 14)[0] != i + 20:
+                continue
+            disp = struct.unpack_from("<i", text, i + 22)[0]
+            violence_rva = text_va + i + 26 + disp
+            break
+
         # 3) svc 指针：同一个 CVar 块内，默认值字节前 0xB8。
         #    服务对象在 +0x88 处保存 overrideArchive 名字，紧随其后是
         #    1.0/1/1 三元组；svc_value_off 就是这个偏移。
@@ -272,6 +295,7 @@ def scan_offsets(exe_path, pid=None):
             "str_rva": str_rva, "refs": refs,
             "sig_rva": sig_rva, "uncensor_rva": uncensor_rva,
             "svc_rva": svc_rva, "svc_value_off": svc_value_off,
+            "violence_rva": violence_rva,
             "region_rva": region_rva, "region_cands": region_cands,
         }
     finally:
@@ -310,32 +334,40 @@ def write_ini(path, section, values, version, sha):
     eol_default = "\r\n" if b"\r\n" in raw else "\n"
     keys = {"uncensor_rva": "0x%X", "svc_rva": "0x%X",
             "region_rva": "0x%X", "sig_rva": "0x%X",
-            "svc_value_off": "0x%X"}
+            "svc_value_off": "0x%X", "violence_rva": "0x%X"}
+    seen_viol = False
     for line in lines:
         s = line.strip()
         eol = "\r\n" if line.endswith("\r\n") else "\n"
         m = re.match(r"^\[(.+?)\]$", s)
         if m:
-            # 旧 ini 没有 svc_value_off 行时，在节末尾补上
+            # 旧 ini 没有 svc_value_off / violence_rva 行时，在节末尾补上
             if cur == section and not seen_svc:
                 out.append(f"svc_value_off = {keys['svc_value_off'] % values['svc_value_off']}{eol_default}")
                 seen_svc = True
+            if cur == section and not seen_viol:
+                out.append(f"violence_rva = {keys['violence_rva'] % values['violence_rva']}{eol_default}")
+                seen_viol = True
             cur = m.group(1)
         if cur == section:
             found = True
-            m2 = re.match(r"^(\s*)(uncensor_rva|svc_rva|region_rva|sig_rva|svc_value_off)(\s*=\s*)(\S+)", line)
+            m2 = re.match(r"^(\s*)(uncensor_rva|svc_rva|region_rva|sig_rva|svc_value_off|violence_rva)(\s*=\s*)(\S+)", line)
             if m2:
                 key = m2.group(2)
                 if key == "svc_value_off":
                     seen_svc = True
+                elif key == "violence_rva":
+                    seen_viol = True
                 line = f"{m2.group(1)}{key}{m2.group(3)}{keys[key] % values[key]}{eol}"
-            elif re.match(r"^\s*;\s*version\s*=", line):
-                line = f"; version = {version}{eol}"
-            elif re.match(r"^\s*;\s*sha256\s*=", line):
-                line = f"; sha256  = {sha}{eol}"
+            elif re.match(r"^\s*;?\s*version\s*=", line):
+                line = f"version = {version}{eol}"
+            elif re.match(r"^\s*;?\s*sha256\s*=", line):
+                line = f"sha256  = {sha}{eol}"
         out.append(line)
     if cur == section and not seen_svc:
         out.append(f"svc_value_off = {keys['svc_value_off'] % values['svc_value_off']}{eol_default}")
+    if cur == section and not seen_viol:
+        out.append(f"violence_rva = {keys['violence_rva'] % values['violence_rva']}{eol_default}")
     if not found:
         raise SystemExit(f"section [{section}] not found in {path}")
     open(path, "wb").write("".join(out).encode(enc))
@@ -397,6 +429,7 @@ def main():
     print(f"uncensor_rva = 0x{r['uncensor_rva']:X}")
     print(f"svc_rva      = 0x{r['svc_rva']:X}  (uncensor - 0xB8)")
     print(f"svc_value_off = 0x{r['svc_value_off']:X}" if r["svc_value_off"] else "svc_value_off = ? (pattern not found)")
+    print(f"violence_rva = 0x{r['violence_rva']:X}" if r["violence_rva"] else "violence_rva = ? (pattern not found)")
     if r["region_cands"]:
         print("region candidates (getter, data rva, direct callers):")
         for g, d, c in r["region_cands"][:6]:
@@ -408,7 +441,7 @@ def main():
     print("python dict:")
     print("  " + repr({k: (hex(v) if isinstance(v, int) else v)
                       for k, v in r.items() if k in
-                      ("sig_rva", "uncensor_rva", "svc_rva", "svc_value_off", "region_rva")}))
+                      ("sig_rva", "uncensor_rva", "svc_rva", "svc_value_off", "violence_rva", "region_rva")}))
 
     if args.write:
         if not r["svc_value_off"]:
@@ -421,6 +454,7 @@ def main():
             "uncensor_rva": r["uncensor_rva"], "svc_rva": r["svc_rva"],
             "region_rva": r["region_rva"] or 0, "sig_rva": r["sig_rva"],
             "svc_value_off": r["svc_value_off"],
+            "violence_rva": r["violence_rva"] or 0,
         }, file_version(exe) or "?", sha256(exe))
         print(f"\nwritten to {args.ini} [{section}]")
 

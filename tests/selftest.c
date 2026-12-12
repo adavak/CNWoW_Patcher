@@ -64,6 +64,24 @@ int main(void) {
               "saved ini reads back");
         DeleteFileW(tmpIni);
     }
+    {
+        // version / sha256 以字符串键保存在 ini 里；sig 通过时日志直接引用。
+        wchar_t tmpIni[512] = L"";
+        DWORD tn = GetTempPathW(512, tmpIni);
+        if (tn && tn < 500) wcscat(tmpIni, L"cnwow_selftest_build.tmp");
+        DeleteFileW(tmpIni);
+        FILE *bf = _wfopen(tmpIni, L"wb");
+        if (bf) {
+            fputs("[retail]\nversion = 12.1.7.71401\nsha256  = ABCDEF\n", bf);
+            fclose(bf);
+        }
+        wchar_t bv[64] = L"", bs[80] = L"";
+        check(IniGetString(tmpIni, L"retail", L"version", bv, 64) &&
+              wcscmp(bv, L"12.1.7.71401") == 0, "ini version string");
+        check(IniGetString(tmpIni, L"retail", L"sha256", bs, 80) &&
+              wcscmp(bs, L"ABCDEF") == 0, "ini sha256 string");
+        DeleteFileW(tmpIni);
+    }
 
     ClientOffsets off = { 1, 2, 0, 3, 4 };
     check(OffReady(&off) == TRUE, "OffReady ignores diagnostic region");
@@ -88,6 +106,25 @@ int main(void) {
     check(ExactB1TableAt(table, sizeof(table), 3 * 8) == 1, "ExactB1TableAt hit");
     check(HasHashPairCluster(table, 0, sizeof(table), PAIR_65, PAIR_84) == 0,
           "HasHashPairCluster miss");
+
+    // violenceLevel 回调签名：应能从 mov eax,[rip+disp] 取出档位全局偏移。
+    {
+        BYTE vcode[0x140];
+        memset(vcode, 0xCC, sizeof(vcode));
+        static const BYTE vpat[] = {
+            0x83,0xF8,0x04,0x74,0x0A,0xB9,0x02,0x00,0x00,0x00,
+            0x83,0xF8,0x01,0x75,0x05,0xB9,0x01,0x00,0x00,0x00,
+            0x8B,0x05
+        };
+        memcpy(vcode + 0x20, vpat, sizeof(vpat));
+        int vd = 0x100;
+        memcpy(vcode + 0x20 + 22, &vd, 4);
+        check(FindViolenceRva(vcode, sizeof(vcode)) == 0x20 + 26 + 0x100,
+              "violence signature finds global");
+        vcode[0x20 + 13] = 0x74;  // jne 改 je，分支不再跳过 mov ecx,1
+        check(FindViolenceRva(vcode, sizeof(vcode)) == 0,
+              "violence signature rejects broken branch");
+    }
 
     BYTE *b0 = (BYTE*)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     BYTE *b1 = (BYTE*)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
