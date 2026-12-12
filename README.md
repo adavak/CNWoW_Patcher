@@ -7,21 +7,21 @@ Use CN archive models on international World of Warcraft clients. C / Win32 sing
 Run `WoW Harmonizer.exe` in the background; start the game from Battle.net.
 
 - Supports Retail, Classic Era / SoD, Anniversary, Classic and Forever. First run scans offsets; client updates rescan.
-- If the game runs elevated (launched as administrator through Battle.net or a launcher), run WoW Harmonizer as administrator too; otherwise it cannot write to the game process.
+- If the game runs elevated, run WoW Harmonizer as administrator too; otherwise it cannot write to the game process.
 - Multiple game clients can run at once; only one WoW Harmonizer, relaunching brings the existing window forward.
-- Signature and writable-section checks before writing; failures rescan the offsets.
+- Signature and writable-section checks run before writing; failures rescan the offsets.
 - Status line shows the newest client's read-back result; log: `%LOCALAPPDATA%\WoW Harmonizer\wowharmonizer_pin.log`.
 
 ## How it works
 
-- **Harmonize**: for 20 seconds after launch (10 seconds full-speed, then a 50 ms low-frequency tail), keep writing the `overrideArchive` default byte to 1 and normalize the service-object views to 1; Classic-family clients only get validated numeric fields. Region is never touched.
-- **Safety**: the code section is Warden-protected, so only data is changed; targets are checked against writable PE sections. After the window, read back the default byte and value triple. If the read landed before the write, restart the game.
+- **Harmonize**: for 20 seconds after launch (10 seconds full-speed, then a 50 ms tail), keep writing the `overrideArchive` default byte to 1 and normalize the service-object views to 1; Classic-family clients only get validated numeric fields. Region is never touched.
+- **Safety**: only data is changed; targets are checked against writable PE sections. After the window, read back the default byte and value triple. If the read landed before the write, restart the game.
 
 ## Offsets
 
-At release time `WoW Harmonizer.ini` is compiled into the exe as the built-in defaults; offsets found by auto-scan are written to `%LOCALAPPDATA%\WoW Harmonizer\WoW Harmonizer.ini`, so the program can live in a read-only, non-ASCII or Program Files folder and still update itself.
+At release time `WoW Harmonizer.ini` is compiled into the exe as built-in defaults; auto-scanned offsets go to `%LOCALAPPDATA%\WoW Harmonizer\WoW Harmonizer.ini`, so the program can live in a read-only, non-ASCII or Program Files folder and still update itself.
 
-To override manually, put `WoW Harmonizer.ini` next to the exe; it is used only when newer than both the current exe and the cache (a leftover ini from a previous install is ignored). Both files use the same per-client sections:
+A manual override next to the exe is used only when newer than both the exe and the cache. Both files use the same per-client sections:
 
 | Key | Meaning |
 |---|---|
@@ -31,7 +31,7 @@ To override manually, put `WoW Harmonizer.ini` next to the exe; it is used only 
 | `sig_rva` | registration code `sete bl` (`0F 94 C3`) signature |
 | `svc_value_off` | default-value field offset inside the service object (default `0x120`) |
 
-`version` / `sha256` comments are for manual reference only; `.build.info` is read only while scanning, to fill them. A signature failure triggers a rescan. Manual scan: reach the login screen, then run `python tools/scan_offsets.py --write` (requires `pefile`); `region_rva` is diagnostic only.
+`version` / `sha256` are informational; `.build.info` is read only while scanning. A signature failure triggers a rescan. Manual scan: reach the login screen, then run `python tools/scan_offsets.py --write` (requires `pefile`); `region_rva` is diagnostic only.
 
 ## Build
 

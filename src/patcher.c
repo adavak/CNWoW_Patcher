@@ -44,7 +44,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.32.0"
+#define APP_VER  L"v1.35.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
@@ -76,6 +76,8 @@ enum { TOAST_INI_WARN, TOAST_OFFSETS_CAPTURED, TOAST_CLIENT_UPDATED,
 #define SLIDE_HANDLE_W 12
 #define SLIDE_HANDLE_H 30
 #define CLOSE_SECONDS 20
+#define BREATH_CYCLE_MS 10000
+#define BREATH_LIT_MS 8000
 
 static HWND g_hwnd, g_hwndLog;
 static HWND g_btnStart, g_lblStatus, g_dotStatus, g_lblHint;
@@ -90,7 +92,7 @@ static wchar_t g_logBuf[64][160];
 static int g_logCount = 0;
 static int g_logHead = 0;
 static int g_logStart = 0;
-static BOOL g_thrRunning = TRUE;
+static volatile BOOL g_thrRunning = TRUE;
 static CRITICAL_SECTION g_pinCS;
 
 #define MAX_PROC 16
@@ -101,6 +103,8 @@ static CRITICAL_SECTION g_pinCS;
 #define PATCH_ACTIVE_MS 20000
 #define PATCH_FULL_MS   10000
 #define PIN_RETRY_MS    1000  // retry interval after a pin thread fails
+// Default offset of the overrideArchive numeric triple inside the service object (12.x layout).
+#define DEFAULT_SVC_VALUE_OFF 0x120
 typedef struct {
     DWORD pid;
     ULONGLONG start;
@@ -111,6 +115,7 @@ typedef struct {
     int vCvar;      // same
     int state;      // 0 pending, 1 applicable, 2 skipped
     int code;       // skip reason when state=2: 2 saved, 4 unsupported, 5 window passed, 7 access denied
+    BOOL probeDone; // out-of-window read-only state probe already ran
 } PinRec;
 static PinRec g_pinPids[MAX_PROC];
 static int g_pinN = 0;
@@ -207,6 +212,20 @@ typedef struct {
     HANDLE UniqueProcessId;
 } SPI_HEAD;
 
+// Reuse one process-enumeration buffer: the watcher runs every 25 ms and a
+// malloc/free of 2 MB per round spends most of its time in the heap. Two
+// resident threads plus the UI thread call this, so serialize with one lock
+// (a single NtQuerySystemInformation call takes well under a millisecond).
+static BYTE *g_procBuf = NULL;
+static ULONG g_procBufSize = 0;
+static CRITICAL_SECTION g_procBufCS;
+static INIT_ONCE g_procBufOnce = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK ProcBufCsInit(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_procBufCS);
+    return TRUE;
+}
+
 static int FindProcessesFast(BOOL (*match)(const wchar_t*), DWORD *pids, int max) {
 #ifdef _WIN64
     typedef LONG (WINAPI *NtQSI)(ULONG, PVOID, ULONG, PULONG);
@@ -217,37 +236,44 @@ static int FindProcessesFast(BOOL (*match)(const wchar_t*), DWORD *pids, int max
         qsi = (NtQSI)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
     }
     if (!qsi) return -1;
-    ULONG size = 2 << 20;
-    BYTE *buf = NULL;
-    for (int tries = 0; tries < 8; tries++) {
-        buf = malloc(size);
-        if (!buf) return -1;
-        ULONG ret = 0;
-        LONG st = qsi(5, buf, size, &ret);  // SystemProcessInformation
-        if (st == 0) break;
-        free(buf);
-        buf = NULL;
-        if ((ULONG)st != 0xC0000004UL) return -1;  // no retry for anything other than STATUS_INFO_LENGTH_MISMATCH
-        size = ret + 0x10000;
-    }
-    if (!buf) return -1;
-    int n = 0;
-    BYTE *p = buf;
-    for (;;) {
-        SPI_HEAD *spi = (SPI_HEAD*)p;
-        if (spi->ImageName.Buffer && spi->ImageName.Length >= 2) {
-            wchar_t name[64];
-            int len = spi->ImageName.Length / (int)sizeof(wchar_t);
-            if (len > 63) len = 63;
-            memcpy(name, spi->ImageName.Buffer, len * sizeof(wchar_t));
-            name[len] = 0;
-            if (match(name) && n < max) pids[n++] = (DWORD)(ULONG_PTR)spi->UniqueProcessId;
+    InitOnceExecuteOnce(&g_procBufOnce, ProcBufCsInit, NULL, NULL);
+    EnterCriticalSection(&g_procBufCS);
+    int result = -1;
+    ULONG size = g_procBufSize >= (2u << 20) ? g_procBufSize : (2u << 20);
+    for (int tries = 0; tries < 8 && result < 0; tries++) {
+        if (g_procBufSize < size) {
+            BYTE *nb = (BYTE*)realloc(g_procBuf, size);
+            if (!nb) break;
+            g_procBuf = nb;
+            g_procBufSize = size;
         }
-        if (!spi->NextEntryOffset) break;
-        p += spi->NextEntryOffset;
+        ULONG ret = 0;
+        LONG st = qsi(5, g_procBuf, size, &ret);  // SystemProcessInformation
+        if (st == 0) {
+            int n = 0;
+            BYTE *p = g_procBuf;
+            for (;;) {
+                SPI_HEAD *spi = (SPI_HEAD*)p;
+                if (spi->ImageName.Buffer && spi->ImageName.Length >= 2) {
+                    wchar_t name[64];
+                    int len = spi->ImageName.Length / (int)sizeof(wchar_t);
+                    if (len > 63) len = 63;
+                    memcpy(name, spi->ImageName.Buffer, len * sizeof(wchar_t));
+                    name[len] = 0;
+                    if (match(name) && n < max) pids[n++] = (DWORD)(ULONG_PTR)spi->UniqueProcessId;
+                }
+                if (!spi->NextEntryOffset) break;
+                p += spi->NextEntryOffset;
+            }
+            result = n;
+        } else if ((ULONG)st != 0xC0000004UL) {
+            break;  // no retry for anything other than STATUS_INFO_LENGTH_MISMATCH
+        } else {
+            size = ret + 0x10000;
+        }
     }
-    free(buf);
-    return n;
+    LeaveCriticalSection(&g_procBufCS);
+    return result;
 #else
     return -1;
 #endif
@@ -297,7 +323,6 @@ static int GetProcessPath(DWORD pid, wchar_t *buf, int cap) {
     CloseHandle(h);
     return ok ? (int)sz : 0;
 }
-
 
 static void PinLog(const char *fmt, ...);
 
@@ -423,6 +448,9 @@ static void TrimPinLog(const wchar_t *path) {
             // The current session's "session start" is not written yet: keep 19
             // old sessions, plus the current one = 20.
             if (++found == PIN_LOG_MAX_SESSIONS - 1) { keep = start; break; }
+        } else if (end - start >= mlen + 13 && memcmp(buf + start + 13, marker, mlen) == 0) {
+            // PinLog prefixes every message with "HH:MM:SS.mmm " (13 bytes).
+            if (++found == PIN_LOG_MAX_SESSIONS - 1) { keep = start; break; }
         }
         end = start;
     }
@@ -442,6 +470,13 @@ static void TrimPinLog(const wchar_t *path) {
 }
 
 static FILE *g_pinLog = NULL;
+static CRITICAL_SECTION g_pinFileCS;
+static INIT_ONCE g_pinFileOnce = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK PinLogCsInit(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_pinFileCS);
+    return TRUE;
+}
 static wchar_t g_pinLogPath[MAX_PATH];
 static wchar_t g_pinLogDir[MAX_PATH];
 
@@ -477,32 +512,41 @@ static void PinLogInit(void) {
     }
 }
 static void PinLog(const char *fmt, ...) {
+    InitOnceExecuteOnce(&g_pinFileOnce, PinLogCsInit, NULL, NULL);
+    EnterCriticalSection(&g_pinFileCS);
     if (!g_pinLog) PinLogInit();
-    if (!g_pinLog) return;
-    SYSTEMTIME st; GetLocalTime(&st);
-    fprintf(g_pinLog, "%02d:%02d:%02d.%03d ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-    va_list ap; va_start(ap, fmt); vfprintf(g_pinLog, fmt, ap); va_end(ap);
-    char nl = (char)10;
-    fputc(nl, g_pinLog); fflush(g_pinLog);
+    if (g_pinLog) {
+        SYSTEMTIME st; GetLocalTime(&st);
+        fprintf(g_pinLog, "%02d:%02d:%02d.%03d ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+        va_list ap; va_start(ap, fmt); vfprintf(g_pinLog, fmt, ap); va_end(ap);
+        char nl = (char)10;
+        fputc(nl, g_pinLog); fflush(g_pinLog);
+    }
+    LeaveCriticalSection(&g_pinFileCS);
 }
 // Wide-argument log lines go through UTF-8: narrow printf's %ls stops at the first
 // non-ASCII character in the C locale, hiding non-ASCII ini/game paths.
 static void PinLogW(const wchar_t *fmt, ...) {
+    InitOnceExecuteOnce(&g_pinFileOnce, PinLogCsInit, NULL, NULL);
+    EnterCriticalSection(&g_pinFileCS);
     if (!g_pinLog) PinLogInit();
-    if (!g_pinLog) return;
-    wchar_t wbuf[1024];
-    va_list ap; va_start(ap, fmt);
-    _vsnwprintf(wbuf, 1024, fmt, ap);
-    va_end(ap);
-    wbuf[1023] = 0;
-    char u8[4096];
-    int n = WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, u8, sizeof(u8), NULL, NULL);
-    if (n <= 1) return;
-    SYSTEMTIME st; GetLocalTime(&st);
-    fprintf(g_pinLog, "%02d:%02d:%02d.%03d ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-    fwrite(u8, 1, (size_t)n - 1, g_pinLog);
-    char nl = (char)10;
-    fputc(nl, g_pinLog); fflush(g_pinLog);
+    if (g_pinLog) {
+        wchar_t wbuf[1024];
+        va_list ap; va_start(ap, fmt);
+        _vsnwprintf(wbuf, 1024, fmt, ap);
+        va_end(ap);
+        wbuf[1023] = 0;
+        char u8[4096];
+        int n = WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, u8, sizeof(u8), NULL, NULL);
+        if (n > 1) {
+            SYSTEMTIME st; GetLocalTime(&st);
+            fprintf(g_pinLog, "%02d:%02d:%02d.%03d ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+            fwrite(u8, 1, (size_t)n - 1, g_pinLog);
+            char nl = (char)10;
+            fputc(nl, g_pinLog); fflush(g_pinLog);
+        }
+    }
+    LeaveCriticalSection(&g_pinFileCS);
 }
 
 // ---- Offset config ----
@@ -619,6 +663,15 @@ static BOOL IniTryFile(const wchar_t *ini, const wchar_t *section, const wchar_t
         return FALSE;
     }
     return TRUE;
+}
+// String key reader: an empty ini means the embedded resource. Used by version / sha256.
+static BOOL IniGetString(const wchar_t *ini, const wchar_t *section, const wchar_t *key,
+                         wchar_t *out, DWORD cap) {
+    if (out && cap) out[0] = 0;
+    if (!out || cap < 2) return FALSE;
+    if (!ini || !ini[0]) return ResIniWide(section, key, out, cap);
+    DWORD n = GetPrivateProfileStringW(section, key, L"", out, cap, ini);
+    return n > 0 && out[0] != 0;
 }
 static BOOL IniTryRes(const wchar_t *section, const wchar_t *key, BOOL small, DWORD *out) {
     wchar_t buf[64] = L"";
@@ -962,6 +1015,21 @@ static const wchar_t *SectionForKind(ClientKind k) {
     default: return NULL;
     }
 }
+// Read the client build recorded in the active ini layer. When the signature
+// check passes the client is the recorded build, so the log reuses version and
+// sha256 instead of hashing Wow.exe (100+ MB) again during the startup window.
+static BOOL ReadRecordedBuild(ClientKind kind, wchar_t *ver, DWORD vcap, wchar_t *sha, DWORD scap) {
+    const wchar_t *sec = SectionForKind(kind);
+    if (!sec || !ver || !vcap || !sha || !scap) return FALSE;
+    BOOL v = FALSE, s = FALSE;
+    if (g_iniActivePath[0]) {
+        v = IniGetString(g_iniActivePath, sec, L"version", ver, vcap);
+        s = IniGetString(g_iniActivePath, sec, L"sha256", sha, scap);
+    }
+    if (!v) v = IniGetString(NULL, sec, L"version", ver, vcap);
+    if (!s) s = IniGetString(NULL, sec, L"sha256", sha, scap);
+    return v && s;
+}
 
 static const char *BuildToken(char *line, int idx) {
     char *p = line;
@@ -1121,7 +1189,7 @@ static BOOL SaveOffsetsTo(const wchar_t *ini, const wchar_t *sec, const ClientMe
 
     wchar_t blockW[2048];
     _snwprintf(blockW, 2048,
-        L"[%ls]\n; %ls %ls (%ls)\n; version = %ls\n; sha256  = %ls\n"
+        L"[%ls]\n; %ls %ls (%ls)\nversion = %ls\nsha256  = %ls\n"
         L"uncensor_rva = 0x%lX\nsvc_rva      = 0x%lX\nregion_rva   = 0x%lX\nsig_rva      = 0x%lX\nsvc_value_off = 0x%lX\n\n",
         sec, meta->label, meta->dir, meta->product, ver, sha,
         (unsigned long)o->uncensor_rva, (unsigned long)o->svc_rva,
@@ -1173,7 +1241,8 @@ static BOOL SaveOffsetsTo(const wchar_t *ini, const wchar_t *sec, const ClientMe
     }
 
     wchar_t tmp[1280];
-    _snwprintf(tmp, 1280, L"%ls.tmp", ini);
+    // Include the PID so multiple instances never race on the same temp file.
+    _snwprintf(tmp, 1280, L"%ls.%lu.tmp", ini, (unsigned long)GetCurrentProcessId());
     FILE *w = _wfopen(tmp, L"wb");
     if (!w) {
         PinLogW(L"ini save open failed path=%ls", tmp);
@@ -1373,7 +1442,7 @@ static void SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLO
     BYTE obj[0x400];
     SIZE_T got = ReadObjPrefix(h, svcObj, obj, sizeof(obj));
     if (got < 12 || !ObjHasName(h, obj, got)) return;
-    if (!voff) voff = 0x120;
+    if (!voff) voff = DEFAULT_SVC_VALUE_OFF;
     DWORD cur[3] = {0};
     BYTE *curPtr = (BYTE*)(ULONG_PTR)svcObj + voff;
     if (!ReadProcessMemory(h, curPtr, cur, sizeof(cur), &got) || got != sizeof(cur)) {
@@ -1428,7 +1497,7 @@ static void SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLO
 // Normal priority; it does not steal CPU from the game.
 static DWORD WINAPI HarmonizeWriter(LPVOID param) {
     PinArg *a = (PinArg*)param;
-    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, a->pid);
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | SYNCHRONIZE, FALSE, a->pid);
     if (h) {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
         unsigned char one = 1;
@@ -1524,7 +1593,7 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
         PinMarkAccessFail(pid, "base", GetLastError());
         return 0;
     }
-    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, pid);
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | SYNCHRONIZE, FALSE, pid);
     if (!h) {
         PinMarkAccessFail(pid, "open", GetLastError());
         return 0;
@@ -1615,6 +1684,17 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
             LogMsg(L"Client updated; offsets re-captured but the settings could not be written; using them for this session.");
             ShowIniSaveWarn();
         }
+        // Signature matches the ini record: this is the recorded build. Reuse
+        // the stored version / sha256 in the log; do not recompute the hash.
+        if (ok) {
+            wchar_t bver[64] = L"?", bsha[80] = L"?";
+            if (ReadRecordedBuild(kind, bver, 64, bsha, 80))
+                PinLog("build pid=%lu version=%ls sha256=%ls (ini record)",
+                       (unsigned long)pid, bver, bsha);
+            else
+                PinLog("build pid=%lu version=? sha256=? (ini record missing; not computed)",
+                       (unsigned long)pid);
+        }
     }
     // Region is probed for diagnostics only; it is never pressed or gated on.
     {
@@ -1633,7 +1713,7 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
         // writes are pointless, so let go.
         if (ct && ageMs >= PATCH_ACTIVE_MS) {
             // Too late to write, but read the current memory to report the real state.
-            DWORD voff = off->svc_value_off ? off->svc_value_off : 0x120;
+            DWORD voff = off->svc_value_off ? off->svc_value_off : DEFAULT_SVC_VALUE_OFF;
             int vDefault = 3, vCvar = 3;
             unsigned char db = 0;
             if (ReadProcessMemory(h, base + off->uncensor_rva, &db, 1, NULL))
@@ -1733,7 +1813,7 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
     }
     SvcNormalize(h, base, off->svc_rva, off->svc_value_off, &oneStr, fullViews);
     // Read back: default byte and the service-object value triple.
-    DWORD voff = off->svc_value_off ? off->svc_value_off : 0x120;
+    DWORD voff = off->svc_value_off ? off->svc_value_off : DEFAULT_SVC_VALUE_OFF;
     int vDefault = 3, vCvar = 3;
     unsigned char db = 0;
     if (ReadProcessMemory(h, base + rva, &db, 1, NULL))
@@ -1801,9 +1881,14 @@ static BOOL PinOnce(DWORD pid) {
         if (g_pinPids[i].pid == pid && g_pinPids[i].start == st) { idx = i; break; }
     }
     if (idx >= 0) {
-        // A running thread, an unexpired retry throttle, or a process past
-        // the window: do not start another thread.
-        if (g_pinPids[idx].active || now - g_pinPids[idx].lastTry < PIN_RETRY_MS || !inWindow) {
+        // A running thread or an unexpired retry throttle: do not start another.
+        if (g_pinPids[idx].active || now - g_pinPids[idx].lastTry < PIN_RETRY_MS) {
+            LeaveCriticalSection(&g_pinCS);
+            return FALSE;
+        }
+        // Past the write window: allow one read-only state probe so reopening
+        // the tool can display the current state instead of "game running".
+        if (!inWindow && g_pinPids[idx].probeDone) {
             LeaveCriticalSection(&g_pinCS);
             return FALSE;
         }
@@ -1827,9 +1912,11 @@ static BOOL PinOnce(DWORD pid) {
         g_pinPids[idx].vCvar = 0;
         g_pinPids[idx].state = 0;
         g_pinPids[idx].code = 0;
+        g_pinPids[idx].probeDone = FALSE;
     }
     g_pinPids[idx].active = TRUE;
     g_pinPids[idx].lastTry = now;
+    if (!inWindow) g_pinPids[idx].probeDone = TRUE;  // out-of-window thread probes once
     LeaveCriticalSection(&g_pinCS);
     HANDLE t = CreateThread(NULL, 0, HarmonizePinThread, (LPVOID)(ULONG_PTR)pid, 0, NULL);
     if (t) { CloseHandle(t); return TRUE; }
@@ -1893,6 +1980,7 @@ static ULONGLONG g_toastStartTick;
 static const wchar_t *g_toastTitle = L"";
 static const wchar_t *g_toastBody = L"";
 static ULONGLONG g_breathStart = 0;
+static BOOL g_breathLit = FALSE;
 static BOOL g_hintShown = FALSE;
 static void SetDot(HWND dot, COLORREF *store, COLORREF c) {
     if (*store == c) return;
@@ -2524,18 +2612,15 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int bx = (W - 600) / 2;
         if (bx < 10) bx = 10;
 
-
         CreateWindowExW(0, L"STATIC", L"Start the game from Battle.net; keep this tool running in the background",
             WS_CHILD | WS_VISIBLE | SS_CENTER, 0, 21, W, 30, hwnd, (HMENU)IDC_TOP_LBL, NULL, NULL);
         HWND topLbl = GetDlgItem(hwnd, IDC_TOP_LBL);
         SendMessageW(topLbl, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
 
-
         g_btnStart = CreateWindowExW(0, L"BUTTON", kOpenBnetText,
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, bx, 114, 600, 69, hwnd, (HMENU)IDC_START_BTN, NULL, NULL);
         SendMessageW(g_btnStart, WM_SETFONT, (WPARAM)g_fontTitle, TRUE);
         SetClassLongPtrW(g_btnStart, GCLP_HCURSOR, (LONG_PTR)LoadCursorW(NULL, IDC_HAND));
-
 
         g_dotStatus = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
             bx, 207, 18, 18, hwnd, (HMENU)IDC_STATUS_DOT, NULL, NULL);
@@ -2545,14 +2630,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         Subclass(g_btnStart);
 
-
         g_lblHint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_CENTERIMAGE | SS_NOTIFY,
             bx, 292, 600, 33, hwnd, (HMENU)IDC_HINT_LBL, NULL, NULL);
         SendMessageW(g_lblHint, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         Subclass(g_lblHint);
         SetWindowTextW(g_lblHint, L"Problems? Right-click here.");
         g_hintColor = COL_GOLD;
-
 
         memset(&g_nid, 0, sizeof(g_nid));
         g_nid.cbSize = sizeof(g_nid);
@@ -2641,10 +2724,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             double breath = 1.0;
             if (g_slidePos == 0 && !g_slideDragging && !g_closeWait && !g_closeAt && !g_btnHover) {
-                ULONGLONG cyc = (GetTickCount64() - g_breathStart) % 10000;
-                if (cyc < 8000) breath = 0.0;
+                ULONGLONG cyc = (GetTickCount64() - g_breathStart) % BREATH_CYCLE_MS;
+                if (cyc < BREATH_LIT_MS) breath = 0.0;
                 else {
-                    double t = (double)(cyc - 8000) / 2000.0;
+                    double t = (double)(cyc - BREATH_LIT_MS) / (double)(BREATH_CYCLE_MS - BREATH_LIT_MS);
                     breath = sin(t * 3.14159265358979323846);
                 }
             }
@@ -2783,8 +2866,15 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
             if (g_btnStart && g_slidePos == 0 && !g_slideDragging &&
-                !g_closeWait && !g_closeAt && !g_btnHover)
-                InvalidateRect(g_btnStart, NULL, FALSE);
+                !g_closeWait && !g_closeAt && !g_btnHover) {
+                // The handle pulse only exists in the last 2 s of each cycle:
+                // repaint while lit and once more when it goes dark instead of
+                // repainting the whole button 20 times per second while idle.
+                ULONGLONG cyc = (GetTickCount64() - g_breathStart) % BREATH_CYCLE_MS;
+                BOOL lit = (cyc >= BREATH_LIT_MS);
+                if (lit || g_breathLit) InvalidateRect(g_btnStart, NULL, FALSE);
+                g_breathLit = lit;
+            }
             return 0;
         }
         UpdateUI();
@@ -2871,7 +2961,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         g_thrRunning = FALSE;
         TrayHide();
-        DeleteCriticalSection(&g_logCS);
+        // g_logCS is intentionally not deleted: worker threads may still log.
         PostQuitMessage(0);
         return 0;
     }
