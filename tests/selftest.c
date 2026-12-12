@@ -65,6 +65,42 @@ int main(void) {
         DeleteFileW(tmpIni);
     }
     {
+        // 设置持久化：只改 inject/inject_ver/exit_after_game 行，保留注释与其余键；
+        // 文件不存在时创建只含 [retail] 的最小段。
+        wchar_t tmpIni[512] = L"";
+        DWORD tn = GetTempPathW(512, tmpIni);
+        if (tn && tn < 500) wcscat(tmpIni, L"cnwow_selftest_inject.tmp");
+        DeleteFileW(tmpIni);
+        const char *src = "; note\r\n[retail]\r\nuncensor_rva = 0x55\r\ninject = 1\r\ninject_ver = old\r\n\r\n[forever]\r\ninject = 1\r\n";
+        FILE *sf = _wfopen(tmpIni, L"wb");
+        if (sf) { fwrite(src, 1, strlen(src), sf); fclose(sf); }
+        check(IniWriteSettings(tmpIni, FALSE, TRUE), "settings write saves ini");
+        DWORD iv = 1;
+        wchar_t ivs[64] = L"";
+        check(IniTryFile(tmpIni, L"retail", L"inject", TRUE, &iv) && iv == 0 &&
+              IniTryFile(tmpIni, L"forever", L"inject", TRUE, &iv) && iv == 0,
+              "settings write updates all sections");
+        check(IniTryFile(tmpIni, L"retail", L"exit_after_game", TRUE, &iv) && iv == 1,
+              "settings write adds exit key");
+        check(IniGetString(tmpIni, L"retail", L"inject_ver", ivs, 64) &&
+              wcscmp(ivs, APP_VER) == 0, "settings write updates version");
+        {
+            char buf[512] = "";
+            FILE *rf = _wfopen(tmpIni, L"rb");
+            if (rf) { size_t rn = fread(buf, 1, sizeof(buf) - 1, rf); buf[rn] = 0; fclose(rf); }
+            check(strstr(buf, "; note\r\n") != NULL &&
+                  strstr(buf, "uncensor_rva = 0x55\r\n") != NULL,
+                  "settings write keeps other lines");
+        }
+        DeleteFileW(tmpIni);
+        check(IniWriteSettings(tmpIni, TRUE, TRUE), "settings write creates minimal ini");
+        iv = 0;
+        check(IniTryFile(tmpIni, L"retail", L"inject", TRUE, &iv) && iv == 1 &&
+              IniTryFile(tmpIni, L"retail", L"exit_after_game", TRUE, &iv) && iv == 1,
+              "settings write reads back minimal ini");
+        DeleteFileW(tmpIni);
+    }
+    {
         // version / sha256 以字符串键保存在 ini 里；sig 通过时日志直接引用。
         wchar_t tmpIni[512] = L"";
         DWORD tn = GetTempPathW(512, tmpIni);

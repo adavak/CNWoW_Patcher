@@ -51,7 +51,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.35.1"
+#define APP_VER  L"v1.36.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
@@ -64,6 +64,9 @@
 #define IDM_FEEDBACK_GITHUB 2100
 #define IDM_FEEDBACK_QQ     2101
 #define IDM_FEEDBACK_LOG    2102
+#define IDM_INJECT_TOGGLE   2103
+#define IDM_EXIT_AFTER_GAME 2104
+#define EXIT_AFTER_GAME_SECS 120
 
 #define WM_TRAYICON  (WM_APP + 1)
 #define WM_APP_LOG   (WM_APP + 3)
@@ -74,10 +77,12 @@
 #define TOAST_W 580
 #define TOAST_H 104
 enum { TOAST_INI_WARN, TOAST_OFFSETS_CAPTURED, TOAST_CLIENT_UPDATED,
-       TOAST_QQ_COPIED, TOAST_ADMIN_REQUIRED, TOAST_INJECT_HINT };
+       TOAST_QQ_COPIED, TOAST_ADMIN_REQUIRED, TOAST_INJECT_HINT,
+       TOAST_INJECT_ON, TOAST_INJECT_OFF, TOAST_EXIT_ON, TOAST_EXIT_OFF };
 #define TIMER_SLIDE  2
 #define TIMER_CLOSE  3
 #define TIMER_BREATH 4
+#define TIMER_EXIT   5
 #define SLIDE_MAX    1000
 #define SLIDE_EXIT   960
 #define SLIDE_FADE   200
@@ -90,14 +95,13 @@ enum { TOAST_INI_WARN, TOAST_OFFSETS_CAPTURED, TOAST_CLIENT_UPDATED,
 #define BREATH_LIT_MS 8000
 
 static HWND g_hwnd, g_hwndLog;
-static HWND g_btnStart, g_lblStatus, g_dotStatus, g_chkChaos, g_lblHint, g_tipChaos;
+static HWND g_btnStart, g_lblStatus, g_dotStatus, g_chkChaos, g_lblHint, g_tipChaos, g_tipHint;
 static HFONT g_fontUI, g_fontTitle, g_fontSmall, g_fontMono;
 static HBRUSH g_brBG, g_brPanel;
 static int g_dpi = 96;
 static int Dpi(int v) { return MulDiv(v, g_dpi, 96); }
 static NOTIFYICONDATAW g_nid;
 static volatile BOOL g_gameRunning = FALSE;
-static COLORREF g_hintColor = COL_ORANGE;
 static volatile BOOL g_logOpen = FALSE;
 static CRITICAL_SECTION g_logCS;
 static wchar_t g_logBuf[64][160];
@@ -1346,6 +1350,9 @@ static wchar_t g_iniUserPath[1200];
 static wchar_t g_iniCachePath[1200];
 static wchar_t g_iniActivePath[1200];
 static volatile BOOL g_injectAllowed = FALSE;
+static volatile BOOL g_injectManualOff = FALSE;  // 用户手动关闭后，慢机器自动开启不得再覆盖
+static volatile BOOL g_exitAfterGame = FALSE;    // 游戏正常运行后定时退出本程序
+static ULONGLONG g_exitAt = 0;                   // 自动退出时间点；0 = 未安排
 // 慢机器（注入模式已开）上运行时界面表可能晚于 20 秒才建立：界面扫描窗口
 // 单独放宽。反和谐的默认值写入仍按 PATCH_ACTIVE_MS，出生窗口交给注入。
 #define SLOW_LOCALE_SCAN_MS 90000
@@ -1555,7 +1562,15 @@ static void ApplyIniOffsetsFile(const wchar_t *ini) {
         if (IniTryFile(ini, g_iniSections[i].sec, L"sig_rva", FALSE, &v)) o->sig_rva = v;
         if (IniTryFile(ini, g_iniSections[i].sec, L"svc_value_off", TRUE, &v)) o->svc_value_off = v;
         if (IniTryFile(ini, g_iniSections[i].sec, L"violence_rva", FALSE, &v)) o->violence_rva = v;
-        if (IniTryFile(ini, g_iniSections[i].sec, L"inject", TRUE, &v) && v) g_injectAllowed = TRUE;
+        // inject 只信任与当前 patcher 版本匹配的记录，避免旧缓存里的默认值
+        // 压过新版本的内置默认（手动开/关都会写 inject_ver）。
+        wchar_t iv[64] = L"";
+        if (IniGetString(ini, g_iniSections[i].sec, L"inject_ver", iv, 64) &&
+            wcscmp(iv, APP_VER) == 0 &&
+            IniTryFile(ini, g_iniSections[i].sec, L"inject", TRUE, &v)) {
+            g_injectAllowed = v ? TRUE : FALSE;
+            g_injectManualOff = v ? FALSE : TRUE;
+        }
     }
 }
 
@@ -1586,6 +1601,12 @@ static void LoadOffsets(void) {
             g_injectAllowed = FALSE;
             PinLog("inject reset patcher version");
         }
+    }
+    if (g_iniActivePath[0]) {
+        DWORD ev;
+        for (int i = 0; i < INI_SECTION_COUNT; i++)
+            if (IniTryFile(g_iniActivePath, g_iniSections[i].sec, L"exit_after_game", TRUE, &ev))
+                g_exitAfterGame = ev ? TRUE : FALSE;
     }
 }
 
@@ -2096,12 +2117,12 @@ static BOOL SaveOffsetsTo(const wchar_t *ini, const wchar_t *sec, const ClientMe
     wchar_t blockW[2048];
     _snwprintf(blockW, 2048,
         L"[%ls]\r\n; %ls %ls (%ls)\r\nversion = %ls\r\nsha256  = %ls\r\n%ls"
-        L"uncensor_rva = 0x%lX\r\nsvc_rva      = 0x%lX\r\nregion_rva   = 0x%lX\r\nsig_rva      = 0x%lX\r\nviolence_rva = 0x%lX\r\nsvc_value_off = 0x%lX\r\ninject = %d\r\ninject_ver = %ls\r\n\r\n",
+        L"uncensor_rva = 0x%lX\r\nsvc_rva      = 0x%lX\r\nregion_rva   = 0x%lX\r\nsig_rva      = 0x%lX\r\nviolence_rva = 0x%lX\r\nsvc_value_off = 0x%lX\r\ninject = %d\r\ninject_ver = %ls\r\nexit_after_game = %d\r\n\r\n",
         sec, meta->label, meta->dir, meta->product, ver, sha, expan,
         (unsigned long)o->uncensor_rva, (unsigned long)o->svc_rva,
         (unsigned long)o->region_rva, (unsigned long)o->sig_rva,
         (unsigned long)o->violence_rva, (unsigned long)o->svc_value_off,
-        g_injectAllowed ? 1 : 0, APP_VER);
+        g_injectAllowed ? 1 : 0, APP_VER, g_exitAfterGame ? 1 : 0);
     char block[4096];
     int bl = WideCharToMultiByte(CP_UTF8, 0, blockW, -1, block, sizeof(block), NULL, NULL);
     if (bl <= 1) return FALSE;
@@ -2195,6 +2216,137 @@ static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
     if (g_iniUserPath[0] && GetFileAttributesW(g_iniUserPath) != INVALID_FILE_ATTRIBUTES)
         any |= SaveOffsetsTo(g_iniUserPath, sec, meta, o, exePath);
     return any;
+}
+
+// 把设置开关状态写回当前生效的 ini：只替换已有的 inject / inject_ver /
+// exit_after_game 行，缺失时在 [retail] 段尾补上；其余字节原样保留。
+static BOOL IniWriteSettings(const wchar_t *path, BOOL injectOn, BOOL exitOn) {
+    if (!path || !path[0]) return FALSE;
+    char *data = NULL;
+    long len = 0;
+    FILE *f = _wfopen(path, L"rb");
+    if (f) {
+        fseek(f, 0, SEEK_END);
+        len = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (len > 0) {
+            data = (char*)malloc((size_t)len);
+            if (!data || fread(data, 1, (size_t)len, f) != (size_t)len) {
+                free(data);
+                data = NULL;
+                len = 0;
+            }
+        }
+        fclose(f);
+    }
+    long bom = (data && len >= 3 && (unsigned char)data[0] == 0xEF &&
+                (unsigned char)data[1] == 0xBB && (unsigned char)data[2] == 0xBF) ? 3 : 0;
+    int crlf = 0;
+    for (long i = 0; data && i + 1 < len; i++)
+        if (data[i] == '\r' && data[i + 1] == '\n') { crlf = 1; break; }
+    const char *nl = crlf ? "\r\n" : "\n";
+    char verA[32] = "";
+    WideCharToMultiByte(CP_UTF8, 0, APP_VER, -1, verA, sizeof(verA), NULL, NULL);
+
+    // 第一遍：文件里是否已有 [retail] 段。
+    int hasRetail = 0;
+    for (long i = bom; data && i < len;) {
+        long ls = i, le = i;
+        while (le < len && data[le] != '\n') le++;
+        long cs = ls, ce = le;
+        if (ce > cs && data[ce - 1] == '\r') ce--;
+        while (cs < ce && (data[cs] == ' ' || data[cs] == '\t')) cs++;
+        if (cs < ce && data[cs] == '[') {
+            long xe = cs + 1;
+            while (xe < ce && data[xe] != ']') xe++;
+            if (xe - cs - 1 == 6 && _strnicmp(data + cs + 1, "retail", 6) == 0) hasRetail = 1;
+        }
+        i = (le < len) ? le + 1 : le;
+    }
+
+    // 第二遍：逐行输出；inject/inject_ver 行就地替换。
+    size_t cap = (size_t)len + 8192;
+    char *out = (char*)malloc(cap);
+    if (!out) { free(data); return FALSE; }
+    size_t o = 0;
+    if (bom) { memcpy(out, data, (size_t)bom); o += (size_t)bom; }
+    int inRetail = 0, inserted = 0, wroteInject = 0, wroteVer = 0, wroteExit = 0;
+    for (long i = bom; data && i < len;) {
+        long ls = i, le = i;
+        while (le < len && data[le] != '\n') le++;
+        long cs = ls, ce = le;
+        if (ce > cs && data[ce - 1] == '\r') ce--;
+        long t = cs;
+        while (t < ce && (data[t] == ' ' || data[t] == '\t')) t++;
+
+        if (t < ce && data[t] == '[') {
+            if (inRetail && !inserted) {
+                if (o > 0 && out[o - 1] != '\n') o += (size_t)snprintf(out + o, cap - o, "%s", nl);
+                if (!wroteInject) o += (size_t)snprintf(out + o, cap - o, "inject = %d%s", injectOn ? 1 : 0, nl);
+                if (!wroteVer) o += (size_t)snprintf(out + o, cap - o, "inject_ver = %s%s", verA, nl);
+                if (!wroteExit) o += (size_t)snprintf(out + o, cap - o, "exit_after_game = %d%s", exitOn ? 1 : 0, nl);
+                inserted = 1;
+            }
+            long xe = t + 1;
+            while (xe < ce && data[xe] != ']') xe++;
+            inRetail = (xe - t - 1 == 6 && _strnicmp(data + t + 1, "retail", 6) == 0);
+        } else if (t < ce && data[t] != ';' && data[t] != '#') {
+            long kl = ce - t;
+            const char *k = data + t;
+            if (kl >= 10 && _strnicmp(k, "inject_ver", 10) == 0 &&
+                (kl == 10 || k[10] == '=' || k[10] == ' ' || k[10] == '\t')) {
+                o += (size_t)snprintf(out + o, cap - o, "inject_ver = %s%s", verA, nl);
+                wroteVer = 1;
+                i = (le < len) ? le + 1 : le;
+                continue;
+            }
+            if (kl >= 15 && _strnicmp(k, "exit_after_game", 15) == 0 &&
+                (kl == 15 || k[15] == '=' || k[15] == ' ' || k[15] == '\t')) {
+                o += (size_t)snprintf(out + o, cap - o, "exit_after_game = %d%s", exitOn ? 1 : 0, nl);
+                wroteExit = 1;
+                i = (le < len) ? le + 1 : le;
+                continue;
+            }
+            if (kl >= 6 && _strnicmp(k, "inject", 6) == 0 &&
+                (kl == 6 || k[6] == '=' || k[6] == ' ' || k[6] == '\t')) {
+                o += (size_t)snprintf(out + o, cap - o, "inject = %d%s", injectOn ? 1 : 0, nl);
+                wroteInject = 1;
+                i = (le < len) ? le + 1 : le;
+                continue;
+            }
+        }
+        size_t n = (size_t)(le - ls);
+        if (le < len) n++;
+        memcpy(out + o, data + ls, n);
+        o += n;
+        i = (le < len) ? le + 1 : le;
+    }
+    if (data && inRetail && !inserted) {
+        if (o > 0 && out[o - 1] != '\n') o += (size_t)snprintf(out + o, cap - o, "%s", nl);
+        if (!wroteInject) o += (size_t)snprintf(out + o, cap - o, "inject = %d%s", injectOn ? 1 : 0, nl);
+        if (!wroteVer) o += (size_t)snprintf(out + o, cap - o, "inject_ver = %s%s", verA, nl);
+        if (!wroteExit) o += (size_t)snprintf(out + o, cap - o, "exit_after_game = %d%s", exitOn ? 1 : 0, nl);
+        inserted = 1;
+    }
+    if (!hasRetail) {
+        if (o > 0 && out[o - 1] != '\n') o += (size_t)snprintf(out + o, cap - o, "%s", nl);
+        o += (size_t)snprintf(out + o, cap - o, "[retail]%s", nl);
+        o += (size_t)snprintf(out + o, cap - o, "inject = %d%s", injectOn ? 1 : 0, nl);
+        o += (size_t)snprintf(out + o, cap - o, "inject_ver = %s%s", verA, nl);
+        o += (size_t)snprintf(out + o, cap - o, "exit_after_game = %d%s", exitOn ? 1 : 0, nl);
+    }
+
+    wchar_t tmp[1280];
+    _snwprintf(tmp, 1280, L"%ls.%lu.tmp", path, (unsigned long)GetCurrentProcessId());
+    FILE *w = _wfopen(tmp, L"wb");
+    if (!w) { free(data); free(out); return FALSE; }
+    BOOL ok = fwrite(out, 1, o, w) == o;
+    if (fclose(w) != 0) ok = FALSE;
+    if (ok && !MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING)) ok = FALSE;
+    if (!ok) DeleteFileW(tmp);
+    free(data);
+    free(out);
+    return ok;
 }
 
 // 重扫并写回 ini；成功返回 TRUE。
@@ -3146,7 +3298,7 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
     }
     PinLog("verify pid=%lu default=%d cvar=%d val=%u/%u/%u",
            (unsigned long)pid, vDefault, vCvar, cur[0], cur[1], cur[2]);
-    if (!g_injectAllowed && g_svcBirthBad && InterlockedExchange(&g_injectHintShown, 1) == 0) {
+    if (!g_injectAllowed && !g_injectManualOff && g_svcBirthBad && InterlockedExchange(&g_injectHintShown, 1) == 0) {
         g_injectAllowed = TRUE;
         InterlockedExchange(&g_gameSeenAfterHint, 0);
         InterlockedExchange(&g_autoInjectPending, 1);
@@ -3539,9 +3691,8 @@ static void TrayHide(void) { Shell_NotifyIconW(NIM_DELETE, &g_nid); }
 static LRESULT WINAPI OnCtlColor(HWND hwnd, HDC hdc, HWND child, int) {
     int id = GetDlgCtrlID(child);
     SetBkMode(hdc, TRANSPARENT);
-    if (id == IDC_STATUS_LBL || id == IDC_HINT_LBL || id == IDC_TOP_LBL) {
-        if (id == IDC_HINT_LBL) SetTextColor(hdc, g_hintColor);
-        else if (id == IDC_TOP_LBL) SetTextColor(hdc, COL_MUTED);
+    if (id == IDC_STATUS_LBL || id == IDC_TOP_LBL) {
+        if (id == IDC_TOP_LBL) SetTextColor(hdc, COL_MUTED);
         else SetTextColor(hdc, COL_TEXT);
         return (LRESULT)g_brBG;
     }
@@ -3801,6 +3952,12 @@ static void UpdateUI(void) {
         SetTimer(g_hwnd, TIMER_CLOSE, 200, NULL);
         InvalidateRect(g_btnStart, NULL, FALSE);
     }
+    // 自动退出：从“游戏功能已验证”开始计时，给多开留固定窗口；到点直接退出。
+    if (g_exitAfterGame && g_runOk && g_gameRunning && !g_exitAt) {
+        g_exitAt = GetTickCount64() + (ULONGLONG)EXIT_AFTER_GAME_SECS * 1000;
+        SetTimer(g_hwnd, TIMER_EXIT, 1000, NULL);
+        PinLog("auto exit scheduled %ds after game ok", EXIT_AFTER_GAME_SECS);
+    }
 }
 
 static void OpenLogWindow(void);
@@ -3954,6 +4111,8 @@ static COLORREF BlendColor(COLORREF bg, COLORREF fg, double t) {
 }
 static void ShowChaosTip(void);
 static void HideChaosTip(void);
+static void ShowHintTip(void);
+static void HideHintTip(void);
 
 static LRESULT CALLBACK FwdProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     WNDPROC old = (WNDPROC)GetPropW(h, L"OLDPROC");
@@ -3961,9 +4120,19 @@ static LRESULT CALLBACK FwdProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         ShowChaosMenu(h);
         return 0;
     }
-    if (h == g_lblHint && (m == WM_RBUTTONUP || m == WM_CONTEXTMENU)) {
-        ShowFeedbackMenu(h);
-        return 0;
+    if (h == g_lblHint) {
+        if (m == WM_LBUTTONUP) {
+            HideHintTip();
+            ShowFeedbackMenu(h);
+            return 0;
+        }
+        if (m == WM_MOUSEMOVE) {
+            TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, h, 0 };
+            TrackMouseEvent(&tme);
+            ShowHintTip();
+        } else if (m == WM_MOUSELEAVE) {
+            HideHintTip();
+        }
     }
     if (h == g_chkChaos) {
         if (m == WM_MOUSEMOVE) {
@@ -4065,6 +4234,7 @@ static void Subclass(HWND ctl) {
 static const wchar_t kOpenBnetText[] = L"▶  打开战网";
 static const wchar_t kChaosText[] = L"混乱模式";
 static const wchar_t kChaosTip[] = L"仅正式服";
+static const wchar_t kHintTip[] = L"设置/反馈";
 static const wchar_t *kExpansionNames[] = {
     L"经典旧世", L"燃烧的远征", L"巫妖王之怒", L"大地的裂变",
     L"熊猫人之谜", L"德拉诺之王", L"军团再临", L"争霸艾泽拉斯",
@@ -4174,6 +4344,69 @@ static void ShowChaosTip(void) {
 
 static void HideChaosTip(void) {
     if (g_tipChaos && IsWindowVisible(g_tipChaos)) ShowWindow(g_tipChaos, SW_HIDE);
+}
+
+static LRESULT CALLBACK HintTipProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    (void)wp; (void)lp;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        FillRect(hdc, &rc, g_brPanel);
+        HBRUSH border = CreateSolidBrush(RGB(0x3A, 0x3E, 0x48));
+        FrameRect(hdc, &rc, border);
+        DeleteObject(border);
+        SetBkMode(hdc, TRANSPARENT);
+        HGDIOBJ old = SelectObject(hdc, g_fontSmall);
+        SIZE a;
+        GetTextExtentPoint32W(hdc, kHintTip, (int)wcslen(kHintTip), &a);
+        SetTextColor(hdc, COL_TEXT);
+        TextOutW(hdc, Dpi(12), (rc.bottom - a.cy) / 2, kHintTip, (int)wcslen(kHintTip));
+        SelectObject(hdc, old);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_ERASEBKGND) return 1;
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void LayoutHintTip(void) {
+    if (!g_tipHint) return;
+    HDC hdc = GetDC(g_tipHint);
+    HGDIOBJ old = SelectObject(hdc, g_fontSmall);
+    SIZE a;
+    GetTextExtentPoint32W(hdc, kHintTip, (int)wcslen(kHintTip), &a);
+    SelectObject(hdc, old);
+    ReleaseDC(g_tipHint, hdc);
+    int w = Dpi(12) * 2 + a.cx;
+    int h = a.cy + Dpi(12);
+    SetWindowPos(g_tipHint, NULL, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void ShowHintTip(void) {
+    if (!g_tipHint || !g_lblHint) return;
+    RECT r;
+    if (!GetWindowRect(g_lblHint, &r)) return;
+    RECT tr;
+    GetWindowRect(g_tipHint, &tr);
+    int w = tr.right - tr.left;
+    int h = tr.bottom - tr.top;
+    // 提示中心对准图标中心（图标贴控件左缘，宽度为 Dpi(20)）。
+    int x = r.left + Dpi(10) - w / 2;
+    int y = r.top - h - Dpi(6);
+    MONITORINFO mi = { sizeof(mi) };
+    if (GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+        if (x < mi.rcWork.left) x = mi.rcWork.left;
+        if (x + w > mi.rcWork.right) x = mi.rcWork.right - w;
+        if (y < mi.rcWork.top) y = r.bottom + Dpi(6);
+    }
+    SetWindowPos(g_tipHint, HWND_TOPMOST, x, y, 0, 0,
+        SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+static void HideHintTip(void) {
+    if (g_tipHint && IsWindowVisible(g_tipHint)) ShowWindow(g_tipHint, SW_HIDE);
 }
 
 static void UpdateChaosLabel(void) {
@@ -4358,6 +4591,22 @@ static void ShowToastId(int id) {
         g_toastTitle = L"已自动开启注入模式";
         g_toastBody = L"机器较慢，请在一分钟内重开游戏；超时会恢复默认。注入可能需给杀软加白名单。";
         break;
+    case TOAST_INJECT_ON:
+        g_toastTitle = L"已开启注入模式";
+        g_toastBody = L"下次启动游戏生效。注入可能需给杀软加白名单。";
+        break;
+    case TOAST_INJECT_OFF:
+        g_toastTitle = L"已关闭注入模式";
+        g_toastBody = L"下次启动游戏生效；慢机器不会再自动开启。";
+        break;
+    case TOAST_EXIT_ON:
+        g_toastTitle = L"已开启自动退出";
+        g_toastBody = L"游戏正常运行 2 分钟后本程序自动退出。多开时可能无效：其它客户端可能还没处理完。";
+        break;
+    case TOAST_EXIT_OFF:
+        g_toastTitle = L"已关闭自动退出";
+        g_toastBody = L"本程序会继续在后台运行。";
+        break;
     }
     if (!g_toast) {
         g_toast = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
@@ -4401,10 +4650,45 @@ static void CopyTextToClipboard(const wchar_t *s) {
     CloseClipboard();
 }
 
+static void ToggleInjectMode(void) {
+    BOOL on = g_injectAllowed ? FALSE : TRUE;
+    g_injectAllowed = on;
+    g_injectManualOff = on ? FALSE : TRUE;
+    InterlockedExchange(&g_autoInjectPending, 0);  // 手动选择优先，取消自动回退
+    const wchar_t *ini = g_iniActivePath[0] ? g_iniActivePath : g_iniCachePath;
+    BOOL saved = IniWriteSettings(ini, on, g_exitAfterGame);
+    PinLog("inject manual on=%d saved=%d ini=%ls", (int)on, (int)saved,
+           (ini && ini[0]) ? ini : L"?");
+    LogMsg(on ? L"注入模式已手动开启" : L"注入模式已手动关闭");
+    if (!saved) ShowToastId(TOAST_INI_WARN);
+    else ShowToastId(on ? TOAST_INJECT_ON : TOAST_INJECT_OFF);
+}
+
+static void ToggleExitAfterGame(void) {
+    BOOL on = g_exitAfterGame ? FALSE : TRUE;
+    g_exitAfterGame = on;
+    if (!on) {
+        g_exitAt = 0;
+        KillTimer(g_hwnd, TIMER_EXIT);
+    }
+    const wchar_t *ini = g_iniActivePath[0] ? g_iniActivePath : g_iniCachePath;
+    BOOL saved = IniWriteSettings(ini, g_injectAllowed, on);
+    PinLog("exit_after_game manual on=%d saved=%d ini=%ls", (int)on, (int)saved,
+           (ini && ini[0]) ? ini : L"?");
+    LogMsg(on ? L"自动退出已开启" : L"自动退出已关闭");
+    if (!saved) ShowToastId(TOAST_INI_WARN);
+    else ShowToastId(on ? TOAST_EXIT_ON : TOAST_EXIT_OFF);
+}
+
 static void ShowFeedbackMenu(HWND h) {
     (void)h;
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
+    AppendMenuW(menu, MF_STRING | (g_exitAfterGame ? MF_CHECKED : 0),
+                IDM_EXIT_AFTER_GAME, L"游戏正常运行 2 分钟后退出");
+    AppendMenuW(menu, MF_STRING | (g_injectAllowed ? MF_CHECKED : 0),
+                IDM_INJECT_TOGGLE, L"注入模式");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, IDM_FEEDBACK_GITHUB, L"新建 GitHub Issue");
     AppendMenuW(menu, MF_STRING, IDM_FEEDBACK_QQ, L"QQ 群 339651215（复制群号）");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
@@ -4426,6 +4710,10 @@ static void ShowFeedbackMenu(HWND h) {
             DWORD n = GetTempPathW(MAX_PATH, dir);
             if (n) ShellExecuteW(g_hwnd, L"open", dir, NULL, NULL, SW_SHOWNORMAL);
         }
+    } else if (cmd == IDM_INJECT_TOGGLE) {
+        ToggleInjectMode();
+    } else if (cmd == IDM_EXIT_AFTER_GAME) {
+        ToggleExitAfterGame();
     }
 }
 
@@ -4460,6 +4748,57 @@ static void DrawChaosIcon(HDC hdc, int x, int y, int s, COLORREF color) {
     SelectObject(hdc, ob);
     SelectObject(hdc, op);
     DeleteObject(fill);
+}
+
+// 设置图标：8 齿齿轮，中心孔和内环镂空。坐标/笔宽与 DrawChaosIcon 一致，
+// 调用方负责超采样缩放。
+static void DrawGearIcon(HDC hdc, int x, int y, int s, COLORREF color) {
+    const double PI = 3.14159265358979323846;
+    const int teeth = 8;
+    int penW = Dpi(2);
+    int cx = x + s / 2, cy = y + s / 2;
+    double R = s / 2.0;
+    double rRoot = R * 0.73;
+    double rHole = R * 0.30;
+    POINT pts[teeth * 4];
+    for (int i = 0; i < teeth; i++) {
+        double a = (double)i * 2.0 * PI / teeth;
+        double top = 9.0 * PI / 180.0;
+        double root = 22.0 * PI / 180.0;
+        double ang[4] = { a - root, a - top, a + top, a + root };
+        double rad[4] = { rRoot, R, R, rRoot };
+        for (int k = 0; k < 4; k++) {
+            pts[i * 4 + k].x = cx + (LONG)(rad[k] * cos(ang[k]) + 0.5);
+            pts[i * 4 + k].y = cy - (LONG)(rad[k] * sin(ang[k]) + 0.5);
+        }
+    }
+    HBRUSH body = CreateSolidBrush(color);
+    HPEN edge = CreatePen(PS_SOLID, penW, color);
+    HGDIOBJ ob = SelectObject(hdc, body);
+    HGDIOBJ op = SelectObject(hdc, edge);
+    Polygon(hdc, pts, teeth * 4);
+
+    HBRUSH hole = CreateSolidBrush(COL_BG);
+    HPEN np = CreatePen(PS_NULL, 0, 0);
+    SelectObject(hdc, hole);
+    SelectObject(hdc, np);
+    int rh = (int)(rHole + 0.5);
+    Ellipse(hdc, cx - rh, cy - rh, cx + rh, cy + rh);
+
+    // 齿根内侧的细环，缩到小尺寸后仍有层次。
+    HPEN ring = CreatePen(PS_SOLID, penW, COL_BG);
+    SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    SelectObject(hdc, ring);
+    int rr = (int)(R * 0.50 + 0.5);
+    Ellipse(hdc, cx - rr, cy - rr, cx + rr, cy + rr);
+
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    DeleteObject(body);
+    DeleteObject(edge);
+    DeleteObject(hole);
+    DeleteObject(np);
+    DeleteObject(ring);
 }
 
 static void DrawChaosSwitch(HDC hdc, const RECT *r, BOOL icon) {
@@ -4523,7 +4862,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             bx + Dpi(30), Dpi(201), Dpi(600), Dpi(30), hwnd, (HMENU)IDC_STATUS_LBL, NULL, NULL);
         SendMessageW(g_lblStatus, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
 
-        int cw = Dpi(36) + Dpi(10) + Dpi(20) + Dpi(12);
+        int cw = Dpi(36) + Dpi(10) + Dpi(20);
         g_chkChaos = CreateWindowExW(0, L"BUTTON", L"",
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, bx + Dpi(600) - cw, Dpi(292), cw, Dpi(33), hwnd, (HMENU)IDC_CHAOS, NULL, NULL);
 
@@ -4539,12 +4878,18 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             RoundWindowCorners(g_tipChaos);
         }
 
-        g_lblHint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_CENTERIMAGE | SS_NOTIFY,
-            bx, Dpi(292), Dpi(600) - cw - Dpi(16), Dpi(33), hwnd, (HMENU)IDC_HINT_LBL, NULL, NULL);
+        g_lblHint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_OWNERDRAW | SS_NOTIFY,
+            bx, Dpi(292), Dpi(33), Dpi(33), hwnd, (HMENU)IDC_HINT_LBL, NULL, NULL);
         SendMessageW(g_lblHint, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         Subclass(g_lblHint);
-        SetWindowTextW(g_lblHint, L"如有问题请右击此处反馈");
-        g_hintColor = COL_GOLD;
+
+        g_tipHint = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            L"CNWoWHintTip", NULL, WS_POPUP, 0, 0, 0, 0,
+            hwnd, NULL, GetModuleHandleW(NULL), NULL);
+        if (g_tipHint) {
+            LayoutHintTip();
+            RoundWindowCorners(g_tipHint);
+        }
 
         memset(&g_nid, 0, sizeof(g_nid));
         g_nid.cbSize = sizeof(g_nid);
@@ -4728,6 +5073,46 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (mem) DeleteDC(mem);
             return TRUE;
         }
+        if (di->CtlType == ODT_STATIC && di->CtlID == IDC_HINT_LBL) {
+            HDC hdc = di->hDC;
+            RECT r = di->rcItem;
+            int bw = r.right - r.left, bh = r.bottom - r.top;
+            if (bw < 1 || bh < 1) return TRUE;
+            const int SS = 4;
+            // 与混乱图标一致：默认白色，任一项设置偏离默认才显示金色。
+            COLORREF gc = (g_injectAllowed || g_exitAfterGame) ? COL_GOLD : COL_TEXT;
+            HDC mem = CreateCompatibleDC(hdc);
+            HBITMAP bmp = mem ? CreateCompatibleBitmap(hdc, bw * SS, bh * SS) : NULL;
+            if (mem && bmp) {
+                HGDIOBJ oldBmp = SelectObject(mem, bmp);
+                SetMapMode(mem, MM_ANISOTROPIC);
+                SetWindowExtEx(mem, bw, bh, NULL);
+                SetViewportExtEx(mem, bw * SS, bh * SS, NULL);
+                SetWindowOrgEx(mem, r.left, r.top, NULL);
+                SetViewportOrgEx(mem, 0, 0, NULL);
+                SetBkMode(mem, TRANSPARENT);
+                HBRUSH bg = CreateSolidBrush(COL_BG);
+                FillRect(mem, &r, bg);
+                DeleteObject(bg);
+                int gs = Dpi(20);  // 与 DrawChaosSwitch 的混乱图标同尺寸
+                DrawGearIcon(mem, r.left, r.top + (bh - gs) / 2, gs, gc);
+                int oldMode = SetStretchBltMode(hdc, HALFTONE);
+                SetBrushOrgEx(hdc, 0, 0, NULL);
+                StretchBlt(hdc, r.left, r.top, bw, bh, mem, r.left, r.top, bw, bh, SRCCOPY);
+                if (oldMode) SetStretchBltMode(hdc, oldMode);
+                SelectObject(mem, oldBmp);
+            } else {
+                HBRUSH bg = CreateSolidBrush(COL_BG);
+                FillRect(hdc, &r, bg);
+                DeleteObject(bg);
+                SetBkMode(hdc, TRANSPARENT);
+                int gs = Dpi(20);  // 与 DrawChaosSwitch 的混乱图标同尺寸
+                DrawGearIcon(hdc, r.left, r.top + (bh - gs) / 2, gs, gc);
+            }
+            if (bmp) DeleteObject(bmp);
+            if (mem) DeleteDC(mem);
+            return TRUE;
+        }
         if (di->CtlType == ODT_STATIC && di->CtlID == IDC_STATUS_DOT) {
             HDC hdc = di->hDC;
             RECT r = di->rcItem;
@@ -4799,6 +5184,18 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (rem != g_closeShown) {
                 g_closeShown = rem;
                 InvalidateRect(g_btnStart, NULL, FALSE);
+            }
+            return 0;
+        }
+        if (wp == TIMER_EXIT) {
+            if (!g_exitAfterGame || !g_exitAt) {
+                g_exitAt = 0;
+                KillTimer(g_hwnd, TIMER_EXIT);
+                return 0;
+            }
+            if (GetTickCount64() >= g_exitAt) {
+                LogMsg(L"游戏正常运行满 2 分钟，自动退出");
+                DestroyWindow(g_hwnd);
             }
             return 0;
         }
@@ -5029,6 +5426,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     wc4.hCursor = LoadCursorW(NULL, IDC_ARROW);
     wc4.lpszClassName = L"CNWoWChaosTip";
     RegisterClassW(&wc4);
+
+    WNDCLASSW wc5 = {0};
+    wc5.style = CS_DROPSHADOW;
+    wc5.lpfnWndProc = HintTipProc;
+    wc5.hInstance = hInst;
+    wc5.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc5.lpszClassName = L"CNWoWHintTip";
+    RegisterClassW(&wc5);
 
     HWND hwnd = CreateWindowExW(0, L"CNWoWPatcherMain", L"CN-WoW Patcher - Adavak " APP_VER,
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
