@@ -28,12 +28,12 @@
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #endif
 
-#define APP_VER  L"v1.32.0"
+#define APP_VER  L"v1.35.0"
 #define CFG_NAME L"数据库"
 #define LogMsg(...) ((void)0)
 #define PinLog(...) ((void)0)
 
-static BOOL g_thrRunning = TRUE;
+static volatile BOOL g_thrRunning = TRUE;
 static CRITICAL_SECTION g_patchCS;
 static CRITICAL_SECTION g_pinCS;
 
@@ -106,6 +106,19 @@ static int HasHashPairCluster(const unsigned char *buf, SIZE_T lo, SIZE_T hi,
 #define PATCH_ACTIVE_MS 20000
 #define PATCH_FULL_MS   10000
 #define PIN_RETRY_MS    1000  // pin 线程失败退出后的重试间隔
+// 单个客户端进程的硬上限：启动 2 分钟后不再读写它的内存。
+// 唯一例外：patcher 启动时已在运行的进程，允许做一次只读状态重探测。
+#define PROC_MAX_MS 120000
+// 暴力档位单独设置：固定地址的一个 DWORD，不套 2 分钟进程上限。
+// 初始写入后继续等进世界那次钳回；钳回后补写成功，30 秒后再确认，
+// 仍为 2 就收手；期间再被钳回就再补写、再等 30 秒。
+static FILETIME g_appStartFt;
+static BOOL ProcExistedBeforeApp(ULONGLONG procStartFt) {
+    ULONGLONG app = ((ULONGLONG)g_appStartFt.dwHighDateTime << 32) | g_appStartFt.dwLowDateTime;
+    return procStartFt && app && procStartFt < app;
+}
+// 服务对象里 overrideArchive 数值三元组的默认偏移（12.x 布局）。
+#define DEFAULT_SVC_VALUE_OFF 0x120
 static struct { DWORD pid; ULONGLONG startTime; int target; BOOL parsedDone; BOOL t2Scan; } g_targets[MAX_PROC];
 static int g_targetCount = 0;
 static DWORD g_done[MAX_PROC];
@@ -129,7 +142,6 @@ static wchar_t g_keyBuf[16];
 static int g_keyBufLen = 0;
 static wchar_t g_wordBuf[32];
 static int g_wordBufLen = 0;
-
 
 static BOOL IsWowName(const wchar_t *n) {
     return _wcsicmp(n, L"wow.exe") == 0 || _wcsicmp(n, L"wow") == 0 ||
@@ -175,6 +187,19 @@ typedef struct {
     HANDLE UniqueProcessId;
 } SPI_HEAD;
 
+// 进程枚举缓冲常驻复用：看门狗 25ms 一轮，每次 malloc/free 2MB 会把时间
+// 大量花在堆上；缓存后只在系统进程数增长时扩容。调用方有两个常驻线程加
+// 界面线程，用一把锁串行化（一次 NtQuerySystemInformation 是亚毫秒级）。
+static BYTE *g_procBuf = NULL;
+static ULONG g_procBufSize = 0;
+static CRITICAL_SECTION g_procBufCS;
+static INIT_ONCE g_procBufOnce = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK ProcBufCsInit(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_procBufCS);
+    return TRUE;
+}
+
 static int FindProcessesFast(BOOL (*match)(const wchar_t*), DWORD *pids, int max) {
 #ifdef _WIN64
     typedef LONG (WINAPI *NtQSI)(ULONG, PVOID, ULONG, PULONG);
@@ -185,37 +210,44 @@ static int FindProcessesFast(BOOL (*match)(const wchar_t*), DWORD *pids, int max
         qsi = (NtQSI)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
     }
     if (!qsi) return -1;
-    ULONG size = 2 << 20;
-    BYTE *buf = NULL;
-    for (int tries = 0; tries < 8; tries++) {
-        buf = malloc(size);
-        if (!buf) return -1;
-        ULONG ret = 0;
-        LONG st = qsi(5, buf, size, &ret);  // 5 = SystemProcessInformation（进程信息）
-        if (st == 0) break;
-        free(buf);
-        buf = NULL;
-        if ((ULONG)st != 0xC0000004UL) return -1;  // STATUS_INFO_LENGTH_MISMATCH 之外不重试
-        size = ret + 0x10000;
-    }
-    if (!buf) return -1;
-    int n = 0;
-    BYTE *p = buf;
-    for (;;) {
-        SPI_HEAD *spi = (SPI_HEAD*)p;
-        if (spi->ImageName.Buffer && spi->ImageName.Length >= 2) {
-            wchar_t name[64];
-            int len = spi->ImageName.Length / (int)sizeof(wchar_t);
-            if (len > 63) len = 63;
-            memcpy(name, spi->ImageName.Buffer, len * sizeof(wchar_t));
-            name[len] = 0;
-            if (match(name) && n < max) pids[n++] = (DWORD)(ULONG_PTR)spi->UniqueProcessId;
+    InitOnceExecuteOnce(&g_procBufOnce, ProcBufCsInit, NULL, NULL);
+    EnterCriticalSection(&g_procBufCS);
+    int result = -1;
+    ULONG size = g_procBufSize >= (2u << 20) ? g_procBufSize : (2u << 20);
+    for (int tries = 0; tries < 8 && result < 0; tries++) {
+        if (g_procBufSize < size) {
+            BYTE *nb = (BYTE*)realloc(g_procBuf, size);
+            if (!nb) break;
+            g_procBuf = nb;
+            g_procBufSize = size;
         }
-        if (!spi->NextEntryOffset) break;
-        p += spi->NextEntryOffset;
+        ULONG ret = 0;
+        LONG st = qsi(5, g_procBuf, size, &ret);  // 5 = SystemProcessInformation（进程信息）
+        if (st == 0) {
+            int n = 0;
+            BYTE *p = g_procBuf;
+            for (;;) {
+                SPI_HEAD *spi = (SPI_HEAD*)p;
+                if (spi->ImageName.Buffer && spi->ImageName.Length >= 2) {
+                    wchar_t name[64];
+                    int len = spi->ImageName.Length / (int)sizeof(wchar_t);
+                    if (len > 63) len = 63;
+                    memcpy(name, spi->ImageName.Buffer, len * sizeof(wchar_t));
+                    name[len] = 0;
+                    if (match(name) && n < max) pids[n++] = (DWORD)(ULONG_PTR)spi->UniqueProcessId;
+                }
+                if (!spi->NextEntryOffset) break;
+                p += spi->NextEntryOffset;
+            }
+            result = n;
+        } else if ((ULONG)st != 0xC0000004UL) {
+            break;  // STATUS_INFO_LENGTH_MISMATCH 之外不重试
+        } else {
+            size = ret + 0x10000;
+        }
     }
-    free(buf);
-    return n;
+    LeaveCriticalSection(&g_procBufCS);
+    return result;
 #else
     return -1;
 #endif
@@ -263,7 +295,6 @@ static int GetProcessPath(DWORD pid, wchar_t *buf, int cap) {
     CloseHandle(h);
     return ok ? (int)sz : 0;
 }
-
 
 static void RecAddr(SIZE_T *rec, int *nrec, int cap, SIZE_T addr) {
     for (int k = 0; k < *nrec; k++) if (rec[k] == addr) return;
@@ -618,7 +649,7 @@ static int WritableRegion(const MEMORY_BASIC_INFORMATION *m) {
 
 typedef struct { HANDLE h; unsigned char *base; SIZE_T size; SIZE_T scan; int target; int result;
                  int parsedWritten; int parsedVerified; int parsedWriteFailed; int parsedUnread;
-                 int byteMode; BOOL verifyOnly; SIZE_T t2rec[4]; int t2n; } ScanJob;
+                 int byteMode; BOOL verifyOnly; ULONGLONG endTick; SIZE_T t2rec[4]; int t2n; } ScanJob;
 static DWORD WINAPI ScanWorker(LPVOID p) {
     ScanJob *job = (ScanJob*)p;
     job->result = 0;
@@ -633,6 +664,7 @@ static DWORD WINAPI ScanWorker(LPVOID p) {
     // size 是读取跨度（含 0x220 尾部重叠），scan 是实际扫描长度。
     // 尾部重叠用来抓住跨 4MB 边界的签名。
     for (SIZE_T off = 0; off < job->scan; off += 4*1024*1024) {
+        if (job->endTick && GetTickCount64() >= job->endTick) break;  // 进程已过 2 分钟硬上限
         SIZE_T chunk = min(4*1024*1024, job->scan - off);
         SIZE_T want = min(chunk + 0x220, job->size - off);
         SIZE_T read = 0;
@@ -676,13 +708,14 @@ static int RunScanJobs(ScanJob *jobs, const int *idx, int count) {
 }
 static int PatchPid(DWORD pid, int target, int *outParsedWritten, int *outParsedVerified,
                     int *outParsedWriteFailed, int *outParsedUnread, SIZE_T *outT2, int *outT2N,
-                    int byteMode, BOOL verifyOnly) {
+                    int byteMode, BOOL verifyOnly, ULONGLONG endTick) {
     *outParsedWritten = 0;
     *outParsedVerified = 0;
     *outParsedWriteFailed = 0;
     *outParsedUnread = 0;
     *outT2N = 0;
-    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, pid);
+    if (endTick && GetTickCount64() >= endTick) return 0;
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | SYNCHRONIZE, FALSE, pid);
     if (!h) return 0;
     int cap = 256;
     ScanJob *jobs = malloc(sizeof(ScanJob) * cap);
@@ -731,6 +764,7 @@ static int PatchPid(DWORD pid, int target, int *outParsedWritten, int *outParsed
             jobs[nj].result = 0;
             jobs[nj].byteMode = byteMode;
             jobs[nj].verifyOnly = verifyOnly;
+            jobs[nj].endTick = endTick;
             if (mbi.Type == MEM_PRIVATE) idxP[nP++] = nj;
             else idxM[nM++] = nj;
             nj++;
@@ -762,7 +796,7 @@ static int PatchPid(DWORD pid, int target, int *outParsedWritten, int *outParsed
 typedef struct { DWORD pid; int target; SIZE_T center[4]; int n; ULONGLONG endTick; } T2ScanJob;
 static int ScanWindow(HANDLE h, unsigned char *buf, SIZE_T lo, SIZE_T hi, int target,
                       int *parsedWritten, int *parsedVerified, int *parsedWriteFailed, int *parsedUnread,
-                      int byteMode, BOOL verifyOnly) {
+                      int byteMode, BOOL verifyOnly, ULONGLONG endTick) {
     int patched = 0;
     unsigned char *addr = (unsigned char*)lo;
     MEMORY_BASIC_INFORMATION mbi;
@@ -773,6 +807,7 @@ static int ScanWindow(HANDLE h, unsigned char *buf, SIZE_T lo, SIZE_T hi, int ta
             SIZE_T s = base > lo ? base : lo;
             SIZE_T e = next < hi ? next : hi;
             for (SIZE_T off = s; off < e; off += 4 * 1024 * 1024) {
+                if (endTick && GetTickCount64() >= endTick) return patched;  // 进程已过 2 分钟硬上限
                 SIZE_T chunk = min(4 * 1024 * 1024, e - off);
                 SIZE_T want = min(chunk + 0x220, e - off);
                 SIZE_T read = 0;
@@ -788,7 +823,7 @@ static int ScanWindow(HANDLE h, unsigned char *buf, SIZE_T lo, SIZE_T hi, int ta
 }
 static DWORD WINAPI T2ScanThread(LPVOID p) {
     T2ScanJob *j = (T2ScanJob*)p;
-    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, j->pid);
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | SYNCHRONIZE, FALSE, j->pid);
     BOOL done = FALSE;
     ULONGLONG verifyAt = 0;
     if (h) {
@@ -797,9 +832,11 @@ static DWORD WINAPI T2ScanThread(LPVOID p) {
             while (g_thrRunning && GetTickCount64() < j->endTick) {
                 int parsed = 0, parsedVerified = 0, parsedWriteFailed = 0, parsedUnread = 0;
                 for (int c = 0; c < j->n; c++) {
+                    if (j->endTick && GetTickCount64() >= j->endTick) break;
                     SIZE_T lo = j->center[c] > T2_SCAN_RADIUS ? j->center[c] - T2_SCAN_RADIUS : 0;
                     ScanWindow(h, buf, lo, j->center[c] + T2_SCAN_RADIUS, j->target,
-                               &parsed, &parsedVerified, &parsedWriteFailed, &parsedUnread, 0, FALSE);
+                               &parsed, &parsedVerified, &parsedWriteFailed, &parsedUnread, 0, FALSE,
+                               j->endTick);
                 }
                 if (parsedVerified > 0) {
                     VerifySetLocale(j->pid, 1);
@@ -846,7 +883,7 @@ static DWORD WINAPI T2ScanThread(LPVOID p) {
 
 // 全量扫描实测可达 25 秒（跨进程读内存受换页限制），放在后台线程跑，避免
 // 堵住状态轮询。同一时间只允许一个全量扫描。
-typedef struct { DWORD pid; int target; BOOL verifyOnly; } FullScanJob;
+typedef struct { DWORD pid; int target; BOOL verifyOnly; ULONGLONG endTick; } FullScanJob;
 static volatile LONG g_fullScanBusy = 0;
 static int g_scanTurn = 0;
 static DWORD WINAPI FullScanThread(LPVOID p) {
@@ -855,13 +892,13 @@ static DWORD WINAPI FullScanThread(LPVOID p) {
     SIZE_T t2[4]; int t2n = 0;
     ULONGLONG t0 = GetTickCount64();
     int c = PatchPid(j->pid, j->target, &parsedWritten, &parsedVerified, &parsedWriteFailed,
-                     &parsedUnread, t2, &t2n, 0, j->verifyOnly);
+                     &parsedUnread, t2, &t2n, 0, j->verifyOnly, j->endTick);
     // 两字节前缀一个候选都没有：可能是客户端格式变了，用单字节预筛重扫一次。
     if (parsedWritten == 0 && parsedVerified == 0 && parsedWriteFailed == 0 &&
         parsedUnread == 0 && t2n == 0) {
         PinLog("scan pair miss pid=%lu, byte fallback", (unsigned long)j->pid);
         c = PatchPid(j->pid, j->target, &parsedWritten, &parsedVerified, &parsedWriteFailed,
-                     &parsedUnread, t2, &t2n, 1, j->verifyOnly);
+                     &parsedUnread, t2, &t2n, 1, j->verifyOnly, j->endTick);
     }
     ULONGLONG dur = GetTickCount64() - t0;
     if (dur >= 500)
@@ -879,14 +916,16 @@ static DWORD WINAPI FullScanThread(LPVOID p) {
                 FILETIME nft; GetSystemTimeAsFileTime(&nft);
                 ULONGLONG nnow = ((ULONGLONG)nft.dwHighDateTime << 32) | nft.dwLowDateTime;
                 ULONGLONG age = nnow > g_targets[i].startTime ? (nnow - g_targets[i].startTime) / 10000 : 0;
-                if (age < PATCH_ACTIVE_MS) {
+                if (age < PATCH_ACTIVE_MS && !(j->endTick && GetTickCount64() >= j->endTick)) {
                     T2ScanJob *tj = (T2ScanJob*)malloc(sizeof(T2ScanJob));
                     if (tj) {
                         tj->pid = j->pid; tj->target = j->target; tj->n = t2n;
                         for (int k = 0; k < t2n; k++) tj->center[k] = t2[k];
                         ULONGLONG span = PATCH_ACTIVE_MS - age;
                         if (span > 5000) span = 5000;
-                        tj->endTick = GetTickCount64() + span;
+                        ULONGLONG tend = GetTickCount64() + span;
+                        if (j->endTick && j->endTick < tend) tend = j->endTick;
+                        tj->endTick = tend;
                         g_targets[i].t2Scan = TRUE;
                         HANDLE t = CreateThread(NULL, 0, T2ScanThread, tj, 0, NULL);
                         if (t) { CloseHandle(t); PinLog("t2 scan begin pid=%lu n=%d", (unsigned long)j->pid, t2n); }
@@ -917,7 +956,7 @@ static DWORD WINAPI FullScanThread(LPVOID p) {
 // 版本相关偏移。默认值对应当前适配的客户端；exe 同目录的
 // "CN-WoW Patcher.ini" 可以覆盖，客户端更新后只改 ini 即可，不必重新编译。
 // 偏移全部留空，第一次运行时从正在运行的客户端里自动扫描并写入 ini。
-typedef struct { DWORD uncensor_rva, svc_rva, region_rva, sig_rva, svc_value_off; } ClientOffsets;
+typedef struct { DWORD uncensor_rva, svc_rva, region_rva, sig_rva, svc_value_off, violence_rva; } ClientOffsets;
 static ClientOffsets g_offRetail  = { 0, 0, 0, 0, 0 };
 static ClientOffsets g_offForever = { 0, 0, 0, 0, 0 };
 // 其他国服客户端同样是空配置，扫描后写入 ini；全 0 表示未适配（跳过）
@@ -1005,9 +1044,11 @@ typedef struct {
     WORD  reserved0;
     char  version[32];
     char  sha256[64];
-    BYTE  reserved1[52];
+    DWORD violence_rva;     // violenceLevel 运行时全局（旧记录为 0，运行时扫描补齐）
+    BYTE  reserved1[48];
 } DbRecord;
 #pragma pack(pop)
+typedef char DbRecordSizeCheck[(sizeof(DbRecord) == DB_REC_SIZE) ? 1 : -1];
 
 static const char *DbNameForKind(ClientKind k) {
     switch (k) {
@@ -1098,7 +1139,8 @@ static BOOL DbWrite(const wchar_t *path, const DbRecord *recs, int count) {
     h.recCount = (DWORD)count;
     h.recCrc = DbCrc32(recs, (size_t)count * DB_REC_SIZE);
     wchar_t tmp[1280];
-    _snwprintf(tmp, 1280, L"%ls.tmp", path);
+    // Include the PID so multiple instances never race on the same temp file.
+    _snwprintf(tmp, 1280, L"%ls.%lu.tmp", path, (unsigned long)GetCurrentProcessId());
     FILE *f = _wfopen(tmp, L"wb");
     if (!f) { PinLog("db save open failed path=%ls", tmp); return FALSE; }
     BOOL ok = fwrite(&h, sizeof(h), 1, f) == 1;
@@ -1218,6 +1260,7 @@ static void LoadOffsets(void) {
         o->region_rva    = g_dbRecs[i].region_rva;
         o->sig_rva       = g_dbRecs[i].sig_rva;
         o->svc_value_off = g_dbRecs[i].svc_value_off;
+        o->violence_rva  = g_dbRecs[i].violence_rva;
         if ((g_dbRecs[i].flags & 1) && g_dbRecs[i].expan_pairs[0] && g_dbRecs[i].expan_pairs[1]) {
             g_expanPairs[0][0] = (unsigned char)(g_dbRecs[i].expan_pairs[0] >> 8);
             g_expanPairs[0][1] = (unsigned char)(g_dbRecs[i].expan_pairs[0] & 0xFF);
@@ -1319,6 +1362,8 @@ static BOOL MemFind(const BYTE *buf, DWORD size, const char *needle, DWORD *pos)
     return FALSE;
 }
 
+static DWORD FindViolenceRva(const BYTE *tx, DWORD size);
+
 #define CT_CAP (1u << 22)
 static BOOL ScanWowOffsets(HANDLE h, BYTE *base, ClientOffsets *out) {
     memset(out, 0, sizeof(*out));
@@ -1386,6 +1431,9 @@ static BOOL ScanWowOffsets(HANDLE h, BYTE *base, ClientOffsets *out) {
         free(tx);
         return FALSE;
     }
+
+    DWORD violRva = FindViolenceRva(tx, text.size);
+    if (violRva) violRva += text.va;
 
     DWORD *ctKeys = (DWORD*)calloc(CT_CAP, 4);
     DWORD *ctVals = (DWORD*)calloc(CT_CAP, 4);
@@ -1459,12 +1507,49 @@ static BOOL ScanWowOffsets(HANDLE h, BYTE *base, ClientOffsets *out) {
     out->sig_rva = sigRva;
     out->region_rva = regionRva;
     out->svc_value_off = svcValueOff;
-    PinLog("scan: u=0x%lX svc=0x%lX region=0x%lX sig=0x%lX voff=0x%lX svcptr=0x%llX name=%d triple=%d",
+    out->violence_rva = violRva;
+    PinLog("scan: u=0x%lX svc=0x%lX region=0x%lX sig=0x%lX voff=0x%lX viol=0x%lX svcptr=0x%llX name=%d triple=%d",
            (unsigned long)out->uncensor_rva, (unsigned long)out->svc_rva,
            (unsigned long)out->region_rva, (unsigned long)out->sig_rva,
-           (unsigned long)out->svc_value_off, (unsigned long long)svcPtr, (int)nameFound, (int)tripleFound);
+           (unsigned long)out->svc_value_off, (unsigned long)out->violence_rva,
+           (unsigned long long)svcPtr, (int)nameFound, (int)tripleFound);
     // region 只是诊断信息；新版本找不到 getter 时仍应保存可用的其余偏移。
     return out->uncensor_rva && out->svc_rva && out->sig_rva && out->svc_value_off;
+}
+
+// violenceLevel 回调：zhCN/koKR 的档位上限被写成 1（绿血）。特征序列
+//   cmp eax,4; je L1; mov ecx,2; cmp eax,1; jne L2; L1: mov ecx,1; L2: mov eax,[global]
+// 从紧跟其后的 mov eax,[rip+disp] 里取出运行时档位全局（相对 .text 节的偏移）。
+static DWORD FindViolenceRva(const BYTE *tx, DWORD size) {
+    for (DWORD i = 0; i + 26 <= size; i++) {
+        if (tx[i] != 0x83 || tx[i + 1] != 0xF8 || tx[i + 2] != 0x04 || tx[i + 3] != 0x74) continue;
+        if (tx[i + 5] != 0xB9 || *(DWORD*)(tx + i + 6) != 2) continue;
+        if (tx[i + 10] != 0x83 || tx[i + 11] != 0xF8 || tx[i + 12] != 0x01 || tx[i + 13] != 0x75) continue;
+        if (tx[i + 15] != 0xB9 || *(DWORD*)(tx + i + 16) != 1) continue;
+        if (tx[i + 20] != 0x8B || tx[i + 21] != 0x05) continue;
+        if ((int)i + 5 + (signed char)tx[i + 4] != (int)i + 15) continue;
+        if ((int)i + 15 + (signed char)tx[i + 14] != (int)i + 20) continue;
+        return i + 26 + (DWORD)*(int*)(tx + i + 22);
+    }
+    return 0;
+}
+
+// 扫描并校验 violenceLevel 运行时全局：读 .text、跑特征、确认目标可写且当前值 ≤2。
+// 成功返回 TRUE，*out 为全局 RVA。正式服/无限服/经典系所有客户端共用。
+static BOOL TryScanViolenceRva(HANDLE h, BYTE *base, DWORD *out) {
+    PeSection text;
+    if (!GetPeSection(h, base, ".text", &text)) return FALSE;
+    BYTE *tx = ReadSection(h, base, &text);
+    if (!tx) return FALSE;
+    DWORD off = FindViolenceRva(tx, text.size);
+    free(tx);
+    if (!off) return FALSE;
+    DWORD rva = text.va + off;
+    if (RvaWritable(h, base, rva, (DWORD)sizeof(DWORD)) == 0) return FALSE;
+    DWORD cur = 0;
+    if (ReadProcessMemory(h, base + rva, &cur, 4, NULL) && cur > 2) return FALSE;
+    *out = rva;
+    return TRUE;
 }
 
 static const char *BuildToken(char *line, int idx) {
@@ -1648,6 +1733,7 @@ static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
     r->region_rva    = o->region_rva;
     r->sig_rva       = o->sig_rva;
     r->svc_value_off = o->svc_value_off;
+    r->violence_rva  = o->violence_rva;
     if (g_expanPairsValid) {
         r->expan_pairs[0] = (WORD)((g_expanPairs[0][0] << 8) | g_expanPairs[0][1]);
         r->expan_pairs[1] = (WORD)((g_expanPairs[1][0] << 8) | g_expanPairs[1][1]);
@@ -1703,7 +1789,7 @@ static BOOL ScanAndSaveOffsets(HANDLE h, BYTE *base, ClientKind kind, const wcha
 // 只隔几条调用，且服务对象出生后客户端很快就把材质状态烘焙进去（事后改值
 // 来不及，实测会缺件）。观察式轮询抢不进 1~2µs 的存-读窗口，改为单线程
 // 持续盲写覆盖。不压 region。
-#define PIN_WRITERS 2
+#define PIN_WRITERS 4
 
 // 直写 ntdll：WriteProcessMemory 的 kernel32 包装带参数检查，热路径上省一点
 typedef LONG (NTAPI *NtWvmFn)(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
@@ -1719,7 +1805,7 @@ static BOOL WriteFast(HANDLE h, PVOID addr, const void *buf, SIZE_T size) {
     return WriteProcessMemory(h, addr, buf, size, &wr);
 }
 
-typedef struct { DWORD pid; DWORD rva; BYTE *base; ULONGLONG endTick; ULONGLONG fullEndTick; } PinArg;
+typedef struct { DWORD pid; DWORD rva; BYTE *base; ULONGLONG endTick; ULONGLONG fullEndTick; ULONGLONG spinEndTick; } PinArg;
 
 // 从客户端自己的 WTF/Config.wtf 里读指定 SET 项的值；找到返回 TRUE
 // 按行解析 Config.wtf：只认行首 SET，最后一个同名项生效；最后一项写坏则作废。
@@ -1891,18 +1977,35 @@ static void SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLO
     BYTE obj[0x400];
     SIZE_T got = ReadObjPrefix(h, svcObj, obj, sizeof(obj));
     if (got < 12 || !ObjHasName(h, obj, got)) return;
-    if (!voff) voff = 0x120;
+    if (!voff) voff = DEFAULT_SVC_VALUE_OFF;
+    // 12.x 的主判据是 +0x10/+0x14 的 bool 对（浮点视图/整数视图），和 macOS
+    // 版一致；+voff 三元组只在布局匹配时作为附加视图写入，布局不符也不会
+    // 挡住 +0x14 的归零。
+    DWORD pair[2] = { 0, 0 };
+    SIZE_T pg = 0;
+    BOOL havePair = ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + 0x10, pair, sizeof(pair), &pg)
+                    && pg == sizeof(pair);
+    BOOL boolPair = havePair &&
+        ((pair[0] == 0x3F800000 && pair[1] == 1) || (pair[0] == 0 && pair[1] == 0));
+    BOOL tripleOk = FALSE;
     DWORD cur[3] = {0};
     BYTE *curPtr = (BYTE*)(ULONG_PTR)svcObj + voff;
-    if (!ReadProcessMemory(h, curPtr, cur, sizeof(cur), &got) || got != sizeof(cur)) {
+    BOOL tripleRead = ReadProcessMemory(h, curPtr, cur, sizeof(cur), &got) && got == sizeof(cur);
+    if (!tripleRead) {
         BYTE tmp[12];
         SIZE_T g2 = ReadObjPrefix(h, (ULONGLONG)(ULONG_PTR)curPtr, tmp, sizeof(tmp));
-        if (g2 != sizeof(tmp)) return;
-        memcpy(cur, tmp, sizeof(cur));
+        if (g2 == sizeof(tmp)) { memcpy(cur, tmp, sizeof(cur)); tripleRead = TRUE; }
     }
-    BOOL atOne = (cur[0] == 0x3F800000 && cur[1] == 1 && cur[2] == 1);
-    BOOL atZero = (cur[0] == 0 && cur[1] == 0 && cur[2] == 0);
-    if (!atOne && !atZero) return;
+    if (tripleRead) {
+        BOOL atOne = (cur[0] == 0x3F800000 && cur[1] == 1 && cur[2] == 1);
+        BOOL atZero = (cur[0] == 0 && cur[1] == 0 && cur[2] == 0);
+        tripleOk = atOne || atZero;
+    }
+    if (fullViews) {
+        if (!boolPair) return;
+    } else {
+        if (!tripleOk) return;
+    }
     ULONGLONG zero4 = 0;
     // 12.x 正式服/无限服的服务对象布局：0x08/0x50/0x118/0x160 是字符串视图，
     // 0x10/0x14/0x18 是浮点/整数视图。经典系（5.5/1.15 等）布局不同，这些
@@ -1934,27 +2037,92 @@ static void SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLO
         WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + 0x14, &zero4, 4, &written);
         WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + 0x18, &zero4, 4, &written);
     }
-    WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff, &zero4, 4, &written);
-    WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff + 4, &zero4, 4, &written);
-    WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff + 8, &zero4, 4, &written);
+    if (tripleOk) {
+        WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff, &zero4, 4, &written);
+        WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff + 4, &zero4, 4, &written);
+        WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff + 8, &zero4, 4, &written);
+    }
 }
 
-// 辅助线程：启动 10 秒内作为第二个写线程参与字节竞速（提高抢中概率）。
-// 普通优先级，不抢游戏 CPU。
+// 服务对象出生竞速：注册代码在 ~759ms 让 StartupService“以 1 出生”，客户端
+// 随后很快烘焙模型/材质状态。主线程每 256 次默认值写入才归一化一次，慢机器
+// 上可能晚于烘焙（缺胳膊/坐骑不恢复）。独立线程在前 1.2 秒紧凑轮询，对象一
+// 出现立刻归零，命中后再保持 500ms；机器快慢都覆盖。
+typedef struct { DWORD pid; BYTE *base; DWORD svcRva; DWORD svcValueOff; DWORD defaultRva; BOOL fullViews; } SvcProbeArg;
+
+static DWORD WINAPI SvcProbeThread(LPVOID param) {
+    SvcProbeArg *a = (SvcProbeArg*)param;
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, a->pid);
+    if (!h) {
+        PinLog("svc probe open fail pid=%lu", (unsigned long)a->pid);
+        free(a);
+        return 0;
+    }
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    ULONGLONG zeroStr = 0;
+    ULONGLONG start = GetTickCount64();
+    ULONGLONG spinEnd = start + 1200;
+    ULONGLONG hitAt = 0;
+    BOOL hit = FALSE;
+    while (g_thrRunning && GetTickCount64() - start < 3000) {
+        ULONGLONG svcObj = RealSvcPtr(h, a->base, a->svcRva);
+        if (svcObj) {
+            // 诊断：对象首次可读时的旧值，以及当时默认值字节是多少。
+            DWORD oldv[3] = { 0 };
+            SIZE_T got = 0;
+            DWORD voff = a->svcValueOff ? a->svcValueOff : DEFAULT_SVC_VALUE_OFF;
+            BOOL haveOld = ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff, oldv, sizeof(oldv), &got)
+                           && got == sizeof(oldv);
+            unsigned char db = 0;
+            BOOL haveDb = a->defaultRva && ReadProcessMemory(h, a->base + a->defaultRva, &db, 1, NULL);
+            SvcNormalize(h, a->base, a->svcRva, a->svcValueOff, &zeroStr, a->fullViews);
+            ULONGLONG now = GetTickCount64();
+            if (!hit) {
+                hit = TRUE;
+                hitAt = now;
+                if (haveOld) {
+                    int f = (oldv[0] == 0x3F800000) ? 1 : (oldv[0] == 0 ? 0 : -1);
+                    PinLog("svc probe pid=%lu hit delta=%lldms old=%d/%lu/%lu db=%d",
+                           (unsigned long)a->pid, (long long)(now - start),
+                           f, (unsigned long)oldv[1], (unsigned long)oldv[2],
+                           haveDb ? (int)db : -1);
+                } else {
+                    PinLog("svc probe pid=%lu hit delta=%lldms old=? db=%d",
+                           (unsigned long)a->pid, (long long)(now - start),
+                           haveDb ? (int)db : -1);
+                }
+            }
+            if (now - hitAt >= 500) break;
+        }
+        if (GetTickCount64() < spinEnd) SwitchToThread();
+        else Sleep(1);
+    }
+    if (!hit) PinLog("svc probe pid=%lu timeout", (unsigned long)a->pid);
+    CloseHandle(h);
+    free(a);
+    return 0;
+}
+
+// 辅助写线程：启动 10 秒内满速写默认值字节（多线程提高抢中概率）。
+// ABOVE_NORMAL：略高于游戏，但不抢系统线程。
 static DWORD WINAPI UncensorWriter(LPVOID param) {
     PinArg *a = (PinArg*)param;
-    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, a->pid);
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | SYNCHRONIZE, FALSE, a->pid);
     if (h) {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         unsigned char zero = 0;
         LONG fails = 0;
         LONG iters = 0;
         while (g_thrRunning && GetTickCount64() < a->endTick) {
             if (WriteFast(h, a->base + a->rva, &zero, 1)) {
                 fails = 0;
-                if (GetTickCount64() >= a->fullEndTick) {
+                ULONGLONG now = GetTickCount64();
+                if (now >= a->fullEndTick) {
                     if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
                     Sleep(50);
+                } else if (now >= a->spinEndTick) {
+                    // 前 2 秒满速覆盖注册/对象创建；之后降频，只做兜底。
+                    Sleep(2);
                 }
             } else if (++fails > 64) {
                 break;
@@ -2039,7 +2207,7 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
         PinMarkAccessFail(pid, "base", GetLastError());
         return 0;
     }
-    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, pid);
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | SYNCHRONIZE, FALSE, pid);
     if (!h) {
         PinMarkAccessFail(pid, "open", GetLastError());
         return 0;
@@ -2158,8 +2326,17 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
         PinLog("pin start pid=%lu rva=0x%lX delta=%lldms", (unsigned long)pid, (unsigned long)rva, ct ? (long long)ageMs : -1LL);
         // 20 秒后注册窗口结束，后续写入没有任何意义，直接放手
         if (ct && ageMs >= PATCH_ACTIVE_MS) {
+            // 2 分钟硬上限：超过后不再读该进程（重启程序的一次性重探测走 FullScan 分支）。
+            if (ageMs >= PROC_MAX_MS && !ProcExistedBeforeApp(ct)) {
+                PinLog("probe skip beyond cap pid=%lu age=%lldms",
+                       (unsigned long)pid, (long long)ageMs);
+                VerifyUpdate(pid, (int)kind, 3, 5, 4, 4);
+                VerifyMarkLocale(pid, kind, path, havePath, FALSE);
+                CloseHandle(h);
+                return 0;
+            }
             // 窗口已过不能再写，但可以读当前内存，判断反和谐是否已经生效
-            DWORD voff = off->svc_value_off ? off->svc_value_off : 0x120;
+            DWORD voff = off->svc_value_off ? off->svc_value_off : DEFAULT_SVC_VALUE_OFF;
             int vDefault = 3, vCvar = 3;
             unsigned char db = 0;
             if (ReadProcessMemory(h, base + off->uncensor_rva, &db, 1, NULL))
@@ -2219,11 +2396,26 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
     VerifyUpdate(pid, (int)kind, 1, 0, 0, 0);
     // 载入界面只在正式服 + textLocale=zhCN 时适用；其余客户端标记为不适用。
     VerifyMarkLocale(pid, kind, path, havePath, FALSE);
+    // 服务对象出生竞速：独立线程，不等主线程每 256 次写的归一化节奏。
+    {
+        SvcProbeArg *sp = (SvcProbeArg*)malloc(sizeof(SvcProbeArg));
+        if (sp) {
+            sp->pid = pid;
+            sp->base = base;
+            sp->svcRva = off->svc_rva;
+            sp->svcValueOff = off->svc_value_off;
+            sp->defaultRva = off->uncensor_rva;
+            sp->fullViews = (kind == CK_RETAIL || kind == CK_FOREVER);
+            HANDLE t = CreateThread(NULL, 0, SvcProbeThread, sp, 0, NULL);
+            if (t) CloseHandle(t); else free(sp);
+        }
+    }
     for (int i = 1; i < PIN_WRITERS; i++) {
         PinArg *a = (PinArg*)malloc(sizeof(PinArg));
         if (!a) break;
         a->pid = pid; a->rva = rva; a->base = base; a->endTick = pinEnd;
         a->fullEndTick = fullEnd;
+        a->spinEndTick = GetTickCount64() + 2000;
         HANDLE t = CreateThread(NULL, 0, UncensorWriter, a, 0, NULL);
         if (t) CloseHandle(t); else free(a);
     }
@@ -2234,6 +2426,51 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
     LONG writes = 0;
     LONG fails = 0;
     ULONGLONG zeroStr = 0;
+    // 暴力：运行时 violenceLevel 全局。zhCN/koKR 下 CVar 回调会把它钳回 1
+    // （绿血档）。和界面修复一样：写进去、回读确认后就不再重复写；只有回读
+    // 发现被改回时才补一次。
+    // 所有客户端都先跑一次运行时特征扫描：扫到就以扫描结果为准（客户端更新后
+    // 偏移移动也能自动跟上），扫描失败才回退到数据库里的值。
+    DWORD vScanned = 0;
+    for (int attempt = 0; attempt < 4 && !vScanned; attempt++) {
+        if (TryScanViolenceRva(h, base, &vScanned)) break;
+        if (attempt < 3) Sleep(200);
+    }
+    if (vScanned) {
+        DWORD vOld = off->violence_rva;
+        if (vOld != vScanned) {
+            ((ClientOffsets*)off)->violence_rva = vScanned;
+            BOOL vsaved = SaveOffsets(kind, off, havePath ? path : NULL);
+            PinLog("violence scan pid=%lu rva=0x%lX (db was 0x%lX) saved=%d",
+                   (unsigned long)pid, (unsigned long)vScanned, (unsigned long)vOld, (int)vsaved);
+        } else {
+            PinLog("violence scan pid=%lu rva=0x%lX confirmed",
+                   (unsigned long)pid, (unsigned long)vScanned);
+        }
+    }
+    DWORD vRva = vScanned ? vScanned : off->violence_rva;
+    DWORD vVal = 2;
+    LONG vWrites = 0;
+    if (vRva && RvaWritable(h, base, vRva, (DWORD)sizeof(vVal)) == 0) {
+        PinLog("violence guard fail pid=%lu rva=0x%lX", (unsigned long)pid, (unsigned long)vRva);
+        vRva = 0;
+    }
+    // 档位只应有 0/1/2；读到别的值说明数据库里的偏移已过期，宁可不写。
+    if (vRva) {
+        DWORD vCur = 0;
+        if (ReadProcessMemory(h, base + vRva, &vCur, 4, NULL) && vCur > 2) {
+            PinLog("violence stale pid=%lu rva=0x%lX cur=%lu", (unsigned long)pid,
+                   (unsigned long)vRva, (unsigned long)vCur);
+            vRva = 0;
+        }
+    }
+    // 先写一次，后面只在回读不是 2 时补写。
+    if (vRva) {
+        DWORD vCur = 0;
+        if (!ReadProcessMemory(h, base + vRva, &vCur, 4, NULL) || vCur != 2) {
+            if (WriteFast(h, base + vRva, &vVal, sizeof(vVal))) vWrites++;
+        }
+    }
     // 只有 12.x 正式服/无限服使用完整的服务对象视图；经典系只写扫描验证过的
     // 数值三元组，避免把不同布局里的指针写坏（5.5.4 实测崩溃）。
     BOOL fullViews = (kind == CK_RETAIL || kind == CK_FOREVER);
@@ -2245,6 +2482,19 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
         if (WriteFast(h, base + rva, &zero, 1)) {
             fails = 0;
             writes++;
+            if (writes == 1) {
+                ULONGLONG ct0 = GetProcStartTime(pid);
+                FILETIME nft0; GetSystemTimeAsFileTime(&nft0);
+                ULONGLONG now0 = ((ULONGLONG)nft0.dwHighDateTime << 32) | nft0.dwLowDateTime;
+                PinLog("default first write pid=%lu age=%lldms",
+                       (unsigned long)pid, ct0 ? (long long)((now0 - ct0) / 10000) : -1LL);
+            }
+            if (vRva && (writes & 0x3FFF) == 0) {
+                DWORD vCur = 0;
+                if (!ReadProcessMemory(h, base + vRva, &vCur, 4, NULL) || vCur != 2) {
+                    if (WriteFast(h, base + vRva, &vVal, sizeof(vVal))) vWrites++;
+                }
+            }
             ULONGLONG now = GetTickCount64();
             if (now < fullEnd) {
                 if ((writes & 0xFF) == 0)
@@ -2261,7 +2511,7 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
     }
     SvcNormalize(h, base, off->svc_rva, off->svc_value_off, &zeroStr, fullViews);
     // 写后回读：默认值字节 + 服务对象三元组，区分“没写进去/被改回来/读不到”。
-    DWORD voff = off->svc_value_off ? off->svc_value_off : 0x120;
+    DWORD voff = off->svc_value_off ? off->svc_value_off : DEFAULT_SVC_VALUE_OFF;
     int vDefault = 3, vCvar = 3;
     unsigned char db = 0;
     if (ReadProcessMemory(h, base + rva, &db, 1, NULL))
@@ -2281,6 +2531,74 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
             LogMsg(L"反和谐: overrideArchive 已验证 (pid %lu, %ld 次, rva 0x%lX)", (unsigned long)pid, writes, (unsigned long)rva);
         else
             LogMsg(L"反和谐: 已写入，回读未通过 (pid %lu, default=%d cvar=%d)", (unsigned long)pid, vDefault, vCvar);
+    }
+    // 没有 violence_rva 的客户端（无限服/经典系）：反和谐窗口结束后再扫。
+    // 启动早期 .text 可能还有未解密页，扫早了会误报 not found；这里最多重试 4 次。
+    if (!vRva) {
+        for (int attempt = 0; attempt < 4 && !vRva; attempt++) {
+            DWORD vFound = 0;
+            if (TryScanViolenceRva(h, base, &vFound)) {
+                vRva = vFound;
+                ((ClientOffsets*)off)->violence_rva = vRva;
+                BOOL vsaved = SaveOffsets(kind, off, havePath ? path : NULL);
+                PinLog("violence scan pid=%lu rva=0x%lX saved=%d",
+                       (unsigned long)pid, (unsigned long)vRva, (int)vsaved);
+            } else {
+                PinLog("violence scan pid=%lu not found try=%d",
+                       (unsigned long)pid, attempt + 1);
+            }
+            if (!vRva && attempt < 3) Sleep(500);
+        }
+        if (vRva && RvaWritable(h, base, vRva, (DWORD)sizeof(vVal)) == 0) {
+            PinLog("violence guard fail pid=%lu rva=0x%lX",
+                   (unsigned long)pid, (unsigned long)vRva);
+            vRva = 0;
+        }
+    }
+    if (vRva) {
+        DWORD vCur = 0;
+        BOOL vRead = ReadProcessMemory(h, base + vRva, &vCur, 4, NULL) != 0;
+        if (!vRead || vCur != 2) {
+            if (WriteFast(h, base + vRva, &vVal, sizeof(vVal))) vWrites++;
+            vRead = ReadProcessMemory(h, base + vRva, &vCur, 4, NULL) != 0;
+        }
+        PinLog("violence pid=%lu rva=0x%lX writes=%ld cur=%lu read=%d",
+               (unsigned long)pid, (unsigned long)vRva, (long)vWrites,
+               (unsigned long)vCur, (int)vRead);
+        if (vRead && vCur == 2)
+            LogMsg(L"暴力: 运行时档位已锁定为 2 (pid %lu)", (unsigned long)pid);
+        else
+            LogMsg(L"暴力: 运行时档位回读未通过 (pid %lu)", (unsigned long)pid);
+        // 进世界时客户端会重新加载账户 CVar，把档位钳回 1（实测约启动后
+        // 2 分钟）。每 5 秒看一眼，抓到钳回就补写成 2。
+        LONG vMiss = 0;
+        // 初始值 2 不算“固定”：继续每 5 秒看到进世界那次钳回；
+        // 补写成功后等 30 秒再确认，仍为 2 就停止暴力操作。
+        BOOL vFixed = FALSE;
+        while (g_thrRunning) {
+            DWORD w = WaitForSingleObject(h, vFixed ? 30000 : 5000);
+            if (w == WAIT_OBJECT_0) break;
+            if (w == WAIT_FAILED && ++vMiss > 5) break;
+            if (!g_thrRunning) break;
+            DWORD vNow = 0;
+            if (!ReadProcessMemory(h, base + vRva, &vNow, 4, NULL)) {
+                if (++vMiss > 5) break;
+                continue;
+            }
+            vMiss = 0;
+            if (vNow == 2) {
+                if (vFixed) break;  // 补写后 30 秒不变：不再操作
+                continue;           // 还没出现过钳回：继续等
+            }
+            DWORD vOld = vNow;
+            if (!WriteFast(h, base + vRva, &vVal, sizeof(vVal))) continue;
+            vWrites++;
+            BOOL vOk = ReadProcessMemory(h, base + vRva, &vNow, 4, NULL) != 0;
+            PinLog("violence relock pid=%lu old=%lu now=%lu writes=%ld",
+                   (unsigned long)pid, (unsigned long)vOld, (unsigned long)vNow, (long)vWrites);
+            if (vOk && vNow == 2) vFixed = TRUE;  // 30 秒后再确认
+        }
+        PinLog("violence pid=%lu final writes=%ld", (unsigned long)pid, (long)vWrites);
     }
     CloseHandle(h);
     return 0;
@@ -2366,6 +2684,24 @@ static BOOL PinOnce(DWORD pid) {
     return FALSE;
 }
 
+static DWORD WINAPI UncensorWatchThread(LPVOID) {
+    // HIGHEST 足够；监视线程不能和写线程一起用 TIME_CRITICAL，否则系统线程被饿死
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    while (g_thrRunning) {
+        PrunePinPids();
+        DWORD pids[16];
+        // 每轮全量枚举（单次 NtQuerySystemInformation，100ms 一次开销可忽略）：
+        // 不再用「只对新 pid 查名」的缓存，避免进程启动瞬间查询失败被永久漏掉；
+        // PinOnce 内部按 active/节流去重，失败线程会被重试。
+        int n = FindProcesses(IsWowName, pids, 16);
+        for (int i = 0; i < n; i++) {
+            PinOnce(pids[i]);
+        }
+        Sleep(25);  // 25ms 轮询：Wow 启动 ~759ms 就要注册默认值，需要尽快 pin
+    }
+    return 0;
+}
+
 // 初始化/重置一个扫描目标（新进程或 pid 复用）。
 static void ResetTarget(int slot, DWORD pid, ULONGLONG st) {
     g_targets[slot].pid = pid;
@@ -2443,6 +2779,13 @@ static void PatchAll(void) {
                             job->pid = pids[i];
                             job->target = TargetForProcess(st);
                             job->verifyOnly = TRUE;
+                            // 重启后的一次性状态重探测不受 2 分钟限制；其余按进程启动时刻封顶。
+                            if (ProcExistedBeforeApp(st)) {
+                                job->endTick = 0;
+                            } else {
+                                ULONGLONG ageMs = (nnow - st) / 10000;
+                                job->endTick = GetTickCount64() + (ageMs < PROC_MAX_MS ? PROC_MAX_MS - ageMs : 0);
+                            }
                             HANDLE t = CreateThread(NULL, 0, FullScanThread, job, 0, NULL);
                             if (t) { CloseHandle(t); probeStarted = TRUE; }
                             else { InterlockedExchange(&g_fullScanBusy, 0); free(job); }
@@ -2506,6 +2849,11 @@ static void PatchAll(void) {
             job->pid = g_targets[idx].pid;
             job->target = g_targets[idx].target;
             job->verifyOnly = FALSE;
+            {
+                ULONGLONG ageMs = nowFile > g_targets[idx].startTime
+                                      ? (nowFile - g_targets[idx].startTime) / 10000 : 0;
+                job->endTick = GetTickCount64() + (ageMs < PROC_MAX_MS ? PROC_MAX_MS - ageMs : 0);
+            }
             if (InterlockedExchange(&g_fullScanBusy, 1) == 0) {
                 HANDLE t = CreateThread(NULL, 0, FullScanThread, job, 0, NULL);
                 if (t) CloseHandle(t);
@@ -2537,6 +2885,7 @@ static int CliRun(void) {
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmd, int show) {
+    GetSystemTimeAsFileTime(&g_appStartFt);
     (void)hInst;
     (void)hPrev;
     (void)cmd;
