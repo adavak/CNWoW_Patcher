@@ -51,7 +51,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.36.0"
+#define APP_VER  L"v1.36.5"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
@@ -4864,7 +4864,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         int cw = Dpi(36) + Dpi(10) + Dpi(20);
         g_chkChaos = CreateWindowExW(0, L"BUTTON", L"",
-            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, bx + Dpi(600) - cw, Dpi(292), cw, Dpi(33), hwnd, (HMENU)IDC_CHAOS, NULL, NULL);
+            WS_CHILD | BS_OWNERDRAW, bx + Dpi(600) - cw, Dpi(292), cw, Dpi(33), hwnd, (HMENU)IDC_CHAOS, NULL, NULL);
 
         SendMessageW(g_chkChaos, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         Subclass(g_chkChaos);
@@ -5210,6 +5210,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (over != g_hintShown) {
                     g_hintShown = over;
                     ShowWindow(g_lblHint, over ? SW_SHOW : SW_HIDE);
+                    // 混乱模式控件（滑块+图标）与齿轮一样：鼠标不在窗口内时隐藏。
+                    if (g_chkChaos) ShowWindow(g_chkChaos, over ? SW_SHOW : SW_HIDE);
                 }
             }
             if (g_btnStart && g_slidePos == 0 && !g_slideDragging &&
