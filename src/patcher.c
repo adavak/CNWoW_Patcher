@@ -44,7 +44,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.35.0"
+#define APP_VER  L"v1.36.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
@@ -80,12 +80,11 @@ enum { TOAST_INI_WARN, TOAST_OFFSETS_CAPTURED, TOAST_CLIENT_UPDATED,
 #define BREATH_LIT_MS 8000
 
 static HWND g_hwnd, g_hwndLog;
-static HWND g_btnStart, g_lblStatus, g_dotStatus, g_lblHint;
+static HWND g_btnStart, g_lblStatus, g_dotStatus, g_lblHint, g_tipHint;
 static HFONT g_fontUI, g_fontTitle, g_fontSmall, g_fontMono;
 static HBRUSH g_brBG, g_brPanel;
 static NOTIFYICONDATAW g_nid;
 static volatile BOOL g_gameRunning = FALSE;
-static COLORREF g_hintColor = COL_ORANGE;
 static volatile BOOL g_logOpen = FALSE;
 static CRITICAL_SECTION g_logCS;
 static wchar_t g_logBuf[64][160];
@@ -1953,9 +1952,8 @@ static void TrayHide(void) { Shell_NotifyIconW(NIM_DELETE, &g_nid); }
 static LRESULT WINAPI OnCtlColor(HWND hwnd, HDC hdc, HWND child, int) {
     int id = GetDlgCtrlID(child);
     SetBkMode(hdc, TRANSPARENT);
-    if (id == IDC_STATUS_LBL || id == IDC_HINT_LBL || id == IDC_TOP_LBL) {
-        if (id == IDC_HINT_LBL) SetTextColor(hdc, g_hintColor);
-        else if (id == IDC_TOP_LBL) SetTextColor(hdc, COL_MUTED);
+    if (id == IDC_STATUS_LBL || id == IDC_TOP_LBL) {
+        if (id == IDC_TOP_LBL) SetTextColor(hdc, COL_MUTED);
         else SetTextColor(hdc, COL_TEXT);
         return (LRESULT)g_brBG;
     }
@@ -2310,11 +2308,24 @@ static COLORREF BlendColor(COLORREF bg, COLORREF fg, double t) {
     int b = (int)(GetBValue(bg) + (GetBValue(fg) - GetBValue(bg)) * t + 0.5);
     return RGB(r, g, b);
 }
+static void ShowHintTip(void);
+static void HideHintTip(void);
+
 static LRESULT CALLBACK FwdProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     WNDPROC old = (WNDPROC)GetPropW(h, L"OLDPROC");
-    if (h == g_lblHint && (m == WM_RBUTTONUP || m == WM_CONTEXTMENU)) {
-        ShowFeedbackMenu(h);
-        return 0;
+    if (h == g_lblHint) {
+        if (m == WM_LBUTTONUP) {
+            HideHintTip();
+            ShowFeedbackMenu(h);
+            return 0;
+        }
+        if (m == WM_MOUSEMOVE) {
+            TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, h, 0 };
+            TrackMouseEvent(&tme);
+            ShowHintTip();
+        } else if (m == WM_MOUSELEAVE) {
+            HideHintTip();
+        }
     }
     if (h == g_btnStart) {
         int mx = (short)LOWORD(l), my = (short)HIWORD(l);
@@ -2593,6 +2604,118 @@ static void ShowFeedbackMenu(HWND h) {
     }
 }
 
+static const wchar_t kHintTip[] = L"Settings / Feedback";
+
+// 设置图标：8 齿齿轮，中心孔和内环镂空。坐标/笔宽按位图像素给。
+static void DrawGearIcon(HDC hdc, int cx, int cy, int s, int penW, COLORREF color) {
+    const double PI = 3.14159265358979323846;
+    const int teeth = 8;
+    double R = s / 2.0;
+    double rRoot = R * 0.73;
+    double rHole = R * 0.30;
+    POINT pts[teeth * 4];
+    for (int i = 0; i < teeth; i++) {
+        double a = (double)i * 2.0 * PI / teeth;
+        double top = 9.0 * PI / 180.0;
+        double root = 22.0 * PI / 180.0;
+        double ang[4] = { a - root, a - top, a + top, a + root };
+        double rad[4] = { rRoot, R, R, rRoot };
+        for (int k = 0; k < 4; k++) {
+            pts[i * 4 + k].x = cx + (LONG)(rad[k] * cos(ang[k]) + 0.5);
+            pts[i * 4 + k].y = cy - (LONG)(rad[k] * sin(ang[k]) + 0.5);
+        }
+    }
+    HBRUSH body = CreateSolidBrush(color);
+    HPEN edge = CreatePen(PS_SOLID, penW, color);
+    HGDIOBJ ob = SelectObject(hdc, body);
+    HGDIOBJ op = SelectObject(hdc, edge);
+    Polygon(hdc, pts, teeth * 4);
+
+    HBRUSH hole = CreateSolidBrush(COL_BG);
+    HPEN np = CreatePen(PS_NULL, 0, 0);
+    SelectObject(hdc, hole);
+    SelectObject(hdc, np);
+    int rh = (int)(rHole + 0.5);
+    Ellipse(hdc, cx - rh, cy - rh, cx + rh, cy + rh);
+
+    HPEN ring = CreatePen(PS_SOLID, penW, COL_BG);
+    SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    SelectObject(hdc, ring);
+    int rr = (int)(R * 0.50 + 0.5);
+    Ellipse(hdc, cx - rr, cy - rr, cx + rr, cy + rr);
+
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    DeleteObject(body);
+    DeleteObject(edge);
+    DeleteObject(hole);
+    DeleteObject(np);
+    DeleteObject(ring);
+}
+
+static LRESULT CALLBACK HintTipProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    (void)wp; (void)lp;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        FillRect(hdc, &rc, g_brPanel);
+        HBRUSH border = CreateSolidBrush(RGB(0x3A, 0x3E, 0x48));
+        FrameRect(hdc, &rc, border);
+        DeleteObject(border);
+        SetBkMode(hdc, TRANSPARENT);
+        HGDIOBJ old = SelectObject(hdc, g_fontSmall);
+        SIZE a;
+        GetTextExtentPoint32W(hdc, kHintTip, (int)wcslen(kHintTip), &a);
+        SetTextColor(hdc, COL_TEXT);
+        TextOutW(hdc, 12, (rc.bottom - a.cy) / 2, kHintTip, (int)wcslen(kHintTip));
+        SelectObject(hdc, old);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_ERASEBKGND) return 1;
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void LayoutHintTip(void) {
+    if (!g_tipHint) return;
+    HDC hdc = GetDC(g_tipHint);
+    HGDIOBJ old = SelectObject(hdc, g_fontSmall);
+    SIZE a;
+    GetTextExtentPoint32W(hdc, kHintTip, (int)wcslen(kHintTip), &a);
+    SelectObject(hdc, old);
+    ReleaseDC(g_tipHint, hdc);
+    int w = 12 * 2 + a.cx;
+    int h = a.cy + 12;
+    SetWindowPos(g_tipHint, NULL, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void ShowHintTip(void) {
+    if (!g_tipHint || !g_lblHint) return;
+    RECT r;
+    if (!GetWindowRect(g_lblHint, &r)) return;
+    RECT tr;
+    GetWindowRect(g_tipHint, &tr);
+    int w = tr.right - tr.left;
+    int h = tr.bottom - tr.top;
+    // 提示中心对准图标中心（图标贴控件左缘，宽度 20）。
+    int x = r.left + 10 - w / 2;
+    int y = r.top - h - 6;
+    MONITORINFO mi = { sizeof(mi) };
+    if (GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+        if (x < mi.rcWork.left) x = mi.rcWork.left;
+        if (x + w > mi.rcWork.right) x = mi.rcWork.right - w;
+        if (y < mi.rcWork.top) y = r.bottom + 6;
+    }
+    SetWindowPos(g_tipHint, HWND_TOPMOST, x, y, 0, 0,
+        SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+static void HideHintTip(void) {
+    if (g_tipHint && IsWindowVisible(g_tipHint)) ShowWindow(g_tipHint, SW_HIDE);
+}
+
 static const wchar_t kOpenBnetText[] = L"▶  Open Battle.net";
 
 static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2630,12 +2753,15 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         Subclass(g_btnStart);
 
-        g_lblHint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_CENTERIMAGE | SS_NOTIFY,
-            bx, 292, 600, 33, hwnd, (HMENU)IDC_HINT_LBL, NULL, NULL);
+        g_lblHint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_OWNERDRAW | SS_NOTIFY,
+            bx, 292, 33, 33, hwnd, (HMENU)IDC_HINT_LBL, NULL, NULL);
         SendMessageW(g_lblHint, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         Subclass(g_lblHint);
-        SetWindowTextW(g_lblHint, L"Problems? Right-click here.");
-        g_hintColor = COL_GOLD;
+
+        g_tipHint = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            L"WoWHarmonizerHintTip", NULL, WS_POPUP, 0, 0, 0, 0,
+            hwnd, NULL, GetModuleHandleW(NULL), NULL);
+        if (g_tipHint) LayoutHintTip();
 
         memset(&g_nid, 0, sizeof(g_nid));
         g_nid.cbSize = sizeof(g_nid);
@@ -2776,6 +2902,36 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SelectObject(mem, oldBmp);
             DeleteObject(bmp);
             DeleteDC(mem);
+            return TRUE;
+        }
+        if (di->CtlType == ODT_STATIC && di->CtlID == IDC_HINT_LBL) {
+            HDC hdc = di->hDC;
+            RECT r = di->rcItem;
+            int bw = r.right - r.left, bh = r.bottom - r.top;
+            if (bw < 1 || bh < 1) return TRUE;
+            const int SS = 4;
+            HDC mem = CreateCompatibleDC(hdc);
+            HBITMAP bmp = mem ? CreateCompatibleBitmap(hdc, bw * SS, bh * SS) : NULL;
+            if (mem && bmp) {
+                HGDIOBJ oldBmp = SelectObject(mem, bmp);
+                RECT mr = { 0, 0, bw * SS, bh * SS };
+                HBRUSH bg = CreateSolidBrush(COL_BG);
+                FillRect(mem, &mr, bg);
+                DeleteObject(bg);
+                DrawGearIcon(mem, 10 * SS, (bh * SS) / 2, 20 * SS, 2 * SS, COL_TEXT);
+                int oldMode = SetStretchBltMode(hdc, HALFTONE);
+                SetBrushOrgEx(hdc, 0, 0, NULL);
+                StretchBlt(hdc, r.left, r.top, bw, bh, mem, 0, 0, bw * SS, bh * SS, SRCCOPY);
+                if (oldMode) SetStretchBltMode(hdc, oldMode);
+                SelectObject(mem, oldBmp);
+            } else {
+                HBRUSH bg = CreateSolidBrush(COL_BG);
+                FillRect(hdc, &r, bg);
+                DeleteObject(bg);
+                DrawGearIcon(hdc, r.left + 10, r.top + bh / 2, 20, 2, COL_TEXT);
+            }
+            if (bmp) DeleteObject(bmp);
+            if (mem) DeleteDC(mem);
             return TRUE;
         }
         if (di->CtlType == ODT_STATIC && di->CtlID == IDC_STATUS_DOT) {
@@ -3057,6 +3213,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     wc3.hCursor = LoadCursorW(NULL, IDC_ARROW);
     wc3.lpszClassName = L"WoWHarmonizerToast";
     RegisterClassW(&wc3);
+
+    WNDCLASSW wc4 = {0};
+    wc4.style = CS_DROPSHADOW;
+    wc4.lpfnWndProc = HintTipProc;
+    wc4.hInstance = hInst;
+    wc4.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc4.lpszClassName = L"WoWHarmonizerHintTip";
+    RegisterClassW(&wc4);
 
     HWND hwnd = CreateWindowExW(0, L"WoWHarmonizerMain", L"WoW Harmonizer - Adavak " APP_VER,
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,

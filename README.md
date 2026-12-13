@@ -9,6 +9,7 @@ Run `WoW Harmonizer.exe` in the background; start the game from Battle.net.
 - Supports Retail, Classic Era / SoD, Anniversary, Classic and Forever. First run scans offsets; client updates rescan.
 - If the game runs elevated, run WoW Harmonizer as administrator too; otherwise it cannot write to the game process.
 - Multiple game clients can run at once; only one WoW Harmonizer, relaunching brings the existing window forward.
+- Hover the gear icon in the lower-left corner for the "Settings / Feedback" hint; left-click it to open the feedback menu.
 - Signature and writable-section checks run before writing; failures rescan the offsets.
 - Status line shows the newest client's read-back result; log: `%LOCALAPPDATA%\WoW Harmonizer\wowharmonizer_pin.log`.
 
