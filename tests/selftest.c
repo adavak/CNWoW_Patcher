@@ -52,7 +52,7 @@ int main(void) {
         g_resIniSize = 0;
     }
     {
-        ClientOffsets so = { 0x123456, 0x123460, 0x123470, 0x123480, 0x120 };
+        ClientOffsets so = { .uncensor_rva = 0x123456, .svc_rva = 0x123460, .region_rva = 0x123470, .sig_rva = 0x123480, .svc_value_off = 0x120 };
         const ClientMeta *meta = MetaForKind(CK_RETAIL);
         wchar_t tmpIni[512] = L"";
         DWORD tn = GetTempPathW(512, tmpIni);
@@ -62,11 +62,50 @@ int main(void) {
         DWORD rv = 0;
         check(IniTryFile(tmpIni, L"retail", L"uncensor_rva", FALSE, &rv) && rv == 0x123456,
               "saved ini reads back");
+        check(!IniTryFile(tmpIni, L"retail", L"svc_value_off", TRUE, &rv),
+              "saved ini omits default svc_value_off");
+        {
+            char rbuf[1024] = "";
+            FILE *rf = _wfopen(tmpIni, L"rb");
+            if (rf) { size_t rn = fread(rbuf, 1, sizeof(rbuf) - 1, rf); rbuf[rn] = 0; fclose(rf); }
+            check(strstr(rbuf, "\r\nlocale_db_rva =") != NULL &&
+                  strstr(rbuf, "\r\n locale_db_rva") == NULL,
+                  "saved ini locale line clean");
+        }
+        // 非默认值才写，且排在该段最后（violence_rva 之后、段尾空行之前）。
+        so.svc_value_off = 0x140;
+        check(SaveOffsetsTo(tmpIni, L"retail", meta, &so, NULL),
+              "save offsets writes non-default svc_value_off");
+        {
+            char rbuf[1024] = "";
+            FILE *rf = _wfopen(tmpIni, L"rb");
+            if (rf) { size_t rn = fread(rbuf, 1, sizeof(rbuf) - 1, rf); rbuf[rn] = 0; fclose(rf); }
+            const char *pv = strstr(rbuf, "violence_rva = 0x");
+            const char *po = strstr(rbuf, "svc_value_off = 0x140");
+            check(pv && po && pv < po &&
+                  strncmp(po + strlen("svc_value_off = 0x140"), "\r\n\r\n", 4) == 0,
+                  "non-default svc_value_off at section end");
+        }
         DeleteFileW(tmpIni);
     }
     {
-        // 设置持久化：只改 inject/inject_ver/exit_after_game 行，保留注释与其余键；
-        // 文件不存在时创建只含 [retail] 的最小段。
+        // 载入界面锚点只用于正式服：其它客户端保存时不应写 locale_db_rva。
+        ClientOffsets fo = { .uncensor_rva = 0x123456, .svc_rva = 0x123460, .region_rva = 0x123470,
+                             .sig_rva = 0x123480, .locale_db_rva = 0x63BE818, .svc_value_off = 0x120 };
+        const ClientMeta *fm = MetaForKind(CK_FOREVER);
+        wchar_t tmpIni[512] = L"";
+        DWORD tn = GetTempPathW(512, tmpIni);
+        if (tn && tn < 500) wcscat(tmpIni, L"cnwow_selftest_locale.tmp");
+        DeleteFileW(tmpIni);
+        check(fm && SaveOffsetsTo(tmpIni, L"forever", fm, &fo, NULL), "save non-retail section");
+        wchar_t lv[64] = L"";
+        check(!IniGetString(tmpIni, L"forever", L"locale_db_rva", lv, 64),
+              "non-retail save omits locale_db_rva");
+        DeleteFileW(tmpIni);
+    }
+    {
+        // 共用设置统一写到最上端 [settings]；旧格式散落在各段的键被清掉，
+        // 注释与其余键保留；文件不存在时创建只含 [settings] 的最小段。
         wchar_t tmpIni[512] = L"";
         DWORD tn = GetTempPathW(512, tmpIni);
         if (tn && tn < 500) wcscat(tmpIni, L"cnwow_selftest_inject.tmp");
@@ -77,27 +116,302 @@ int main(void) {
         check(IniWriteSettings(tmpIni, FALSE, TRUE), "settings write saves ini");
         DWORD iv = 1;
         wchar_t ivs[64] = L"";
-        check(IniTryFile(tmpIni, L"retail", L"inject", TRUE, &iv) && iv == 0 &&
-              IniTryFile(tmpIni, L"forever", L"inject", TRUE, &iv) && iv == 0,
-              "settings write updates all sections");
-        check(IniTryFile(tmpIni, L"retail", L"exit_after_game", TRUE, &iv) && iv == 1,
-              "settings write adds exit key");
-        check(IniGetString(tmpIni, L"retail", L"inject_ver", ivs, 64) &&
-              wcscmp(ivs, APP_VER) == 0, "settings write updates version");
+        check(IniTryFile(tmpIni, L"settings", L"inject", TRUE, &iv) && iv == 0,
+              "settings write inject in [settings]");
+        check(IniTryFile(tmpIni, L"settings", L"exit_after_game", TRUE, &iv) && iv == 1,
+              "settings write exit in [settings]");
+        check(IniGetString(tmpIni, L"settings", L"inject_ver", ivs, 64) &&
+              wcscmp(ivs, APP_VER) == 0, "settings write version in [settings]");
+        wchar_t lv[64] = L"";
+        check(!IniTryFile(tmpIni, L"retail", L"inject", TRUE, &iv) &&
+              !IniGetString(tmpIni, L"retail", L"inject_ver", lv, 64) &&
+              !IniTryFile(tmpIni, L"forever", L"inject", TRUE, &iv),
+              "settings write removes legacy keys");
         {
             char buf[512] = "";
             FILE *rf = _wfopen(tmpIni, L"rb");
             if (rf) { size_t rn = fread(buf, 1, sizeof(buf) - 1, rf); buf[rn] = 0; fclose(rf); }
+            const char *ps = strstr(buf, "[settings]");
+            const char *pr = strstr(buf, "[retail]");
             check(strstr(buf, "; note\r\n") != NULL &&
                   strstr(buf, "uncensor_rva = 0x55\r\n") != NULL,
                   "settings write keeps other lines");
+            check(ps && pr && ps < pr, "settings section at top");
         }
         DeleteFileW(tmpIni);
         check(IniWriteSettings(tmpIni, TRUE, TRUE), "settings write creates minimal ini");
         iv = 0;
-        check(IniTryFile(tmpIni, L"retail", L"inject", TRUE, &iv) && iv == 1 &&
-              IniTryFile(tmpIni, L"retail", L"exit_after_game", TRUE, &iv) && iv == 1,
+        check(IniTryFile(tmpIni, L"settings", L"inject", TRUE, &iv) && iv == 1 &&
+              IniTryFile(tmpIni, L"settings", L"exit_after_game", TRUE, &iv) && iv == 1,
               "settings write reads back minimal ini");
+        DeleteFileW(tmpIni);
+    }
+    {
+        // exe 更新：settings 保留，其它段按内置重置；完整且比内置新的段保留，
+        // 缺必需键的段丢弃。
+        wchar_t tmpIni[512] = L"";
+        DWORD tn = GetTempPathW(512, tmpIni);
+        if (tn && tn < 500) wcscat(tmpIni, L"cnwow_selftest_reconcile.tmp");
+        DeleteFileW(tmpIni);
+        const char *src =
+            "[settings]\r\ninject = 1\r\ninject_ver = v1.0.0\r\nexit_after_game = 1\r\n\r\n"
+            "[retail]\r\nversion = 12.1.7.71423\r\nsha256 = ABCDEF\r\n"
+            "uncensor_rva = 0x123456\r\nsvc_rva = 0x123460\r\nsig_rva = 0x123470\r\nsvc_value_off = 0x120\r\n\r\n"
+            "[forever]\r\nversion = 1.60.1.71346\r\nuncensor_rva = 0x123456\r\n";
+        FILE *sf = _wfopen(tmpIni, L"wb");
+        if (sf) { fwrite(src, 1, strlen(src), sf); fclose(sf); }
+        IniReconcileOnUpdate(tmpIni);
+        DWORD iv = 0;
+        wchar_t sv[64] = L"";
+        check(IniTryFile(tmpIni, L"settings", L"inject", TRUE, &iv) && iv == 1,
+              "reconcile keeps inject");
+        check(IniTryFile(tmpIni, L"settings", L"exit_after_game", TRUE, &iv) && iv == 1,
+              "reconcile keeps exit");
+        check(IniGetString(tmpIni, L"settings", L"inject_ver", sv, 64) &&
+              wcscmp(sv, APP_VER) == 0, "reconcile updates inject_ver");
+        check(IniGetString(tmpIni, L"settings", L"app_ver", sv, 64) &&
+              wcscmp(sv, APP_VER) == 0, "reconcile writes app_ver");
+        check(IniGetString(tmpIni, L"retail", L"version", sv, 64) &&
+              wcscmp(sv, L"12.1.7.71423") == 0 &&
+              IniTryFile(tmpIni, L"retail", L"sig_rva", FALSE, &iv) && iv == 0x123470,
+              "reconcile keeps complete section");
+        check(!IniGetString(tmpIni, L"forever", L"version", sv, 64),
+              "reconcile drops incomplete section");
+        DeleteFileW(tmpIni);
+    }
+    {
+        // 版本标记匹配时也要查缺项：缺必需键的段同样丢弃。
+        wchar_t tmpIni[512] = L"";
+        DWORD tn = GetTempPathW(512, tmpIni);
+        if (tn && tn < 500) wcscat(tmpIni, L"cnwow_selftest_reconcile2.tmp");
+        DeleteFileW(tmpIni);
+        char verA[32] = "";
+        WideCharToMultiByte(CP_UTF8, 0, APP_VER, -1, verA, sizeof(verA), NULL, NULL);
+        char src[1024];
+        _snprintf(src, sizeof(src),
+            "[settings]\r\ninject = 0\r\nexit_after_game = 0\r\napp_ver = %s\r\n\r\n"
+            "[retail]\r\nversion = 12.1.7.71423\r\nuncensor_rva = 0x123456\r\nsvc_rva = 0x123460\r\nsvc_value_off = 0x120\r\n",
+            verA);
+        FILE *sf = _wfopen(tmpIni, L"wb");
+        if (sf) { fwrite(src, 1, strlen(src), sf); fclose(sf); }
+        IniReconcileOnUpdate(tmpIni);
+        wchar_t sv[64] = L"";
+        check(!IniGetString(tmpIni, L"retail", L"version", sv, 64),
+              "reconcile drops incomplete section with current marker");
+        check(IniGetString(tmpIni, L"settings", L"app_ver", sv, 64) &&
+              wcscmp(sv, APP_VER) == 0, "reconcile keeps app_ver");
+        DeleteFileW(tmpIni);
+    }
+    {
+        // 重建段时非默认 svc_value_off 同样排在段末。
+        wchar_t tmpIni[512] = L"";
+        DWORD tn = GetTempPathW(512, tmpIni);
+        if (tn && tn < 500) wcscat(tmpIni, L"cnwow_selftest_reconcile3.tmp");
+        DeleteFileW(tmpIni);
+        const char *src =
+            "[settings]\r\ninject = 0\r\nexit_after_game = 0\r\napp_ver = old\r\n\r\n"
+            "[retail]\r\nversion = 99.0.0.0\r\nuncensor_rva = 0x123456\r\nsvc_rva = 0x123460\r\n"
+            "sig_rva = 0x123470\r\nsvc_value_off = 0x140\r\n";
+        FILE *sf = _wfopen(tmpIni, L"wb");
+        if (sf) { fwrite(src, 1, strlen(src), sf); fclose(sf); }
+        IniReconcileOnUpdate(tmpIni);
+        {
+            char rbuf[1024] = "";
+            FILE *rf = _wfopen(tmpIni, L"rb");
+            if (rf) { size_t rn = fread(rbuf, 1, sizeof(rbuf) - 1, rf); rbuf[rn] = 0; fclose(rf); }
+            const char *pv = strstr(rbuf, "violence_rva = 0x");
+            const char *po = strstr(rbuf, "svc_value_off = 0x140");
+            check(pv && po && pv < po &&
+                  strncmp(po + strlen("svc_value_off = 0x140"), "\r\n\r\n", 4) == 0,
+                  "reconcile writes svc_value_off at section end");
+        }
+        DeleteFileW(tmpIni);
+    }
+    {
+        // 版本号严格解析：超高段、尾巴、缺段都算无效。
+        int v[4] = {0};
+        check(ParseClientVersion(L"12.1.7.71423", v) &&
+              v[0] == 12 && v[1] == 1 && v[2] == 7 && v[3] == 71423,
+              "parse client version");
+        check(!ParseClientVersion(L"9999999999.0.0.0", v), "parse rejects oversized version");
+        check(!ParseClientVersion(L"12.1.7.71423x", v), "parse rejects trailing junk");
+        check(!ParseClientVersion(L"12.1.7", v), "parse rejects missing component");
+        check(ClientVersionSame(L"12.1.7.71423", L"12.1.7.071423"),
+              "client version numeric compare");
+        check(!ClientVersionSame(L"12.1.7.71423", L"12.1.8.71423"),
+              "client version mismatch");
+        check(!ClientVersionSame(L"12.1.7.71423", L"12.1.7.71423x"),
+              "client version invalid falls back");
+        int av[3] = {0};
+        check(ParseAppVersion(APP_VER, av), "parse app version");
+        check(ParseAppVersion(L"1.0.0", av) && av[0] == 1 && av[2] == 0,
+              "parse app version without v");
+        check(!ParseAppVersion(L"v9999999999.0.0", av), "parse rejects oversized app version");
+        check(!ParseAppVersion(L"v9999.0.0", av), "parse rejects 4-digit app version");
+        check(!ParseAppVersion(L"v1.37", av), "parse rejects short app version");
+        check(!ParseAppVersion(L"v1.37.0x", av), "parse rejects app version junk");
+    }
+    {
+        // 回退到更旧客户端：段版本与内置不同（更旧）也要保留。
+        wchar_t tmpIni[512] = L"";
+        DWORD tn = GetTempPathW(512, tmpIni);
+        if (tn && tn < 500) wcscat(tmpIni, L"cnwow_selftest_rollback.tmp");
+        DeleteFileW(tmpIni);
+        const char *src =
+            "[settings]\r\ninject = 0\r\nexit_after_game = 0\r\napp_ver = old\r\n\r\n"
+            "[retail]\r\nversion = 12.1.5.70000\r\nuncensor_rva = 0x123456\r\nsvc_rva = 0x123460\r\n"
+            "sig_rva = 0x123470\r\n";
+        FILE *sf = _wfopen(tmpIni, L"wb");
+        if (sf) { fwrite(src, 1, strlen(src), sf); fclose(sf); }
+        static const char fakeRes[] = "[retail]\r\nversion = 12.1.7.71423\r\n";
+        g_resIni = (const BYTE*)fakeRes;
+        g_resIniSize = (DWORD)(sizeof(fakeRes) - 1);
+        IniReconcileOnUpdate(tmpIni);
+        g_resIni = NULL;
+        g_resIniSize = 0;
+        wchar_t sv[64] = L"";
+        check(IniGetString(tmpIni, L"retail", L"version", sv, 64) &&
+              wcscmp(sv, L"12.1.5.70000") == 0,
+              "reconcile keeps older client section");
+        DeleteFileW(tmpIni);
+    }
+    {
+        // 手工改成超高/不存在的版本：段判无效，按内置重置（app_ver 匹配也查）。
+        wchar_t tmpIni[512] = L"";
+        DWORD tn = GetTempPathW(512, tmpIni);
+        if (tn && tn < 500) wcscat(tmpIni, L"cnwow_selftest_badver.tmp");
+        DeleteFileW(tmpIni);
+        char verA[32] = "";
+        WideCharToMultiByte(CP_UTF8, 0, APP_VER, -1, verA, sizeof(verA), NULL, NULL);
+        char src[1024];
+        _snprintf(src, sizeof(src),
+            "[settings]\r\ninject = 0\r\nexit_after_game = 0\r\napp_ver = %s\r\n\r\n"
+            "[retail]\r\nversion = 9999999999.0.0.0\r\nuncensor_rva = 0x123456\r\nsvc_rva = 0x123460\r\n"
+            "sig_rva = 0x123470\r\n",
+            verA);
+        FILE *sf = _wfopen(tmpIni, L"wb");
+        if (sf) { fwrite(src, 1, strlen(src), sf); fclose(sf); }
+        IniReconcileOnUpdate(tmpIni);
+        wchar_t sv[64] = L"";
+        check(!IniGetString(tmpIni, L"retail", L"version", sv, 64),
+              "reconcile drops absurd client version");
+        DeleteFileW(tmpIni);
+    }
+    {
+        // patcher 回退（app_ver 比当前新）：不能当旧 ini 重置客户端段。
+        wchar_t tmpIni[512] = L"";
+        DWORD tn = GetTempPathW(512, tmpIni);
+        if (tn && tn < 500) wcscat(tmpIni, L"cnwow_selftest_approll.tmp");
+        DeleteFileW(tmpIni);
+        const char *src =
+            "[settings]\r\ninject = 0\r\nexit_after_game = 0\r\napp_ver = v1.99.0\r\n\r\n"
+            "[retail]\r\nversion = 12.1.7.71423\r\nuncensor_rva = 0x123456\r\nsvc_rva = 0x123460\r\n"
+            "sig_rva = 0x123470\r\n";
+        FILE *sf = _wfopen(tmpIni, L"wb");
+        if (sf) { fwrite(src, 1, strlen(src), sf); fclose(sf); }
+        static const char fakeRes[] = "[retail]\r\nversion = 12.1.7.71423\r\n";
+        g_resIni = (const BYTE*)fakeRes;
+        g_resIniSize = (DWORD)(sizeof(fakeRes) - 1);
+        IniReconcileOnUpdate(tmpIni);
+        g_resIni = NULL;
+        g_resIniSize = 0;
+        wchar_t sv[64] = L"";
+        check(IniGetString(tmpIni, L"retail", L"version", sv, 64) &&
+              wcscmp(sv, L"12.1.7.71423") == 0,
+              "reconcile keeps section on app rollback");
+        check(IniGetString(tmpIni, L"settings", L"app_ver", sv, 64) &&
+              wcscmp(sv, APP_VER) == 0,
+              "reconcile normalizes app_ver on rollback");
+        DeleteFileW(tmpIni);
+    }
+    {
+        // 正常升级（app_ver 比当前旧）：与内置相同的客户端段按内置重置。
+        wchar_t tmpIni[512] = L"";
+        DWORD tn = GetTempPathW(512, tmpIni);
+        if (tn && tn < 500) wcscat(tmpIni, L"cnwow_selftest_appupd.tmp");
+        DeleteFileW(tmpIni);
+        const char *src =
+            "[settings]\r\ninject = 0\r\nexit_after_game = 0\r\napp_ver = v1.0.0\r\n\r\n"
+            "[retail]\r\nversion = 12.1.7.71423\r\nuncensor_rva = 0x123456\r\nsvc_rva = 0x123460\r\n"
+            "sig_rva = 0x123470\r\n";
+        FILE *sf = _wfopen(tmpIni, L"wb");
+        if (sf) { fwrite(src, 1, strlen(src), sf); fclose(sf); }
+        static const char fakeRes[] = "[retail]\r\nversion = 12.1.7.71423\r\n";
+        g_resIni = (const BYTE*)fakeRes;
+        g_resIniSize = (DWORD)(sizeof(fakeRes) - 1);
+        IniReconcileOnUpdate(tmpIni);
+        g_resIni = NULL;
+        g_resIniSize = 0;
+        wchar_t sv[64] = L"";
+        check(!IniGetString(tmpIni, L"retail", L"version", sv, 64),
+              "reconcile resets section on app update");
+        DeleteFileW(tmpIni);
+    }
+    {
+        // inject_ver 乱填：不信任 inject，重置为 0 并清掉该键。
+        wchar_t tmpIni[512] = L"";
+        DWORD tn = GetTempPathW(512, tmpIni);
+        if (tn && tn < 500) wcscat(tmpIni, L"cnwow_selftest_badinjver.tmp");
+        DeleteFileW(tmpIni);
+        char verA[32] = "";
+        WideCharToMultiByte(CP_UTF8, 0, APP_VER, -1, verA, sizeof(verA), NULL, NULL);
+        char src[1024];
+        _snprintf(src, sizeof(src),
+            "[settings]\r\ninject = 1\r\ninject_ver = v9999999999.0.0\r\nexit_after_game = 0\r\napp_ver = %s\r\n\r\n"
+            "[retail]\r\nversion = 12.1.7.71423\r\nuncensor_rva = 0x123456\r\nsvc_rva = 0x123460\r\n"
+            "sig_rva = 0x123470\r\n",
+            verA);
+        FILE *sf = _wfopen(tmpIni, L"wb");
+        if (sf) { fwrite(src, 1, strlen(src), sf); fclose(sf); }
+        IniReconcileOnUpdate(tmpIni);
+        DWORD iv = 1;
+        wchar_t sv[64] = L"";
+        check(IniTryFile(tmpIni, L"settings", L"inject", TRUE, &iv) && iv == 0,
+              "reconcile zeroes inject on bad inject_ver");
+        check(!IniGetString(tmpIni, L"settings", L"inject_ver", sv, 64),
+              "reconcile drops bad inject_ver");
+        DeleteFileW(tmpIni);
+    }
+    {
+        // reconcile 重建非正式服段时也不写 locale_db_rva。
+        wchar_t tmpIni[512] = L"";
+        DWORD tn = GetTempPathW(512, tmpIni);
+        if (tn && tn < 500) wcscat(tmpIni, L"cnwow_selftest_reclocale.tmp");
+        DeleteFileW(tmpIni);
+        const char *src =
+            "[settings]\r\ninject = 0\r\nexit_after_game = 0\r\napp_ver = old\r\n\r\n"
+            "[forever]\r\nversion = 1.60.1.71346\r\nuncensor_rva = 0x123456\r\nsvc_rva = 0x123460\r\n"
+            "sig_rva = 0x123470\r\nlocale_db_rva = 0x63BE818\r\n";
+        FILE *sf = _wfopen(tmpIni, L"wb");
+        if (sf) { fwrite(src, 1, strlen(src), sf); fclose(sf); }
+        IniReconcileOnUpdate(tmpIni);
+        wchar_t lv[64] = L"";
+        check(IniGetString(tmpIni, L"forever", L"version", lv, 64) &&
+              !IniGetString(tmpIni, L"forever", L"locale_db_rva", lv, 64),
+              "reconcile drops non-retail locale_db_rva");
+        DeleteFileW(tmpIni);
+    }
+    {
+        // 旧缓存里非正式服段残留的 locale_db_rva：版本标记匹配时也清掉，段保留。
+        wchar_t tmpIni[512] = L"";
+        DWORD tn = GetTempPathW(512, tmpIni);
+        if (tn && tn < 500) wcscat(tmpIni, L"cnwow_selftest_reclocale2.tmp");
+        DeleteFileW(tmpIni);
+        char verA[32] = "";
+        WideCharToMultiByte(CP_UTF8, 0, APP_VER, -1, verA, sizeof(verA), NULL, NULL);
+        char src[1024];
+        _snprintf(src, sizeof(src),
+            "[settings]\r\ninject = 0\r\nexit_after_game = 0\r\napp_ver = %s\r\n\r\n"
+            "[forever]\r\nversion = 1.60.1.71346\r\nuncensor_rva = 0x123456\r\nsvc_rva = 0x123460\r\n"
+            "sig_rva = 0x123470\r\nlocale_db_rva = 0x63BE818\r\n",
+            verA);
+        FILE *sf = _wfopen(tmpIni, L"wb");
+        if (sf) { fwrite(src, 1, strlen(src), sf); fclose(sf); }
+        IniReconcileOnUpdate(tmpIni);
+        wchar_t lv[64] = L"";
+        check(IniGetString(tmpIni, L"forever", L"version", lv, 64) &&
+              !IniGetString(tmpIni, L"forever", L"locale_db_rva", lv, 64),
+              "reconcile cleans stale non-retail locale key");
         DeleteFileW(tmpIni);
     }
     {
@@ -119,8 +433,10 @@ int main(void) {
         DeleteFileW(tmpIni);
     }
 
-    ClientOffsets off = { 1, 2, 0, 3, 4 };
+    ClientOffsets off = { .uncensor_rva = 1, .svc_rva = 2, .sig_rva = 3, .svc_value_off = 4 };
     check(OffReady(&off) == TRUE, "OffReady ignores diagnostic region");
+    ClientOffsets off2 = { .uncensor_rva = 1, .svc_rva = 2, .sig_rva = 3 };
+    check(OffReady(&off2) == TRUE, "OffReady defaults svc_value_off");
     // 固定读 exe 同目录 ini，避免本机 AppData 缓存影响结果。
     g_iniResolved = TRUE;
     g_iniUserPath[0] = 0;

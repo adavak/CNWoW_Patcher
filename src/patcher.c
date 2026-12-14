@@ -51,7 +51,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.36.5"
+#define APP_VER  L"v1.37.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
@@ -229,7 +229,7 @@ static BOOL ProcExistedBeforeApp(ULONGLONG procStartFt) {
 // 服务对象里 overrideArchive 数值三元组的默认偏移（12.x 布局）。
 #define DEFAULT_SVC_VALUE_OFF 0x120
 static ULONGLONG LocaleScanWindowMs(void);
-static struct { DWORD pid; ULONGLONG startTime; int target; BOOL parsedDone; BOOL t2Scan; } g_targets[MAX_PROC];
+static struct { DWORD pid; ULONGLONG startTime; int target; BOOL parsedDone; BOOL t2Scan; BOOL anchorRun; volatile LONG cancel; } g_targets[MAX_PROC];
 static int g_targetCount = 0;
 static DWORD g_done[MAX_PROC];
 typedef struct {
@@ -245,6 +245,7 @@ typedef struct {
     int antiState;  // 0 处理中，1 适用，2 非国服，3 跳过/失败
     int antiCode;   // antiState=2/3 时的原因：2 已抓取，3 非国服，4 未适配，5 窗口已过，6 抓取失败，7 无法访问
     BOOL probeDone; // 窗口外的只读状态探测已执行（避免每秒重复起线程）
+    BOOL svcBirthBad; // 该进程的 StartupService 对象第一次可读时已非 0（没抢到出生窗口）
 } PinRec;
 static PinRec g_pinPids[MAX_PROC];
 static int g_pinN = 0;
@@ -501,6 +502,23 @@ static void VerifySetViolence(DWORD pid, int state) {
         break;
     }
     LeaveCriticalSection(&g_pinCS);
+}
+// 按进程记录“StartupService 对象出生时已非 0”，避免一个进程的晚读误伤其它进程。
+static void PinSetSvcBirthBad(DWORD pid) {
+    EnterCriticalSection(&g_pinCS);
+    for (int i = 0; i < g_pinN; i++) {
+        if (g_pinPids[i].pid == pid) { g_pinPids[i].svcBirthBad = TRUE; break; }
+    }
+    LeaveCriticalSection(&g_pinCS);
+}
+static BOOL PinGetSvcBirthBad(DWORD pid) {
+    BOOL bad = FALSE;
+    EnterCriticalSection(&g_pinCS);
+    for (int i = 0; i < g_pinN; i++) {
+        if (g_pinPids[i].pid == pid) { bad = g_pinPids[i].svcBirthBad; break; }
+    }
+    LeaveCriticalSection(&g_pinCS);
+    return bad;
 }
 // 写 4 字节 Locale 值并打日志；写后回读一致返回 2，回读不一致返回 1，
 // 写入但回读不可读返回 3，写入失败返回 0。
@@ -821,7 +839,8 @@ static int WritableRegion(const MEMORY_BASIC_INFORMATION *m) {
 
 typedef struct { HANDLE h; unsigned char *base; SIZE_T size; SIZE_T scan; int target; int result;
                  int parsedWritten; int parsedVerified; int parsedWriteFailed; int parsedUnread;
-                 int byteMode; BOOL verifyOnly; ULONGLONG endTick; SIZE_T t2rec[4]; int t2n; } ScanJob;
+                 int byteMode; BOOL verifyOnly; ULONGLONG endTick; SIZE_T t2rec[4]; int t2n;
+                 volatile LONG *cancel; } ScanJob;
 static DWORD WINAPI ScanWorker(LPVOID p) {
     ScanJob *job = (ScanJob*)p;
     job->result = 0;
@@ -837,6 +856,7 @@ static DWORD WINAPI ScanWorker(LPVOID p) {
     // 尾部重叠用来抓住跨 4MB 边界的签名。
     for (SIZE_T off = 0; off < job->scan; off += 4*1024*1024) {
         if (job->endTick && GetTickCount64() >= job->endTick) break;  // 进程已过 2 分钟硬上限
+        if (job->cancel && *job->cancel) break;  // 锚点路径已命中，停止全堆扫描
         SIZE_T chunk = min(4*1024*1024, job->scan - off);
         SIZE_T want = min(chunk + 0x220, job->size - off);
         SIZE_T read = 0;
@@ -880,7 +900,7 @@ static int RunScanJobs(ScanJob *jobs, const int *idx, int count) {
 }
 static int PatchPid(DWORD pid, int target, int *outParsedWritten, int *outParsedVerified,
                     int *outParsedWriteFailed, int *outParsedUnread, SIZE_T *outT2, int *outT2N,
-                    int byteMode, BOOL verifyOnly, ULONGLONG endTick) {
+                    int byteMode, BOOL verifyOnly, ULONGLONG endTick, volatile LONG *cancel) {
     *outParsedWritten = 0;
     *outParsedVerified = 0;
     *outParsedWriteFailed = 0;
@@ -937,6 +957,7 @@ static int PatchPid(DWORD pid, int target, int *outParsedWritten, int *outParsed
             jobs[nj].byteMode = byteMode;
             jobs[nj].verifyOnly = verifyOnly;
             jobs[nj].endTick = endTick;
+            jobs[nj].cancel = cancel;
             if (mbi.Type == MEM_PRIVATE) idxP[nP++] = nj;
             else idxM[nM++] = nj;
             nj++;
@@ -1055,22 +1076,93 @@ static DWORD WINAPI T2ScanThread(LPVOID p) {
 
 // 全量扫描实测可达 25 秒（跨进程读内存受换页限制），放在后台线程跑，避免
 // 堵住状态轮询。同一时间只允许一个全量扫描。
-typedef struct { DWORD pid; int target; BOOL verifyOnly; ULONGLONG endTick; } FullScanJob;
+typedef struct { DWORD pid; int target; ClientKind kind; BOOL verifyOnly; ULONGLONG endTick; ULONGLONG startFt; } FullScanJob;
 static volatile LONG g_fullScanBusy = 0;
 static int g_scanTurn = 0;
+static BOOL AnchorLocaleReady(void);
+static BOOL AnchorLocaleCalibrate(DWORD pid, ULONGLONG startFt, int target);
+static BOOL AnchorLocaleProbe(DWORD pid, int target, int *outWritten, int *outVerified,
+                              int *outFailed, int *outUnread, int *outReads);
+typedef struct { DWORD pid; int target; ULONGLONG startFt; ULONGLONG endTick; } AnchorProbeArg;
+static DWORD WINAPI AnchorProbeThread(LPVOID p);
 static DWORD WINAPI FullScanThread(LPVOID p) {
     FullScanJob *j = (FullScanJob*)p;
     int parsedWritten = 0, parsedVerified = 0, parsedWriteFailed = 0, parsedUnread = 0;
     SIZE_T t2[4]; int t2n = 0;
     ULONGLONG t0 = GetTickCount64();
-    int c = PatchPid(j->pid, j->target, &parsedWritten, &parsedVerified, &parsedWriteFailed,
-                     &parsedUnread, t2, &t2n, 0, j->verifyOnly, j->endTick);
-    // 两字节前缀一个候选都没有：可能是客户端格式变了，用单字节预筛重扫一次。
-    if (parsedWritten == 0 && parsedVerified == 0 && parsedWriteFailed == 0 &&
-        parsedUnread == 0 && t2n == 0) {
-        PinLog("scan pair miss pid=%lu, byte fallback", (unsigned long)j->pid);
+    int c = 0;
+    volatile LONG *cancel = NULL;
+    BOOL anchorProbeHit = FALSE;
+    // 载入界面：锚点线程与全堆扫描并行跑，谁先命中谁负责；锚点命中会取消扫描。
+    if (j->kind == CK_RETAIL) {
+        if (j->verifyOnly) {
+            if (!AnchorLocaleReady()) AnchorLocaleCalibrate(j->pid, j->startFt, j->target);
+            if (AnchorLocaleReady()) {
+                int w = 0, v = 0, f = 0, u = 0, rd = 0;
+                if (AnchorLocaleProbe(j->pid, j->target, &w, &v, &f, &u, &rd)) {
+                    parsedWritten = w; parsedVerified = v; parsedWriteFailed = f; parsedUnread = u;
+                    c = w;
+                    anchorProbeHit = TRUE;
+                    PinLog("locale anchor pid=%lu reads=%d written=%d verified=%d unread=%d failed=%d (probe)",
+                           (unsigned long)j->pid, rd, w, v, f, u);
+                }
+            }
+        } else {
+            BOOL startProbe = FALSE;
+            EnterCriticalSection(&g_patchCS);
+            for (int i = 0; i < g_targetCount; i++) {
+                if (g_targets[i].pid == j->pid && g_targets[i].target == j->target &&
+                    g_targets[i].startTime == j->startFt) {
+                    g_targets[i].cancel = 0;
+                    cancel = &g_targets[i].cancel;
+                    if (!g_targets[i].anchorRun) {
+                        g_targets[i].anchorRun = TRUE;
+                        startProbe = TRUE;
+                    }
+                    break;
+                }
+            }
+            LeaveCriticalSection(&g_patchCS);
+            if (startProbe) {
+                AnchorProbeArg *ap = (AnchorProbeArg*)malloc(sizeof(AnchorProbeArg));
+                if (ap) {
+                    ap->pid = j->pid; ap->target = j->target; ap->startFt = j->startFt; ap->endTick = j->endTick;
+                    HANDLE t = CreateThread(NULL, 0, AnchorProbeThread, ap, 0, NULL);
+                    if (t) CloseHandle(t);
+                    else {
+                        free(ap);
+                        EnterCriticalSection(&g_patchCS);
+                        for (int i = 0; i < g_targetCount; i++)
+                            if (g_targets[i].pid == j->pid && g_targets[i].target == j->target &&
+                                g_targets[i].startTime == j->startFt) { g_targets[i].anchorRun = FALSE; break; }
+                        LeaveCriticalSection(&g_patchCS);
+                    }
+                } else {
+                    EnterCriticalSection(&g_patchCS);
+                    for (int i = 0; i < g_targetCount; i++)
+                        if (g_targets[i].pid == j->pid && g_targets[i].target == j->target &&
+                            g_targets[i].startTime == j->startFt) { g_targets[i].anchorRun = FALSE; break; }
+                    LeaveCriticalSection(&g_patchCS);
+                }
+            }
+        }
+    }
+    if (!anchorProbeHit) {
         c = PatchPid(j->pid, j->target, &parsedWritten, &parsedVerified, &parsedWriteFailed,
-                     &parsedUnread, t2, &t2n, 1, j->verifyOnly, j->endTick);
+                     &parsedUnread, t2, &t2n, 0, j->verifyOnly, j->endTick, cancel);
+        if (cancel && *cancel) {
+            PinLog("scan canceled pid=%lu (anchor)", (unsigned long)j->pid);
+            InterlockedExchange(&g_fullScanBusy, 0);
+            free(j);
+            return 0;
+        }
+        // 两字节前缀一个候选都没有：可能是客户端格式变了，用单字节预筛重扫一次。
+        if (parsedWritten == 0 && parsedVerified == 0 && parsedWriteFailed == 0 &&
+            parsedUnread == 0 && t2n == 0) {
+            PinLog("scan pair miss pid=%lu, byte fallback", (unsigned long)j->pid);
+            c = PatchPid(j->pid, j->target, &parsedWritten, &parsedVerified, &parsedWriteFailed,
+                         &parsedUnread, t2, &t2n, 1, j->verifyOnly, j->endTick, cancel);
+        }
     }
     ULONGLONG dur = GetTickCount64() - t0;
     if (dur >= 500)
@@ -1129,7 +1221,7 @@ static DWORD WINAPI FullScanThread(LPVOID p) {
 // 版本相关偏移。运行时默认值来自 exe 内置的 "CN-WoW Patcher.ini"（发版时编译进来），
 // 自动扫描结果写到 %LOCALAPPDATA%\CN-WoW Patcher\CN-WoW Patcher.ini；
 // exe 同目录同名 ini 作为手动覆盖，比缓存新时才生效。
-typedef struct { DWORD uncensor_rva, svc_rva, region_rva, sig_rva, svc_value_off, violence_rva; } ClientOffsets;
+typedef struct { DWORD uncensor_rva, sig_rva, region_rva, svc_rva, svc_value_off, locale_db_rva, violence_rva; } ClientOffsets;
 static ClientOffsets g_offRetail  = { 0, 0, 0, 0, 0 };
 static ClientOffsets g_offForever = { 0, 0, 0, 0, 0 };
 // 其他国服客户端同样是空配置，扫描后写入缓存；全 0 表示未适配（跳过）
@@ -1138,8 +1230,8 @@ static ClientOffsets g_offAnniversary  = { 0, 0, 0, 0, 0 };  // _anniversary_  �
 static ClientOffsets g_offClassicTitan = { 0, 0, 0, 0, 0 };  // _classic_titan_ 时光服
 static ClientOffsets g_offClassic      = { 0, 0, 0, 0, 0 };  // _classic_      熊猫人怀旧
 static BOOL OffReady(const ClientOffsets *o) {
-    // region_rva 只用于日志探测，不参与写入；缺它不应阻止已有偏移生效。
-    return o && o->uncensor_rva && o->svc_rva && o->sig_rva && o->svc_value_off;
+    // region_rva 只用于日志探测，不参与写入；svc_value_off 默认 0x120，缺失不阻止生效。
+    return o && o->uncensor_rva && o->svc_rva && o->sig_rva;
 }
 static const ClientOffsets *OffForKind(ClientKind k) {
     switch (k) {
@@ -1328,7 +1420,7 @@ static void PinLogW(const wchar_t *fmt, ...) {
     LeaveCriticalSection(&g_pinFileCS);
 }
 
-// ---- 偏移配置 ----
+// ---- ini 配置（[settings] 共用设置 + 各客户端偏移） ----
 // 三层来源：exe 同目录 CN-WoW Patcher.ini（手动覆盖，需比缓存新）>
 // %LOCALAPPDATA%\CN-WoW Patcher\CN-WoW Patcher.ini（自动扫描写回）>
 // exe 内置 RCDATA 默认值（发版时由仓库同名 ini 编译进来）。
@@ -1359,10 +1451,8 @@ static ULONGLONG g_exitAt = 0;                   // 自动退出时间点；0 = 
 static ULONGLONG LocaleScanWindowMs(void) {
     return g_injectAllowed ? SLOW_LOCALE_SCAN_MS : PATCH_ACTIVE_MS;
 }
-static volatile LONG g_svcBirthBad = 0;
 static volatile LONG g_injectHintShown = 0;
-static volatile LONG g_autoInjectPending = 0;
-static volatile LONG g_gameSeenAfterHint = 0;
+static volatile LONG g_injectRecommended = 0;  // 检测到真实失败：菜单里提示“建议开启”
 static BOOL g_iniResolved = FALSE;
 static BOOL g_iniActiveIsCache = FALSE;
 
@@ -1539,75 +1629,82 @@ static void ResolveIniSources(void) {
     PinLogW(L"ini source=%ls", src);
 }
 
+static BOOL ParseAppVersion(const wchar_t *s, int out[3]);
+static int CmpAppVersion(const int a[3], const int b[3]);
+
 static void ApplyIniOffsetsRes(void) {
     for (int i = 0; i < INI_SECTION_COUNT; i++) {
         ClientOffsets *o = g_iniSections[i].off;
         DWORD v;
         if (IniTryRes(g_iniSections[i].sec, L"uncensor_rva", FALSE, &v)) o->uncensor_rva = v;
-        if (IniTryRes(g_iniSections[i].sec, L"svc_rva", FALSE, &v)) o->svc_rva = v;
-        if (IniTryRes(g_iniSections[i].sec, L"region_rva", FALSE, &v)) o->region_rva = v;
         if (IniTryRes(g_iniSections[i].sec, L"sig_rva", FALSE, &v)) o->sig_rva = v;
+        if (IniTryRes(g_iniSections[i].sec, L"region_rva", FALSE, &v)) o->region_rva = v;
+        if (IniTryRes(g_iniSections[i].sec, L"svc_rva", FALSE, &v)) o->svc_rva = v;
         if (IniTryRes(g_iniSections[i].sec, L"svc_value_off", TRUE, &v)) o->svc_value_off = v;
+        if (IniTryRes(g_iniSections[i].sec, L"locale_db_rva", FALSE, &v)) o->locale_db_rva = v;
         if (IniTryRes(g_iniSections[i].sec, L"violence_rva", FALSE, &v)) o->violence_rva = v;
-        if (IniTryRes(g_iniSections[i].sec, L"inject", TRUE, &v) && v) g_injectAllowed = TRUE;
     }
+    // 共用设置统一在 [settings]；inject 只信任与当前 patcher 版本匹配的记录。
+    DWORD v = 0;
+    wchar_t iv[64] = L"";
+    int curApp[3] = {0}, recInj[3] = {0};
+    if (IniGetString(NULL, L"settings", L"inject_ver", iv, 64) &&
+        ParseAppVersion(iv, recInj) && ParseAppVersion(APP_VER, curApp) &&
+        CmpAppVersion(recInj, curApp) == 0 &&
+        IniTryRes(L"settings", L"inject", TRUE, &v)) {
+        g_injectAllowed = v ? TRUE : FALSE;
+        g_injectManualOff = v ? FALSE : TRUE;
+    }
+    if (IniTryRes(L"settings", L"exit_after_game", TRUE, &v))
+        g_exitAfterGame = v ? TRUE : FALSE;
 }
 static void ApplyIniOffsetsFile(const wchar_t *ini) {
     for (int i = 0; i < INI_SECTION_COUNT; i++) {
         ClientOffsets *o = g_iniSections[i].off;
         DWORD v;
         if (IniTryFile(ini, g_iniSections[i].sec, L"uncensor_rva", FALSE, &v)) o->uncensor_rva = v;
-        if (IniTryFile(ini, g_iniSections[i].sec, L"svc_rva", FALSE, &v)) o->svc_rva = v;
-        if (IniTryFile(ini, g_iniSections[i].sec, L"region_rva", FALSE, &v)) o->region_rva = v;
         if (IniTryFile(ini, g_iniSections[i].sec, L"sig_rva", FALSE, &v)) o->sig_rva = v;
+        if (IniTryFile(ini, g_iniSections[i].sec, L"region_rva", FALSE, &v)) o->region_rva = v;
+        if (IniTryFile(ini, g_iniSections[i].sec, L"svc_rva", FALSE, &v)) o->svc_rva = v;
         if (IniTryFile(ini, g_iniSections[i].sec, L"svc_value_off", TRUE, &v)) o->svc_value_off = v;
+        if (IniTryFile(ini, g_iniSections[i].sec, L"locale_db_rva", FALSE, &v)) o->locale_db_rva = v;
         if (IniTryFile(ini, g_iniSections[i].sec, L"violence_rva", FALSE, &v)) o->violence_rva = v;
-        // inject 只信任与当前 patcher 版本匹配的记录，避免旧缓存里的默认值
-        // 压过新版本的内置默认（手动开/关都会写 inject_ver）。
-        wchar_t iv[64] = L"";
-        if (IniGetString(ini, g_iniSections[i].sec, L"inject_ver", iv, 64) &&
-            wcscmp(iv, APP_VER) == 0 &&
-            IniTryFile(ini, g_iniSections[i].sec, L"inject", TRUE, &v)) {
-            g_injectAllowed = v ? TRUE : FALSE;
-            g_injectManualOff = v ? FALSE : TRUE;
-        }
     }
+    // 共用设置只读 [settings]；不再兼容旧版散落在各客户端段的写法。
+    DWORD v = 0;
+    wchar_t iv[64] = L"";
+    int curApp[3] = {0}, recInj[3] = {0};
+    if (IniGetString(ini, L"settings", L"inject_ver", iv, 64) &&
+        ParseAppVersion(iv, recInj) && ParseAppVersion(APP_VER, curApp) &&
+        CmpAppVersion(recInj, curApp) == 0 &&
+        IniTryFile(ini, L"settings", L"inject", TRUE, &v)) {
+        g_injectAllowed = v ? TRUE : FALSE;
+        g_injectManualOff = v ? FALSE : TRUE;
+    }
+    if (IniTryFile(ini, L"settings", L"exit_after_game", TRUE, &v))
+        g_exitAfterGame = v ? TRUE : FALSE;
 }
 
+static void IniReconcileOnUpdate(const wchar_t *path);
+static BOOL IniWriteSettingsEx(const wchar_t *path, BOOL injectOn, BOOL exitOn, BOOL writeVer);
 static void LoadOffsets(void) {
     ResolveIniSources();
+    // exe 更新后：保留 [settings]，客户端段按内置重置；与内置版本不同的段保留。
+    if (g_iniActivePath[0]) IniReconcileOnUpdate(g_iniActivePath);
     // 先铺内置默认，再用实际 ini 覆盖（只覆盖出现的键）。
     ApplyIniOffsetsRes();
     if (g_iniActivePath[0]) ApplyIniOffsetsFile(g_iniActivePath);
-    PinLog("ini loaded retail(u=0x%lX svc=0x%lX region=0x%lX sig=0x%lX) forever(u=0x%lX svc=0x%lX region=0x%lX sig=0x%lX)",
+    PinLog("ini loaded retail(u=0x%lX svc=0x%lX region=0x%lX sig=0x%lX loc=0x%lX viol=0x%lX) forever(u=0x%lX svc=0x%lX region=0x%lX sig=0x%lX viol=0x%lX)",
            (unsigned long)g_offRetail.uncensor_rva, (unsigned long)g_offRetail.svc_rva,
            (unsigned long)g_offRetail.region_rva, (unsigned long)g_offRetail.sig_rva,
+           (unsigned long)g_offRetail.locale_db_rva, (unsigned long)g_offRetail.violence_rva,
            (unsigned long)g_offForever.uncensor_rva, (unsigned long)g_offForever.svc_rva,
-           (unsigned long)g_offForever.region_rva, (unsigned long)g_offForever.sig_rva);
+           (unsigned long)g_offForever.region_rva, (unsigned long)g_offForever.sig_rva,
+           (unsigned long)g_offForever.violence_rva);
     PinLog("ini clients classic_era=%d anniversary=%d classic_titan=%d classic=%d (1=已配置)",
            OffReady(&g_offClassicEra), OffReady(&g_offAnniversary),
            OffReady(&g_offClassicTitan), OffReady(&g_offClassic));
-    // 注入开关绑定开启时的 patcher 版本；patcher 更新后默认归 0。
-    if (g_injectAllowed) {
-        BOOL pvOk = FALSE;
-        if (g_iniActivePath[0]) {
-            for (int i = 0; i < INI_SECTION_COUNT; i++) {
-                wchar_t iv[64] = L"";
-                if (IniGetString(g_iniActivePath, g_iniSections[i].sec, L"inject_ver", iv, 64) &&
-                    wcscmp(iv, APP_VER) == 0) { pvOk = TRUE; break; }
-            }
-        }
-        if (!pvOk) {
-            g_injectAllowed = FALSE;
-            PinLog("inject reset patcher version");
-        }
-    }
-    if (g_iniActivePath[0]) {
-        DWORD ev;
-        for (int i = 0; i < INI_SECTION_COUNT; i++)
-            if (IniTryFile(g_iniActivePath, g_iniSections[i].sec, L"exit_after_game", TRUE, &ev))
-                g_exitAfterGame = ev ? TRUE : FALSE;
-    }
+    // [settings] 里的 inject 只在与当前 patcher 版本匹配时生效（ApplyIniOffsets* 已过滤）。
 }
 
 // ---- 首次运行自动扫描偏移 ----
@@ -1713,15 +1810,30 @@ static DWORD FindViolenceRva(const BYTE *tx, DWORD size) {
 
 // 扫描并校验 violenceLevel 运行时全局：读 .text、跑特征、确认目标可写且当前值 ≤2。
 // 成功返回 TRUE，*out 为全局 RVA。正式服/无限服/经典系所有客户端共用。
+// .text 有几十 MB，按 1MB 分块流式扫描（尾部留 32 字节重叠），避免每次启动
+// 都 malloc 整个代码段（实测 12.1.7.71423 的 .text 约 72MB）。
 static BOOL TryScanViolenceRva(HANDLE h, BYTE *base, DWORD *out) {
     PeSection text;
     if (!GetPeSection(h, base, ".text", &text)) return FALSE;
-    BYTE *tx = ReadSection(h, base, &text);
-    if (!tx) return FALSE;
-    DWORD off = FindViolenceRva(tx, text.size);
-    free(tx);
-    if (!off) return FALSE;
-    DWORD rva = text.va + off;
+    const DWORD CH = 1024 * 1024, OV = 32;
+    BYTE *buf = (BYTE*)malloc(CH + OV);
+    if (!buf) return FALSE;
+    DWORD found = 0;
+    for (DWORD pos = 0; pos < text.size; ) {
+        DWORD chunk = text.size - pos;
+        if (chunk > CH) chunk = CH;
+        DWORD want = chunk + OV;
+        if (pos + want > text.size) want = text.size - pos;
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(h, base + text.va + pos, buf, want, &got) || got < 26) break;
+        DWORD off = FindViolenceRva(buf, (DWORD)got);
+        if (off) { found = pos + off; break; }
+        if (got < want) break;
+        pos += chunk;
+    }
+    free(buf);
+    if (!found) return FALSE;
+    DWORD rva = text.va + found;
     if (RvaWritable(h, base, rva, (DWORD)sizeof(DWORD)) == 0) return FALSE;
     DWORD cur = 0;
     if (ReadProcessMemory(h, base + rva, &cur, 4, NULL) && cur > 2) return FALSE;
@@ -1972,8 +2084,43 @@ static BOOL BuildTokenIs(const char *tok, const char *want) {
 }
 static void GetExeVersion(const wchar_t *path, wchar_t *out, DWORD cap) {
     out[0] = 0;
-    // 优先读安装根的 .build.info：Version!STRING:0 字段就是 12.1.7.71319。
-    // 一个安装可能有多行产品，按客户端类型（Product 列）选对应行，不能只取第一行。
+    // 优先读 Wow.exe 自身的文件版本：偏移只跟 exe 二进制走，.build.info 的
+    // Version 只是安装构建信息，回退/自定义 exe 时可能对不上。
+    {
+        DWORD dummy = 0;
+        DWORD sz = GetFileVersionInfoSizeW(path, &dummy);
+        if (sz) {
+            BYTE *buf = (BYTE*)malloc(sz);
+            if (buf) {
+                if (GetFileVersionInfoW(path, 0, sz, buf)) {
+                    struct { WORD lang, cp; } *tr = NULL;
+                    UINT len = 0;
+                    if (VerQueryValueW(buf, L"\\VarFileInfo\\Translation", (LPVOID*)&tr, &len) && tr && len >= 4) {
+                        wchar_t sub[64];
+                        swprintf(sub, 64, L"\\StringFileInfo\\%04x%04x\\FileVersion", tr[0].lang, tr[0].cp);
+                        wchar_t *val = NULL;
+                        UINT vlen = 0;
+                        if (VerQueryValueW(buf, sub, (LPVOID*)&val, &vlen) && val && vlen) {
+                            wcsncpy(out, val, cap - 1);
+                            out[cap - 1] = 0;
+                        }
+                    }
+                    if (!out[0]) {
+                        VS_FIXEDFILEINFO *fi = NULL;
+                        if (VerQueryValueW(buf, L"\\", (LPVOID*)&fi, &len) && fi) {
+                            swprintf(out, cap, L"%u.%u.%u.%u",
+                                     (unsigned)HIWORD(fi->dwFileVersionMS), (unsigned)LOWORD(fi->dwFileVersionMS),
+                                     (unsigned)HIWORD(fi->dwFileVersionLS), (unsigned)LOWORD(fi->dwFileVersionLS));
+                        }
+                    }
+                }
+                free(buf);
+            }
+        }
+    }
+    if (out[0]) return;
+    // 回退：安装根的 .build.info，Version!STRING:0 字段（一个安装可能有多行产品，
+    // 按客户端类型 Product 列选对应行，不能只取第一行）。
     {
         wchar_t root[1200];
         wcsncpy(root, path, 1199);
@@ -2031,35 +2178,6 @@ static void GetExeVersion(const wchar_t *path, wchar_t *out, DWORD cap) {
             }
         }
     }
-    if (out[0]) return;
-    DWORD dummy = 0;
-    DWORD sz = GetFileVersionInfoSizeW(path, &dummy);
-    if (!sz) return;
-    BYTE *buf = (BYTE*)malloc(sz);
-    if (!buf) return;
-    if (GetFileVersionInfoW(path, 0, sz, buf)) {
-        struct { WORD lang, cp; } *tr = NULL;
-        UINT len = 0;
-        if (VerQueryValueW(buf, L"\\VarFileInfo\\Translation", (LPVOID*)&tr, &len) && tr && len >= 4) {
-            wchar_t sub[64];
-            swprintf(sub, 64, L"\\StringFileInfo\\%04x%04x\\FileVersion", tr[0].lang, tr[0].cp);
-            wchar_t *val = NULL;
-            UINT vlen = 0;
-            if (VerQueryValueW(buf, sub, (LPVOID*)&val, &vlen) && val && vlen) {
-                wcsncpy(out, val, cap - 1);
-                out[cap - 1] = 0;
-            }
-        }
-        if (!out[0]) {
-            VS_FIXEDFILEINFO *fi = NULL;
-            if (VerQueryValueW(buf, L"\\", (LPVOID*)&fi, &len) && fi) {
-                swprintf(out, cap, L"%u.%u.%u.%u",
-                         (unsigned)HIWORD(fi->dwFileVersionMS), (unsigned)LOWORD(fi->dwFileVersionMS),
-                         (unsigned)HIWORD(fi->dwFileVersionLS), (unsigned)LOWORD(fi->dwFileVersionLS));
-            }
-        }
-    }
-    free(buf);
 }
 
 static void GetExeSha256(const wchar_t *path, wchar_t *out, DWORD cap) {
@@ -2114,15 +2232,23 @@ static BOOL SaveOffsetsTo(const wchar_t *ini, const wchar_t *sec, const ClientMe
                    g_expanPairs[0][0], g_expanPairs[0][1],
                    g_expanPairs[1][0], g_expanPairs[1][1]);
 
+    // 载入界面锚点只用于正式服；其它客户端不写这个键，避免误解为可用。
+    wchar_t locLine[64] = L"";
+    if (wcscmp(sec, L"retail") == 0)
+        _snwprintf(locLine, 64, L"locale_db_rva = 0x%lX\r\n", (unsigned long)o->locale_db_rva);
+
+    wchar_t voffLine[64] = L"";
+    if (o->svc_value_off && o->svc_value_off != DEFAULT_SVC_VALUE_OFF)
+        _snwprintf(voffLine, 64, L"svc_value_off = 0x%lX\r\n", (unsigned long)o->svc_value_off);
     wchar_t blockW[2048];
     _snwprintf(blockW, 2048,
         L"[%ls]\r\n; %ls %ls (%ls)\r\nversion = %ls\r\nsha256  = %ls\r\n%ls"
-        L"uncensor_rva = 0x%lX\r\nsvc_rva      = 0x%lX\r\nregion_rva   = 0x%lX\r\nsig_rva      = 0x%lX\r\nviolence_rva = 0x%lX\r\nsvc_value_off = 0x%lX\r\ninject = %d\r\ninject_ver = %ls\r\nexit_after_game = %d\r\n\r\n",
+        L"uncensor_rva = 0x%lX\r\nsig_rva      = 0x%lX\r\nregion_rva   = 0x%lX\r\nsvc_rva      = 0x%lX\r\n%lsviolence_rva = 0x%lX\r\n%ls\r\n",
         sec, meta->label, meta->dir, meta->product, ver, sha, expan,
-        (unsigned long)o->uncensor_rva, (unsigned long)o->svc_rva,
-        (unsigned long)o->region_rva, (unsigned long)o->sig_rva,
-        (unsigned long)o->violence_rva, (unsigned long)o->svc_value_off,
-        g_injectAllowed ? 1 : 0, APP_VER, g_exitAfterGame ? 1 : 0);
+        (unsigned long)o->uncensor_rva, (unsigned long)o->sig_rva,
+        (unsigned long)o->region_rva, (unsigned long)o->svc_rva,
+        locLine, (unsigned long)o->violence_rva,
+        voffLine);
     char block[4096];
     int bl = WideCharToMultiByte(CP_UTF8, 0, blockW, -1, block, sizeof(block), NULL, NULL);
     if (bl <= 1) return FALSE;
@@ -2139,11 +2265,26 @@ static BOOL SaveOffsetsTo(const wchar_t *ini, const wchar_t *sec, const ClientMe
         fseek(f, 0, SEEK_END);
         long sz = ftell(f);
         fseek(f, 0, SEEK_SET);
+        if (sz < 0) {
+            fclose(f);
+            PinLogW(L"ini save read failed path=%ls", ini);
+            return FALSE;
+        }
         if (sz > 0) {
             data = (char*)malloc((size_t)sz + 1);
-            if (data) { len = fread(data, 1, (size_t)sz, f); data[len] = 0; }
+            if (!data || fread(data, 1, (size_t)sz, f) != (size_t)sz) {
+                free(data);
+                fclose(f);
+                PinLogW(L"ini save read failed path=%ls", ini);
+                return FALSE;
+            }
+            len = (size_t)sz;
+            data[len] = 0;
         }
         fclose(f);
+    } else if (GetFileAttributesW(ini) != INVALID_FILE_ATTRIBUTES) {
+        PinLogW(L"ini save read failed path=%ls", ini);
+        return FALSE;
     }
 
     size_t found = (size_t)-1;
@@ -2201,7 +2342,7 @@ static BOOL SaveOffsetsTo(const wchar_t *ini, const wchar_t *sec, const ClientMe
     }
     if (!ok) DeleteFileW(tmp);
     free(data);
-    if (ok) PinLogW(L"ini saved section=%ls", sec);
+    if (ok) PinLogW(L"ini saved section=%ls ver=%ls", sec, ver);
     return ok;
 }
 
@@ -2211,16 +2352,314 @@ static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
     if (!sec || !meta) return FALSE;
     ResolveIniSources();
     BOOL any = FALSE;
-    if (g_iniCachePath[0]) any |= SaveOffsetsTo(g_iniCachePath, sec, meta, o, exePath);
+    BOOL explicitChoice = g_injectAllowed || g_injectManualOff;
+    if (g_iniCachePath[0]) {
+        if (SaveOffsetsTo(g_iniCachePath, sec, meta, o, exePath)) {
+            any = TRUE;
+            // 共用设置/版本标记固定在文件最上端 [settings]。
+            IniWriteSettingsEx(g_iniCachePath, g_injectAllowed, g_exitAfterGame, explicitChoice);
+        }
+    }
     // 同目录 ini 存在时同步写回（旧版发布包/手动覆盖都靠它自愈）。
-    if (g_iniUserPath[0] && GetFileAttributesW(g_iniUserPath) != INVALID_FILE_ATTRIBUTES)
-        any |= SaveOffsetsTo(g_iniUserPath, sec, meta, o, exePath);
+    if (g_iniUserPath[0] && GetFileAttributesW(g_iniUserPath) != INVALID_FILE_ATTRIBUTES) {
+        if (SaveOffsetsTo(g_iniUserPath, sec, meta, o, exePath)) {
+            any = TRUE;
+            IniWriteSettingsEx(g_iniUserPath, g_injectAllowed, g_exitAfterGame, explicitChoice);
+        }
+    }
     return any;
 }
 
-// 把设置开关状态写回当前生效的 ini：只替换已有的 inject / inject_ver /
-// exit_after_game 行，缺失时在 [retail] 段尾补上；其余字节原样保留。
-static BOOL IniWriteSettings(const wchar_t *path, BOOL injectOn, BOOL exitOn) {
+// ---- 正式服载入界面：DB2Storage 对象锚点直达 ----
+// 运行时描述符在堆里，但它的节点指针保存在 .data 的 DB2Storage 对象里。
+// 锚点 = 该对象存 DB2Meta_Locale 指针的字段 RVA；运行时只需读 1KB、走一层
+// 指针、用 CheckRetailDescAt 校验，避免 4–8GB 的全堆扫描。
+// 校准：.rdata 里按 Locale.db2 的 FileDataID/hash 找到 DB2Meta_Locale，再在
+// .data 里找值为 base+meta 的 qword，就是锚点字段。
+#define ANCHOR_IO_CHUNK (1024 * 1024)
+#define ANCHOR_META_FDID 0xC3BAAu
+#define ANCHOR_META_HASH 0x3F85ABB7u
+
+static BOOL IsUserPtr64(ULONGLONG p) {
+    return p >= 0x10000ULL && p < 0x0001000000000000ULL && (p & 7) == 0;
+}
+
+// 字符串指针不要求 8 字节对齐（DB2Meta 的 name 指针实测 4 字节对齐）。
+static BOOL IsUserPtr64Any(ULONGLONG p) {
+    return p >= 0x10000ULL && p < 0x0001000000000000ULL;
+}
+
+static BOOL AnchorLocaleReady(void) {
+    return g_offRetail.locale_db_rva != 0;
+}
+
+static ULONGLONG ProcAgeMsFromFt(ULONGLONG startFt) {
+    if (!startFt) return 0;
+    FILETIME nft; GetSystemTimeAsFileTime(&nft);
+    ULONGLONG now = ((ULONGLONG)nft.dwHighDateTime << 32) | nft.dwLowDateTime;
+    return now > startFt ? (now - startFt) / 10000 : 0;
+}
+
+// 扫描一个 1KB 节点；命中描述符时按 verifyOnly 写/验。返回是否命中。
+static BOOL AnchorScanNode(HANDLE h, const BYTE *buf, SIZE_T size, int target, BOOL verifyOnly,
+                           int *w, int *v, int *f, int *u) {
+    int lw = 0, lv = 0, lf = 0, lu = 0;
+    for (SIZE_T p = 0; p + 0x70 <= size; p += 4)
+        CheckRetailDescAt(h, buf, size, target, p, &lw, &lv, &lf, &lu, verifyOnly);
+    *w += lw; *v += lv; *f += lf; *u += lu;
+    return (lw || lv || lf || lu) != 0;
+}
+
+// 从锚点字段读 1KB，depth=1、budget=64 跟随指针，逐节点校验描述符。
+static BOOL AnchorBfsAt(HANDLE h, BYTE *base, DWORD anchorRva, int target, BOOL verifyOnly,
+                        int *pw, int *pv, int *pf, int *pu, int *reads) {
+    if (!anchorRva || !base) return FALSE;
+    ULONGLONG root = (ULONGLONG)(ULONG_PTR)base + anchorRva;
+    ULONGLONG q = 0;
+    if (!ReadProcessMemory(h, (BYTE*)(ULONG_PTR)root, &q, sizeof(q), NULL) || !IsUserPtr64(q))
+        return FALSE;  // 存储对象还没构造好（或锚点已失效）
+    ULONGLONG queue[64];
+    int qh = 0, qt = 0;
+    queue[qt++] = root;
+    BOOL hit = FALSE;
+    int nread = 0;
+    while (qh < qt && nread < 64) {
+        ULONGLONG addr = queue[qh++];
+        BYTE buf[1024];
+        SIZE_T got = 0;
+        nread++;
+        if (!ReadProcessMemory(h, (BYTE*)(ULONG_PTR)addr, buf, sizeof(buf), &got) || got < 0x70)
+            continue;
+        int lw = 0, lv = 0, lf = 0, lu = 0;
+        if (AnchorScanNode(h, buf, got, target, verifyOnly, &lw, &lv, &lf, &lu)) {
+            hit = TRUE;
+            *pw += lw; *pv += lv; *pf += lf; *pu += lu;
+        }
+        if (addr != root) continue;  // 只跟一层
+        for (SIZE_T off = 0; off + 8 <= got && qt < 64; off += 8) {
+            ULONGLONG ptr = 0;
+            memcpy(&ptr, buf + off, 8);
+            if (!IsUserPtr64(ptr) || ptr == addr) continue;
+            BOOL dup = FALSE;
+            for (int k = 0; k < qt; k++) if (queue[k] == ptr) { dup = TRUE; break; }
+            if (!dup) queue[qt++] = ptr;
+        }
+    }
+    if (reads) *reads += nread;
+    return hit;
+}
+
+// 在 .rdata 里按 Locale.db2 的 FileDataID + hash 找 DB2Meta_Locale；要求唯一。
+static BOOL FindDb2MetaLocaleRva(HANDLE h, BYTE *base, DWORD *outRva) {
+    PeSection rd;
+    if (!GetPeSection(h, base, ".rdata", &rd) || !rd.size) return FALSE;
+    BYTE *buf = (BYTE*)malloc(ANCHOR_IO_CHUNK + 0x80);
+    if (!buf) return FALSE;
+    DWORD found = 0;
+    int count = 0;
+    for (DWORD off = 0; off < rd.size; ) {
+        SIZE_T want = ANCHOR_IO_CHUNK;
+        if (rd.size - off < want) want = rd.size - off;
+        SIZE_T extra = 0x80;
+        if ((SIZE_T)off + want + extra > rd.size) extra = (SIZE_T)(rd.size - off - want);
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(h, base + rd.va + off, buf, want + extra, &got) || got < 0x60) {
+            off += (DWORD)want;
+            continue;
+        }
+        for (SIZE_T i = 0; i < want && i + 0x60 <= got; i += 4) {
+            if (*(DWORD*)(buf + i) != ANCHOR_META_FDID) continue;
+            if (*(DWORD*)(buf + i + 0x54) != ANCHOR_META_HASH) continue;
+            DWORD metaRva = rd.va + off + (DWORD)i - 8;
+            ULONGLONG namePtr = 0;
+            if (!ReadProcessMemory(h, base + metaRva, &namePtr, sizeof(namePtr), NULL) ||
+                !IsUserPtr64Any(namePtr)) continue;
+            char nm[8] = {0};
+            if (!ReadProcessMemory(h, (BYTE*)(ULONG_PTR)namePtr, nm, 6, NULL)) continue;
+            if (memcmp(nm, "Locale", 6) != 0) continue;
+            if (count == 0) found = metaRva;
+            count++;
+        }
+        if (got < want + extra) break;
+        off += (DWORD)want;
+    }
+    free(buf);
+    if (count != 1) {
+        if (count > 1) PinLog("anchor meta ambiguous n=%d", count);
+        return FALSE;
+    }
+    *outRva = found;
+    return TRUE;
+}
+
+// 在模块 .data 里找值为 base+metaRva 的 qword；返回候选字段 RVA（可能有多个）。
+static int FindLocaleAnchorRvas(HANDLE h, BYTE *base, DWORD metaRva, DWORD *out, int cap) {
+    PeSection dt;
+    if (!GetPeSection(h, base, ".data", &dt) || !dt.size) return 0;
+    ULONGLONG target = (ULONGLONG)(ULONG_PTR)base + metaRva;
+    BYTE *buf = (BYTE*)malloc(ANCHOR_IO_CHUNK + 8);
+    if (!buf) return 0;
+    int n = 0;
+    for (DWORD off = 0; off < dt.size && n < cap; ) {
+        SIZE_T want = ANCHOR_IO_CHUNK;
+        if (dt.size - off < want) want = dt.size - off;
+        SIZE_T extra = 8;
+        if ((SIZE_T)off + want + extra > dt.size) extra = (SIZE_T)(dt.size - off - want);
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(h, base + dt.va + off, buf, want + extra, &got)) {
+            off += 0x1000;  // 极端情况下有不可读页，跳一页继续
+            continue;
+        }
+        for (SIZE_T i = 0; i + 8 <= want && i + 8 <= got; i += 8) {
+            ULONGLONG v = 0;
+            memcpy(&v, buf + i, 8);
+            if (v != target) continue;
+            out[n++] = dt.va + off + (DWORD)i;
+            if (n >= cap) break;
+        }
+        if (got < want + extra) break;
+        off += (DWORD)want;
+    }
+    free(buf);
+    return n;
+}
+
+// 首次/客户端更新后校准锚点：找 meta → 找字段 → 校验 → 写回 ini。
+static BOOL AnchorLocaleCalibrate(DWORD pid, ULONGLONG startFt, int target) {
+    // DB2 Locale 存储的 meta 指针实测在启动 ~605ms 写入，等到 700ms 再扫。
+    for (int i = 0; i < 40 && ProcAgeMsFromFt(startFt) < 700; i++) Sleep(20);
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE |
+                           PROCESS_VM_OPERATION | SYNCHRONIZE, FALSE, pid);
+    if (!h) return FALSE;
+    BYTE *base = FindWowModuleBaseFast(pid);
+    if (!base) { CloseHandle(h); return FALSE; }
+    DWORD metaRva = 0;
+    if (!FindDb2MetaLocaleRva(h, base, &metaRva)) {
+        PinLog("anchor calib meta fail pid=%lu", (unsigned long)pid);
+        CloseHandle(h);
+        return FALSE;
+    }
+    DWORD cands[8];
+    int nc = 0;
+    for (int attempt = 0; attempt < 10 && nc == 0; attempt++) {
+        nc = FindLocaleAnchorRvas(h, base, metaRva, cands, 8);
+        if (!nc) Sleep(100);
+    }
+    DWORD anchor = 0;
+    // 先保存候选字段（此时 DB2 Locale 的运行时映射可能还没建好，不能以一次
+    // BFS 校验失败就否决锚点）；真正写入由运行时轮询到描述符出现后再做。
+    if (nc > 0) anchor = cands[0];
+    for (int i = 0; i < nc && i < 2; i++) {
+        int w = 0, v = 0, f = 0, u = 0, reads = 0;
+        BOOL okBfs = AnchorBfsAt(h, base, cands[i], target, TRUE, &w, &v, &f, &u, &reads);
+        PinLog("anchor calib cand pid=%lu rva=0x%lX hit=%d w=%d v=%d f=%d u=%d reads=%d",
+               (unsigned long)pid, (unsigned long)cands[i], (int)okBfs, w, v, f, u, reads);
+        if (okBfs && (w || v)) { anchor = cands[i]; break; }
+    }
+    if (anchor) {
+        g_offRetail.locale_db_rva = anchor;
+        wchar_t path[1024];
+        BOOL have = GetProcessPath(pid, path, 1024);
+        BOOL saved = SaveOffsets(CK_RETAIL, &g_offRetail, have ? path : NULL);
+        PinLog("anchor calib pid=%lu meta=0x%lX anchor=0x%lX saved=%d",
+               (unsigned long)pid, (unsigned long)metaRva, (unsigned long)anchor, (int)saved);
+    } else {
+        PinLog("anchor calib fail pid=%lu meta=0x%lX cands=%d",
+               (unsigned long)pid, (unsigned long)metaRva, nc);
+    }
+    CloseHandle(h);
+    return anchor != 0;
+}
+
+// 已验证进程的只读锚点探测：一次 BFS 校验，命中就返回（写入由锚点线程负责）。
+static BOOL AnchorLocaleProbe(DWORD pid, int target, int *outWritten, int *outVerified,
+                              int *outFailed, int *outUnread, int *outReads) {
+    if (!g_offRetail.locale_db_rva) return FALSE;
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE |
+                           PROCESS_VM_OPERATION | SYNCHRONIZE, FALSE, pid);
+    if (!h) return FALSE;
+    BYTE *base = FindWowModuleBaseFast(pid);
+    if (!base) { CloseHandle(h); return FALSE; }
+    int w = 0, v = 0, f = 0, u = 0, r = 0;
+    BOOL found = AnchorBfsAt(h, base, g_offRetail.locale_db_rva, target, TRUE, &w, &v, &f, &u, &r);
+    CloseHandle(h);
+    *outWritten += w; *outVerified += v; *outFailed += f; *outUnread += u;
+    if (outReads) *outReads = r;
+    return found && (w || v || f || u);
+}
+
+// 与全堆扫描并行的锚点探测：命中就写、置 parsedDone 并取消全堆扫描。
+static void AnchorProbeMarkDone(AnchorProbeArg *a) {
+    EnterCriticalSection(&g_patchCS);
+    for (int i = 0; i < g_targetCount; i++) {
+        if (g_targets[i].pid == a->pid && g_targets[i].target == a->target &&
+            g_targets[i].startTime == a->startFt) { g_targets[i].anchorRun = FALSE; break; }
+    }
+    LeaveCriticalSection(&g_patchCS);
+}
+static DWORD WINAPI AnchorProbeThread(LPVOID p) {
+    AnchorProbeArg *a = (AnchorProbeArg*)p;
+    if (!AnchorLocaleReady())
+        AnchorLocaleCalibrate(a->pid, a->startFt, a->target);
+    if (!AnchorLocaleReady()) { AnchorProbeMarkDone(a); free(a); return 0; }
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE |
+                           PROCESS_VM_OPERATION | SYNCHRONIZE, FALSE, a->pid);
+    if (!h) { AnchorProbeMarkDone(a); free(a); return 0; }
+    BYTE *base = FindWowModuleBaseFast(a->pid);
+    if (!base) { CloseHandle(h); AnchorProbeMarkDone(a); free(a); return 0; }
+    DWORD rva = g_offRetail.locale_db_rva;
+    int totalReads = 0;
+    while (g_thrRunning) {
+        BOOL done = FALSE, slotFound = FALSE;
+        EnterCriticalSection(&g_patchCS);
+        for (int i = 0; i < g_targetCount; i++) {
+            if (g_targets[i].pid == a->pid && g_targets[i].target == a->target &&
+                g_targets[i].startTime == a->startFt) {
+                slotFound = TRUE;
+                if (g_targets[i].parsedDone || g_targets[i].cancel) done = TRUE;
+                break;
+            }
+        }
+        LeaveCriticalSection(&g_patchCS);
+        if (done || !slotFound) break;
+        int w = 0, v = 0, f = 0, u = 0, r = 0;
+        BOOL found = AnchorBfsAt(h, base, rva, a->target, FALSE, &w, &v, &f, &u, &r);
+        totalReads += r;
+        if (found && (w || v || f || u)) {
+            int state = v > 0 ? 1 : (f > 0 ? 5 : (u > 0 ? 3 : 2));
+            VerifySetLocale(a->pid, state);
+            if (w > 0) {
+                LogMsg(L"PID %lu: 已修改 %d 处 → 值 %d", (unsigned long)a->pid, w, a->target);
+                PinLog("locale patch pid=%lu count=%d target=%d (anchor)",
+                       (unsigned long)a->pid, w, a->target);
+            }
+            PinLog("locale anchor pid=%lu reads=%d written=%d verified=%d unread=%d failed=%d",
+                   (unsigned long)a->pid, totalReads, w, v, f, u);
+            EnterCriticalSection(&g_patchCS);
+            for (int i = 0; i < g_targetCount; i++) {
+                if (g_targets[i].pid == a->pid && g_targets[i].target == a->target &&
+                    g_targets[i].startTime == a->startFt) {
+                    g_targets[i].parsedDone = TRUE;
+                    InterlockedExchange(&g_targets[i].cancel, 1);
+                    break;
+                }
+            }
+            LeaveCriticalSection(&g_patchCS);
+            break;
+        }
+        if (a->endTick && GetTickCount64() >= a->endTick) break;
+        if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
+        Sleep(10);
+    }
+    CloseHandle(h);
+    AnchorProbeMarkDone(a);
+    free(a);
+    return 0;
+}
+
+// 共用设置统一写在文件最上端的 [settings] 段；保存时顺带清掉旧格式散落在
+// 各客户端段里的 inject / inject_ver / exit_after_game。
+static BOOL IniWriteSettingsEx(const wchar_t *path, BOOL injectOn, BOOL exitOn, BOOL writeVer) {
     if (!path || !path[0]) return FALSE;
     char *data = NULL;
     long len = 0;
@@ -2229,15 +2668,24 @@ static BOOL IniWriteSettings(const wchar_t *path, BOOL injectOn, BOOL exitOn) {
         fseek(f, 0, SEEK_END);
         len = ftell(f);
         fseek(f, 0, SEEK_SET);
+        if (len < 0) {
+            fclose(f);
+            PinLogW(L"ini settings read fail path=%ls", path);
+            return FALSE;
+        }
         if (len > 0) {
             data = (char*)malloc((size_t)len);
             if (!data || fread(data, 1, (size_t)len, f) != (size_t)len) {
                 free(data);
-                data = NULL;
-                len = 0;
+                fclose(f);
+                PinLogW(L"ini settings read fail path=%ls", path);
+                return FALSE;
             }
         }
         fclose(f);
+    } else if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
+        PinLogW(L"ini settings read fail path=%ls", path);
+        return FALSE;
     }
     long bom = (data && len >= 3 && (unsigned char)data[0] == 0xEF &&
                 (unsigned char)data[1] == 0xBB && (unsigned char)data[2] == 0xBF) ? 3 : 0;
@@ -2248,29 +2696,20 @@ static BOOL IniWriteSettings(const wchar_t *path, BOOL injectOn, BOOL exitOn) {
     char verA[32] = "";
     WideCharToMultiByte(CP_UTF8, 0, APP_VER, -1, verA, sizeof(verA), NULL, NULL);
 
-    // 第一遍：文件里是否已有 [retail] 段。
-    int hasRetail = 0;
-    for (long i = bom; data && i < len;) {
-        long ls = i, le = i;
-        while (le < len && data[le] != '\n') le++;
-        long cs = ls, ce = le;
-        if (ce > cs && data[ce - 1] == '\r') ce--;
-        while (cs < ce && (data[cs] == ' ' || data[cs] == '\t')) cs++;
-        if (cs < ce && data[cs] == '[') {
-            long xe = cs + 1;
-            while (xe < ce && data[xe] != ']') xe++;
-            if (xe - cs - 1 == 6 && _strnicmp(data + cs + 1, "retail", 6) == 0) hasRetail = 1;
-        }
-        i = (le < len) ? le + 1 : le;
-    }
-
-    // 第二遍：逐行输出；inject/inject_ver 行就地替换。
-    size_t cap = (size_t)len + 8192;
+    size_t cap = (size_t)(len > 0 ? len : 0) + 8192;
     char *out = (char*)malloc(cap);
     if (!out) { free(data); return FALSE; }
     size_t o = 0;
     if (bom) { memcpy(out, data, (size_t)bom); o += (size_t)bom; }
-    int inRetail = 0, inserted = 0, wroteInject = 0, wroteVer = 0, wroteExit = 0;
+
+    o += (size_t)snprintf(out + o, cap - o, "[settings]%s", nl);
+    o += (size_t)snprintf(out + o, cap - o, "inject = %d%s", injectOn ? 1 : 0, nl);
+    if (writeVer) o += (size_t)snprintf(out + o, cap - o, "inject_ver = %s%s", verA, nl);
+    o += (size_t)snprintf(out + o, cap - o, "exit_after_game = %d%s", exitOn ? 1 : 0, nl);
+    o += (size_t)snprintf(out + o, cap - o, "app_ver = %s%s", verA, nl);
+    o += (size_t)snprintf(out + o, cap - o, "%s", nl);
+
+    int inSettings = 0;
     for (long i = bom; data && i < len;) {
         long ls = i, le = i;
         while (le < len && data[le] != '\n') le++;
@@ -2280,73 +2719,364 @@ static BOOL IniWriteSettings(const wchar_t *path, BOOL injectOn, BOOL exitOn) {
         while (t < ce && (data[t] == ' ' || data[t] == '\t')) t++;
 
         if (t < ce && data[t] == '[') {
-            if (inRetail && !inserted) {
-                if (o > 0 && out[o - 1] != '\n') o += (size_t)snprintf(out + o, cap - o, "%s", nl);
-                if (!wroteInject) o += (size_t)snprintf(out + o, cap - o, "inject = %d%s", injectOn ? 1 : 0, nl);
-                if (!wroteVer) o += (size_t)snprintf(out + o, cap - o, "inject_ver = %s%s", verA, nl);
-                if (!wroteExit) o += (size_t)snprintf(out + o, cap - o, "exit_after_game = %d%s", exitOn ? 1 : 0, nl);
-                inserted = 1;
-            }
             long xe = t + 1;
             while (xe < ce && data[xe] != ']') xe++;
-            inRetail = (xe - t - 1 == 6 && _strnicmp(data + t + 1, "retail", 6) == 0);
-        } else if (t < ce && data[t] != ';' && data[t] != '#') {
+            inSettings = (xe - t - 1 == 8 && _strnicmp(data + t + 1, "settings", 8) == 0);
+            if (inSettings) { i = (le < len) ? le + 1 : le; continue; }
+        }
+        if (inSettings) { i = (le < len) ? le + 1 : le; continue; }
+        if (t < ce && data[t] != ';' && data[t] != '#') {
             long kl = ce - t;
             const char *k = data + t;
-            if (kl >= 10 && _strnicmp(k, "inject_ver", 10) == 0 &&
-                (kl == 10 || k[10] == '=' || k[10] == ' ' || k[10] == '\t')) {
-                o += (size_t)snprintf(out + o, cap - o, "inject_ver = %s%s", verA, nl);
-                wroteVer = 1;
-                i = (le < len) ? le + 1 : le;
-                continue;
-            }
-            if (kl >= 15 && _strnicmp(k, "exit_after_game", 15) == 0 &&
-                (kl == 15 || k[15] == '=' || k[15] == ' ' || k[15] == '\t')) {
-                o += (size_t)snprintf(out + o, cap - o, "exit_after_game = %d%s", exitOn ? 1 : 0, nl);
-                wroteExit = 1;
-                i = (le < len) ? le + 1 : le;
-                continue;
-            }
-            if (kl >= 6 && _strnicmp(k, "inject", 6) == 0 &&
-                (kl == 6 || k[6] == '=' || k[6] == ' ' || k[6] == '\t')) {
-                o += (size_t)snprintf(out + o, cap - o, "inject = %d%s", injectOn ? 1 : 0, nl);
-                wroteInject = 1;
+            if ((kl >= 10 && _strnicmp(k, "inject_ver", 10) == 0 &&
+                 (kl == 10 || k[10] == '=' || k[10] == ' ' || k[10] == '\t')) ||
+                (kl >= 6 && _strnicmp(k, "inject", 6) == 0 &&
+                 (kl == 6 || k[6] == '=' || k[6] == ' ' || k[6] == '\t')) ||
+                (kl >= 15 && _strnicmp(k, "exit_after_game", 15) == 0 &&
+                 (kl == 15 || k[15] == '=' || k[15] == ' ' || k[15] == '\t'))) {
                 i = (le < len) ? le + 1 : le;
                 continue;
             }
         }
         size_t n = (size_t)(le - ls);
         if (le < len) n++;
-        memcpy(out + o, data + ls, n);
-        o += n;
+        if (o + n <= cap) { memcpy(out + o, data + ls, n); o += n; }
         i = (le < len) ? le + 1 : le;
-    }
-    if (data && inRetail && !inserted) {
-        if (o > 0 && out[o - 1] != '\n') o += (size_t)snprintf(out + o, cap - o, "%s", nl);
-        if (!wroteInject) o += (size_t)snprintf(out + o, cap - o, "inject = %d%s", injectOn ? 1 : 0, nl);
-        if (!wroteVer) o += (size_t)snprintf(out + o, cap - o, "inject_ver = %s%s", verA, nl);
-        if (!wroteExit) o += (size_t)snprintf(out + o, cap - o, "exit_after_game = %d%s", exitOn ? 1 : 0, nl);
-        inserted = 1;
-    }
-    if (!hasRetail) {
-        if (o > 0 && out[o - 1] != '\n') o += (size_t)snprintf(out + o, cap - o, "%s", nl);
-        o += (size_t)snprintf(out + o, cap - o, "[retail]%s", nl);
-        o += (size_t)snprintf(out + o, cap - o, "inject = %d%s", injectOn ? 1 : 0, nl);
-        o += (size_t)snprintf(out + o, cap - o, "inject_ver = %s%s", verA, nl);
-        o += (size_t)snprintf(out + o, cap - o, "exit_after_game = %d%s", exitOn ? 1 : 0, nl);
     }
 
     wchar_t tmp[1280];
     _snwprintf(tmp, 1280, L"%ls.%lu.tmp", path, (unsigned long)GetCurrentProcessId());
     FILE *w = _wfopen(tmp, L"wb");
-    if (!w) { free(data); free(out); return FALSE; }
+    if (!w) {
+        PinLogW(L"ini settings write fail path=%ls", tmp);
+        free(data);
+        free(out);
+        return FALSE;
+    }
     BOOL ok = fwrite(out, 1, o, w) == o;
     if (fclose(w) != 0) ok = FALSE;
     if (ok && !MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING)) ok = FALSE;
-    if (!ok) DeleteFileW(tmp);
+    if (!ok) {
+        DeleteFileW(tmp);
+        PinLogW(L"ini settings write fail path=%ls", path);
+    }
     free(data);
     free(out);
     return ok;
+}
+
+static BOOL IniWriteSettings(const wchar_t *path, BOOL injectOn, BOOL exitOn) {
+    return IniWriteSettingsEx(path, injectOn, exitOn, TRUE);
+}
+
+// 客户端版本严格解析：正好 4 段十进制，每段 <= 0x7FFFFFFF（防乱填溢出），
+// 主版本 > 0。手工填的超高/不存在版本在这里判无效。
+static BOOL ParseClientVersion(const wchar_t *s, int out[4]) {
+    if (!s) return FALSE;
+    while (*s == L' ' || *s == L'\t') s++;
+    int v[4];
+    for (int i = 0; i < 4; i++) {
+        if (*s < L'0' || *s > L'9') return FALSE;
+        unsigned long long n = 0;
+        int digits = 0;
+        while (*s >= L'0' && *s <= L'9') {
+            if (++digits > 10) return FALSE;
+            n = n * 10 + (unsigned long long)(*s - L'0');
+            if (n > 0x7FFFFFFFULL) return FALSE;
+            s++;
+        }
+        v[i] = (int)n;
+        if (i < 3) {
+            if (*s != L'.') return FALSE;
+            s++;
+        }
+    }
+    while (*s == L' ' || *s == L'\t' || *s == L'\r' || *s == L'\n') s++;
+    if (*s || v[0] == 0) return FALSE;
+    for (int i = 0; i < 4; i++) out[i] = v[i];
+    return TRUE;
+}
+
+// 客户端版本是否相同：按 4 段数字比较（容忍前导零/空格），解析失败退回字符串。
+static BOOL ClientVersionSame(const wchar_t *a, const wchar_t *b) {
+    int va[4], vb[4];
+    if (ParseClientVersion(a, va) && ParseClientVersion(b, vb)) {
+        for (int i = 0; i < 4; i++)
+            if (va[i] != vb[i]) return FALSE;
+        return TRUE;
+    }
+    return a && b && _wcsicmp(a, b) == 0;
+}
+
+// patcher 版本（如 v1.37.0）：可带 v，正好 3 段十进制，每段 <= 999。
+// 用于 [settings] app_ver / inject_ver 的校验与回退比较。
+static BOOL ParseAppVersion(const wchar_t *s, int out[3]) {
+    if (!s) return FALSE;
+    while (*s == L' ' || *s == L'\t') s++;
+    if (*s == L'v' || *s == L'V') s++;
+    int v[3];
+    for (int i = 0; i < 3; i++) {
+        if (*s < L'0' || *s > L'9') return FALSE;
+        int n = 0, digits = 0;
+        while (*s >= L'0' && *s <= L'9') {
+            if (++digits > 3) return FALSE;
+            n = n * 10 + (int)(*s - L'0');
+            s++;
+        }
+        v[i] = n;
+        if (i < 2) {
+            if (*s != L'.') return FALSE;
+            s++;
+        }
+    }
+    while (*s == L' ' || *s == L'\t' || *s == L'\r' || *s == L'\n') s++;
+    if (*s) return FALSE;
+    for (int i = 0; i < 3; i++) out[i] = v[i];
+    return TRUE;
+}
+
+static int CmpAppVersion(const int a[3], const int b[3]) {
+    for (int i = 0; i < 3; i++)
+        if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+    return 0;
+}
+
+// 客户端段保留判定：version 必须严格可解析，且与内置版本不同——包含回退到
+// 更旧客户端的情况。与内置相同或版本无效的段按未配置重置。
+// 内置缺失/无效时保守保留（例如自测环境没有内置资源）。
+static BOOL IniSectionVersionKeep(const wchar_t *ini, const wchar_t *sec) {
+    wchar_t iv[64] = L"", ev[64] = L"";
+    int a[4], b[4];
+    if (!IniGetString(ini, sec, L"version", iv, 64) || !ParseClientVersion(iv, a)) return FALSE;
+    if (!IniGetString(NULL, sec, L"version", ev, 64) || !ParseClientVersion(ev, b)) return TRUE;
+    for (int i = 0; i < 4; i++)
+        if (a[i] != b[i]) return TRUE;
+    return FALSE;
+}
+
+// 段完整性：version（格式有效）+ 四个必需 RVA（缺项一律不算可用）。
+static BOOL IniSectionComplete(const wchar_t *ini, const wchar_t *sec) {
+    wchar_t ver[64] = L"";
+    int v4[4];
+    if (!IniGetString(ini, sec, L"version", ver, 64) || !ParseClientVersion(ver, v4)) return FALSE;
+    DWORD v = 0;
+    if (!IniTryFile(ini, sec, L"uncensor_rva", FALSE, &v) || !v) return FALSE;
+    if (!IniTryFile(ini, sec, L"svc_rva", FALSE, &v) || !v) return FALSE;
+    if (!IniTryFile(ini, sec, L"sig_rva", FALSE, &v) || !v) return FALSE;
+    if (IniTryFile(ini, sec, L"svc_value_off", TRUE, &v) && !v) return FALSE;  // 缺失按默认 0x120
+    return TRUE;
+}
+
+static void W2U8(const wchar_t *w, char *out, int cap) {
+    if (!out || cap <= 0) return;
+    out[0] = 0;
+    if (!w) return;
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, out, cap, NULL, NULL);
+}
+
+// exe 更新后：保留 [settings]（注入/自动退出记忆），其它客户端段按内置默认
+// 重置；客户端版本与内置不同（含回退旧客户端）且完整的段保留，缺必需键或
+// 版本无效的段丢弃。改写后写 app_ver。
+static void IniReconcileOnUpdate(const wchar_t *path) {
+    if (!path || !path[0]) return;
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return;
+
+    wchar_t appVer[64] = L"", injVer[64] = L"";
+    DWORD inj = 0, exitg = 0;
+    BOOL haveInj = IniTryFile(path, L"settings", L"inject", TRUE, &inj);
+    BOOL haveExit = IniTryFile(path, L"settings", L"exit_after_game", TRUE, &exitg);
+    BOOL haveInjVer = IniGetString(path, L"settings", L"inject_ver", injVer, 64);
+
+    // app_ver / inject_ver 都必须能解析成 patcher 版本。记录版本比当前新 =
+    // 用户回退了 exe：别当成“旧 ini”，完整客户端段照常保留。
+    int curApp[3] = {0}, recApp[3] = {0}, recInj[3] = {0};
+    BOOL curValid = ParseAppVersion(APP_VER, curApp);
+    BOOL markerOk = FALSE, markerNewer = FALSE;
+    if (curValid && IniGetString(path, L"settings", L"app_ver", appVer, 64) &&
+        ParseAppVersion(appVer, recApp)) {
+        int cmp = CmpAppVersion(recApp, curApp);
+        markerOk = (cmp == 0);
+        markerNewer = (cmp > 0);
+    }
+    BOOL injVerValid = haveInjVer && ParseAppVersion(injVer, recInj);
+    BOOL markerTrust = markerOk || markerNewer;
+
+    BOOL keep[INI_SECTION_COUNT], presentSec[INI_SECTION_COUNT], complete[INI_SECTION_COUNT];
+    // 非当前版本（升级或回退）都改写一次，规范化 app_ver / inject_ver；
+    // 回退时靠 markerTrust 决定客户端段是否保留。inject_ver 无效的旧记录也强制清掉。
+    BOOL rewrite = !markerOk || (haveInjVer && !injVerValid);
+    for (int i = 0; i < INI_SECTION_COUNT; i++) {
+        const wchar_t *sec = g_iniSections[i].sec;
+        wchar_t tmp[64] = L"";
+        BOOL present = IniGetString(path, sec, L"version", tmp, 64);
+        if (!present) {
+            DWORD dv = 0;
+            present = IniTryFile(path, sec, L"uncensor_rva", FALSE, &dv);
+        }
+        presentSec[i] = present;
+        complete[i] = present && IniSectionComplete(path, sec);
+        keep[i] = complete[i] && (markerTrust || IniSectionVersionKeep(path, sec));
+        if (present && !keep[i]) rewrite = TRUE;
+        // 旧缓存里非正式服段残留的 locale_db_rva 顺手清掉（段本身保留）。
+        wchar_t locTmp[64] = L"";
+        if (present && wcscmp(sec, L"retail") != 0 &&
+            IniGetString(path, sec, L"locale_db_rva", locTmp, 64))
+            rewrite = TRUE;
+    }
+
+    // 版本/段决策固定留一行日志：用户反馈“ini 被重置/注入没了”时靠它定位。
+    {
+        char appU[64] = "", keepU[96] = "";
+        W2U8(appVer, appU, sizeof(appU));
+        size_t kn = 0;
+        for (int i = 0; i < INI_SECTION_COUNT; i++) {
+            if (!keep[i]) continue;
+            char secU[32] = "";
+            W2U8(g_iniSections[i].sec, secU, sizeof(secU));
+            int n = snprintf(keepU + kn, sizeof(keepU) - kn, "%s%s", kn ? "," : "", secU);
+            if (n <= 0 || (size_t)n >= sizeof(keepU) - kn) break;
+            kn += (size_t)n;
+        }
+        const char *mark = !appVer[0] ? "none" :
+                           !ParseAppVersion(appVer, recApp) ? "bad" :
+                           markerOk ? "ok" : markerNewer ? "rollback" : "update";
+        PinLog("ini reconcile marker=%s app=%s cur=%ls inj=%s rewrite=%d keep=%s",
+               mark, appU[0] ? appU : "?", APP_VER,
+               injVerValid ? "ok" : haveInjVer ? "bad" : "none",
+               (int)rewrite, keepU[0] ? keepU : "-");
+    }
+    if (!rewrite) return;
+    for (int i = 0; i < INI_SECTION_COUNT; i++) {
+        if (!presentSec[i] || keep[i]) continue;
+        char secU[32] = "";
+        W2U8(g_iniSections[i].sec, secU, sizeof(secU));
+        PinLog("ini drop section=%s reason=%s", secU, complete[i] ? "samever" : "incomplete");
+    }
+
+    char *data = NULL;
+    long len = 0;
+    FILE *f = _wfopen(path, L"rb");
+    if (!f) {
+        PinLogW(L"ini reconcile read fail path=%ls", path);
+        return;
+    }
+    fseek(f, 0, SEEK_END);
+    len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (len < 0) {
+        fclose(f);
+        PinLogW(L"ini reconcile read fail path=%ls", path);
+        return;
+    }
+    if (len > 0) {
+        data = (char*)malloc((size_t)len);
+        if (!data || fread(data, 1, (size_t)len, f) != (size_t)len) {
+            free(data);
+            fclose(f);
+            PinLogW(L"ini reconcile read fail path=%ls", path);
+            return;
+        }
+    }
+    fclose(f);
+    long bom = (data && len >= 3 && (unsigned char)data[0] == 0xEF &&
+                (unsigned char)data[1] == 0xBB && (unsigned char)data[2] == 0xBF) ? 3 : 0;
+    int crlf = 0;
+    for (long i = 0; data && i + 1 < len; i++)
+        if (data[i] == '\r' && data[i + 1] == '\n') { crlf = 1; break; }
+    const char *nl = crlf ? "\r\n" : "\n";
+    char verA[32] = "";
+    WideCharToMultiByte(CP_UTF8, 0, APP_VER, -1, verA, sizeof(verA), NULL, NULL);
+
+    size_t cap = (size_t)(len > 0 ? len : 0) + 16384;
+    char *out = (char*)malloc(cap);
+    if (!out) { free(data); return; }
+    size_t o = 0;
+    if (bom) { memcpy(out, data, (size_t)bom); o += (size_t)bom; }
+
+    o += (size_t)snprintf(out + o, cap - o, "[settings]%s", nl);
+    // inject_ver 无效（乱填/缺失）时不算有效绑定，inject 一并归零，等用户重新确认。
+    o += (size_t)snprintf(out + o, cap - o, "inject = %d%s",
+                          (haveInj && inj && injVerValid) ? 1 : 0, nl);
+    if (injVerValid) o += (size_t)snprintf(out + o, cap - o, "inject_ver = %s%s", verA, nl);
+    o += (size_t)snprintf(out + o, cap - o, "exit_after_game = %d%s", (haveExit && exitg) ? 1 : 0, nl);
+    o += (size_t)snprintf(out + o, cap - o, "app_ver = %s%s", verA, nl);
+    o += (size_t)snprintf(out + o, cap - o, "%s", nl);
+
+    // 首个段之前的注释/空行保留在 [settings] 之后。
+    for (long i = bom; data && i < len;) {
+        long ls = i, le = i;
+        while (le < len && data[le] != '\n') le++;
+        long t = ls;
+        while (t < le && (data[t] == ' ' || data[t] == '\t')) t++;
+        if (t < le && data[t] == '[') break;
+        size_t n = (size_t)(le - ls);
+        if (le < len) n++;
+        if (o + n <= cap) { memcpy(out + o, data + ls, n); o += n; }
+        i = (le < len) ? le + 1 : le;
+    }
+
+    for (int i = 0; i < INI_SECTION_COUNT && o + 1536 < cap; i++) {
+        if (!keep[i]) continue;
+        const wchar_t *sec = g_iniSections[i].sec;
+        wchar_t ver[64] = L"", sha[80] = L"", expan[128] = L"";
+        char verU[64] = "", shaU[96] = "", expanU[160] = "", secU[32] = "";
+        IniGetString(path, sec, L"version", ver, 64);
+        BOOL hasSha = IniGetString(path, sec, L"sha256", sha, 80);
+        BOOL hasExp = (wcscmp(sec, L"retail") == 0) &&
+                      IniGetString(path, sec, L"expan_pairs", expan, 128);
+        W2U8(sec, secU, sizeof(secU));
+        W2U8(ver, verU, sizeof(verU));
+        if (hasSha) W2U8(sha, shaU, sizeof(shaU));
+        if (hasExp) W2U8(expan, expanU, sizeof(expanU));
+        DWORD u = 0, sv = 0, rg = 0, sg = 0, vi = 0, loc = 0, voff = 0;
+        IniTryFile(path, sec, L"uncensor_rva", FALSE, &u);
+        IniTryFile(path, sec, L"svc_rva", FALSE, &sv);
+        IniTryFile(path, sec, L"region_rva", FALSE, &rg);
+        IniTryFile(path, sec, L"sig_rva", FALSE, &sg);
+        IniTryFile(path, sec, L"violence_rva", FALSE, &vi);
+        IniTryFile(path, sec, L"locale_db_rva", FALSE, &loc);
+        IniTryFile(path, sec, L"svc_value_off", TRUE, &voff);
+        char block[1536];
+        int bo = 0;
+        bo += snprintf(block + bo, sizeof(block) - bo, "[%s]%s", secU, nl);
+        bo += snprintf(block + bo, sizeof(block) - bo, "version = %s%s", verU, nl);
+        if (hasSha) bo += snprintf(block + bo, sizeof(block) - bo, "sha256 = %s%s", shaU, nl);
+        if (hasExp) bo += snprintf(block + bo, sizeof(block) - bo, "expan_pairs = %s%s", expanU, nl);
+        bo += snprintf(block + bo, sizeof(block) - bo,
+                       "uncensor_rva = 0x%lX%ssig_rva      = 0x%lX%sregion_rva   = 0x%lX%ssvc_rva      = 0x%lX%s",
+                       (unsigned long)u, nl, (unsigned long)sg, nl, (unsigned long)rg, nl, (unsigned long)sv, nl);
+        // 载入界面锚点只用于正式服。
+        if (wcscmp(sec, L"retail") == 0)
+            bo += snprintf(block + bo, sizeof(block) - bo,
+                           "locale_db_rva = 0x%lX%s", (unsigned long)loc, nl);
+        bo += snprintf(block + bo, sizeof(block) - bo,
+                       "violence_rva = 0x%lX%s", (unsigned long)vi, nl);
+        if (voff && voff != DEFAULT_SVC_VALUE_OFF)
+            bo += snprintf(block + bo, sizeof(block) - bo, "svc_value_off = 0x%lX%s", (unsigned long)voff, nl);
+        bo += snprintf(block + bo, sizeof(block) - bo, "%s", nl);
+        if (bo > 0 && (size_t)bo < sizeof(block) && o + (size_t)bo <= cap) {
+            memcpy(out + o, block, (size_t)bo); o += (size_t)bo;
+        }
+    }
+
+    wchar_t tmp[1280];
+    _snwprintf(tmp, 1280, L"%ls.%lu.tmp", path, (unsigned long)GetCurrentProcessId());
+    FILE *w = _wfopen(tmp, L"wb");
+    if (!w) {
+        PinLogW(L"ini reconcile write fail path=%ls", tmp);
+        free(data);
+        free(out);
+        return;
+    }
+    BOOL ok = fwrite(out, 1, o, w) == o;
+    if (fclose(w) != 0) ok = FALSE;
+    if (ok && !MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING)) ok = FALSE;
+    if (!ok) {
+        DeleteFileW(tmp);
+        PinLogW(L"ini reconcile write fail path=%ls", path);
+    }
+    free(data);
+    free(out);
 }
 
 // 重扫并写回 ini；成功返回 TRUE。
@@ -2565,9 +3295,8 @@ static void SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLO
     SIZE_T got = ReadObjPrefix(h, svcObj, obj, sizeof(obj));
     if (got < 12 || !ObjHasName(h, obj, got)) return;
     if (!voff) voff = DEFAULT_SVC_VALUE_OFF;
-    // 12.x 的主判据是 +0x10/+0x14 的 bool 对（浮点视图/整数视图），和 macOS
-    // 版一致；+voff 三元组只在布局匹配时作为附加视图写入，布局不符也不会
-    // 挡住 +0x14 的归零。
+    // 12.x 的主判据是 +0x10/+0x14 的 bool 对（浮点视图/整数视图）；+voff
+    // 三元组只在布局匹配时作为附加视图写入，布局不符也不会挡住 +0x14 的归零。
     DWORD pair[2] = { 0, 0 };
     SIZE_T pg = 0;
     BOOL havePair = ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + 0x10, pair, sizeof(pair), &pg)
@@ -2635,6 +3364,8 @@ static void SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLO
 // 随后很快烘焙模型/材质状态。主线程每 256 次默认值写入才归一化一次，慢机器
 // 上可能晚于烘焙（缺胳膊/坐骑不恢复）。独立线程在前 1.2 秒紧凑轮询，对象一
 // 出现立刻归零，命中后再保持 500ms；机器快慢都覆盖。
+// “出生时已非 0”只按进程记录；是否提示注入还要看该进程写线程的最终回读，
+// 单纯晚读但已归一化的快机器不再误报。
 typedef struct { DWORD pid; BYTE *base; DWORD svcRva; DWORD svcValueOff; DWORD defaultRva; BOOL fullViews; } SvcProbeArg;
 
 static DWORD WINAPI SvcProbeThread(LPVOID param) {
@@ -2668,7 +3399,7 @@ static DWORD WINAPI SvcProbeThread(LPVOID param) {
                 hit = TRUE;
                 hitAt = now;
                 if (haveOld && !(oldv[0] == 0 && oldv[1] == 0 && oldv[2] == 0))
-                    InterlockedExchange(&g_svcBirthBad, 1);
+                    PinSetSvcBirthBad(a->pid);
                 if (haveOld) {
                     int f = (oldv[0] == 0x3F800000) ? 1 : (oldv[0] == 0 ? 0 : -1);
                     PinLog("svc probe pid=%lu hit delta=%lldms old=%d/%lu/%lu db=%d",
@@ -2787,23 +3518,6 @@ static BOOL InjectSvcWriter(DWORD pid, BYTE *base, DWORD svcRva, DWORD defaultRv
 }
 
 typedef struct { DWORD pid; BYTE *base; DWORD svcRva; DWORD defaultRva; DWORD voff; BOOL fullViews; } InjectArg;
-
-typedef struct { int kind; wchar_t path[1024]; } InjectRevertArg;
-
-static DWORD WINAPI InjectRevertThread(LPVOID param) {
-    InjectRevertArg *a = (InjectRevertArg*)param;
-    Sleep(60000);
-    if (g_autoInjectPending && !g_gameSeenAfterHint) {
-        g_injectAllowed = FALSE;
-        const ClientOffsets *off = OffForKind((ClientKind)a->kind);
-        if (off) SaveOffsets((ClientKind)a->kind, off, a->path[0] ? a->path : NULL);
-        PinLog("auto inject revert kind=%d", a->kind);
-        LogMsg(L"注入模式已恢复默认（一分钟内没有重开游戏）");
-    }
-    InterlockedExchange(&g_autoInjectPending, 0);
-    free(a);
-    return 0;
-}
 
 static DWORD WINAPI InjectThread(LPVOID param) {
     InjectArg *a = (InjectArg*)param;
@@ -2934,16 +3648,24 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
     ClientKind kind = havePath ? KindFromPath(path) : CK_RETAIL;
     PinLogW(L"pin exe=%ls pid=%lu", havePath ? path : L"?", (unsigned long)pid);
     VerifyUpdate(pid, (int)kind, 0, 0, 0, 0);  // 先登记类型，校验期间界面按“待定”处理
-    // 客户端版本变了：旧 inject 不再沿用，等自动开关重新判断。
-    if (g_injectAllowed && havePath) {
-        wchar_t curVer[64] = L"", recVer[64] = L"", recSha[80] = L"";
+    // 记录构建 vs 实际 exe 版本：不一致说明客户端更新或回退，偏移按未适配重扫。
+    wchar_t curVer[64] = L"", recVer[64] = L"", recSha[80] = L"";
+    BOOL buildChanged = FALSE;
+    if (havePath) {
         GetExeVersion(path, curVer, 64);
+        if (!curVer[0]) PinLog("build version unreadable pid=%lu", (unsigned long)pid);
         if (curVer[0] && ReadRecordedBuild(kind, recVer, 64, recSha, 80) && recVer[0] &&
-            _wcsicmp(recVer, curVer) != 0) {
-            g_injectAllowed = FALSE;
-            PinLog("inject reset build pid=%lu rec=%ls cur=%ls",
+            !ClientVersionSame(recVer, curVer)) {
+            buildChanged = TRUE;
+            PinLog("build changed pid=%lu rec=%ls cur=%ls",
                    (unsigned long)pid, recVer, curVer);
         }
+    }
+    // 客户端版本变了：旧 inject 不再沿用，等自动开关重新判断。
+    if (g_injectAllowed && buildChanged) {
+        g_injectAllowed = FALSE;
+        PinLog("inject reset build pid=%lu rec=%ls cur=%ls",
+               (unsigned long)pid, recVer, curVer);
     }
     const ClientOffsets *off = OffForKind(kind);
     if (!off) {
@@ -2998,7 +3720,7 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
     }
     // 版本保护：注册代码处应为 sete bl (0F 94 C3)。.text 在启动早期是加密的
     // （实测约 190ms 才解密，期间还会短暂不可读），不能只查一瞬间：
-    // 轮询到解密后再校验，超时仍不符才按未适配跳过。
+    // 轮询到解密后再校验。exe 版本变了（更新或回退）直接重扫。
     {
         DWORD sigRva = off->sig_rva;
         BOOL ok = FALSE;
@@ -3013,36 +3735,42 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
             }
             if (WaitForSingleObject(h, 10) == WAIT_OBJECT_0) break;
         }
-        if (!ok) {
-            // 客户端更新后偏移失效：自动重扫新版本并写回 ini（自更新开着时会走到）。
-            PinLog("rescan begin kind=%d pid=%lu", (int)kind, (unsigned long)pid);
+        if (buildChanged || !ok) {
+            // 客户端版本变化或偏移失效：自动重扫新版本并写回 ini（自更新开着时会走到）。
+            PinLog("rescan begin kind=%d pid=%lu%s", (int)kind, (unsigned long)pid,
+                   buildChanged ? " (build changed)" : "");
             BOOL saved = FALSE;
             BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off, &saved);
             if (!scanOk) {
-                PinLog("skip unsupported build pid=%lu", (unsigned long)pid);
-                LogMsg(L"PID %lu: 未适配的客户端版本，已跳过反和谐", (unsigned long)pid);
-                VerifyUpdate(pid, (int)kind, 3, 4, 4, 4);
-                VerifyMarkLocale(pid, kind, path, havePath, FALSE);
-                CloseHandle(h);
-                return 0;
-            }
-            if (saved) {
-                PinLog("rescan saved kind=%d (build changed)", (int)kind);
-                LogMsg(L"客户端版本已更新，已重新抓取偏移：请正常退出游戏，再次进入即可生效");
+                if (!ok) {
+                    PinLog("skip unsupported build pid=%lu ver=%ls", (unsigned long)pid,
+                           curVer[0] ? curVer : L"?");
+                    LogMsg(L"PID %lu: 未适配的客户端版本，已跳过反和谐", (unsigned long)pid);
+                    VerifyUpdate(pid, (int)kind, 3, 4, 4, 4);
+                    VerifyMarkLocale(pid, kind, path, havePath, FALSE);
+                    CloseHandle(h);
+                    return 0;
+                }
+                // 版本对不上但重扫失败：旧偏移签名仍有效，本次继续用。
+                PinLog("rescan failed, keep old offsets pid=%lu", (unsigned long)pid);
+            } else if (saved) {
+                PinLog("rescan saved kind=%d ver=%ls", (int)kind, curVer[0] ? curVer : L"?");
+                LogMsg(L"客户端版本已变化，已重新抓取偏移：请正常退出游戏，再次进入即可生效");
                 PostToast(TOAST_CLIENT_UPDATED);
                 VerifyUpdate(pid, (int)kind, 3, 2, 4, 4);
                 VerifyMarkLocale(pid, kind, path, havePath, FALSE);
                 CloseHandle(h);
                 return 0;
+            } else {
+                rva = off->uncensor_rva;  // 用刚扫到的偏移继续
+                PinLog("rescan unsaved kind=%d pid=%lu", (int)kind, (unsigned long)pid);
+                LogMsg(L"客户端版本已变化，已抓取新偏移但无法写入配置；本次直接使用新偏移");
+                ShowIniSaveWarn();
             }
-            rva = off->uncensor_rva;  // 用刚扫到的偏移继续
-            PinLog("rescan unsaved kind=%d pid=%lu", (int)kind, (unsigned long)pid);
-            LogMsg(L"客户端版本已更新，已抓取新偏移但无法写入配置；本次直接使用新偏移");
-            ShowIniSaveWarn();
         }
         // sig 与 ini 一致：客户端就是该 ini 记录的构建，直接引用记录里的
         // version / sha256，不重算 Wow.exe 哈希（100+ MB，启动窗口里不合算）。
-        if (ok) {
+        if (ok && !buildChanged) {
             wchar_t bver[64] = L"?", bsha[80] = L"?";
             if (ReadRecordedBuild(kind, bver, 64, bsha, 80))
                 PinLog("build pid=%lu version=%ls sha256=%ls (ini record)",
@@ -3155,7 +3883,7 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
     VerifyUpdate(pid, (int)kind, 1, 0, 0, 0);
     // 载入界面只在正式服 + textLocale=zhCN 时适用；其余客户端标记为不适用。
     VerifyMarkLocale(pid, kind, path, havePath, FALSE);
-    // 进程内注入：默认关闭，需在 INI 里设置 inject = 1 显式开启。
+    // 进程内注入：默认关闭；在设置菜单或 [settings] 里 inject = 1 显式开启（并写入 inject_ver）。
     if (g_injectAllowed) {
         InjectArg *ia = (InjectArg*)malloc(sizeof(InjectArg));
         if (ia) {
@@ -3298,19 +4026,12 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
     }
     PinLog("verify pid=%lu default=%d cvar=%d val=%u/%u/%u",
            (unsigned long)pid, vDefault, vCvar, cur[0], cur[1], cur[2]);
-    if (!g_injectAllowed && !g_injectManualOff && g_svcBirthBad && InterlockedExchange(&g_injectHintShown, 1) == 0) {
-        g_injectAllowed = TRUE;
-        InterlockedExchange(&g_gameSeenAfterHint, 0);
-        InterlockedExchange(&g_autoInjectPending, 1);
-        SaveOffsets(kind, off, havePath ? path : NULL);
-        InjectRevertArg *ra = (InjectRevertArg*)malloc(sizeof(InjectRevertArg));
-        if (ra) {
-            ra->kind = (int)kind;
-            wcscpy(ra->path, havePath ? path : L"");
-            HANDLE rt = CreateThread(NULL, 0, InjectRevertThread, ra, 0, NULL);
-            if (rt) CloseHandle(rt); else free(ra);
-        }
-        LogMsg(L"机器较慢，已自动开启注入模式（一分钟内重开游戏生效）");
+    // 只有“该进程对象出生时已非 0”且最终回读没通过（默认值字节/服务对象视图），
+    // 才提示注入；只置推荐标志，不自动改设置，选择权留给用户。
+    if (!g_injectAllowed && !g_injectManualOff && (vDefault != 1 || vCvar != 1) &&
+        PinGetSvcBirthBad(pid) && InterlockedExchange(&g_injectHintShown, 1) == 0) {
+        InterlockedExchange(&g_injectRecommended, 1);
+        LogMsg(L"默认值未抢到启动窗口，建议到设置开启「注入模式」（下次启动游戏生效）");
         PostToast(TOAST_INJECT_HINT);
     }
     VerifyUpdate(pid, (int)kind, 1, 0, vDefault, vCvar);
@@ -3458,7 +4179,6 @@ static BOOL PinOnce(DWORD pid) {
             return FALSE;
         }
     } else {
-        if (g_autoInjectPending) InterlockedExchange(&g_gameSeenAfterHint, 1);
         if (g_pinN >= MAX_PROC) {
             // 表满说明同时运行的客户端已达到跟踪上限；不能挤掉活进程的记录，
             // 否则被挤掉的进程会被看门狗重复 pin，线程无限叠加。
@@ -3480,6 +4200,7 @@ static BOOL PinOnce(DWORD pid) {
         g_pinPids[idx].antiState = 0;
         g_pinPids[idx].antiCode = 0;
         g_pinPids[idx].probeDone = FALSE;
+        g_pinPids[idx].svcBirthBad = FALSE;
     }
     g_pinPids[idx].active = TRUE;
     g_pinPids[idx].lastTry = now;
@@ -3520,6 +4241,8 @@ static void ResetTarget(int slot, DWORD pid, ULONGLONG st) {
     g_targets[slot].target = TargetForProcess(st);
     g_targets[slot].parsedDone = FALSE;
     g_targets[slot].t2Scan = FALSE;
+    g_targets[slot].anchorRun = FALSE;
+    g_targets[slot].cancel = 0;
 }
 static void PatchAll(void) {
     EnterCriticalSection(&g_patchCS);
@@ -3591,6 +4314,8 @@ static void PatchAll(void) {
                         if (job) {
                             job->pid = pids[i];
                             job->target = TargetForProcess(st);
+                            job->kind = CK_RETAIL;
+                            job->startFt = st;
                             job->verifyOnly = TRUE;
                             // 重启后的一次性状态重探测不受 2 分钟限制；其余按进程启动时刻封顶。
                             if (ProcExistedBeforeApp(st)) {
@@ -3666,6 +4391,8 @@ static void PatchAll(void) {
             if (!job) break;
             job->pid = g_targets[idx].pid;
             job->target = g_targets[idx].target;
+            job->kind = CK_RETAIL;
+            job->startFt = g_targets[idx].startTime;
             job->verifyOnly = FALSE;
             {
                 ULONGLONG ageMs = nowFile > g_targets[idx].startTime
@@ -4576,7 +5303,7 @@ static void ShowToastId(int id) {
         g_toastBody = L"请正常退出游戏，再次进入即可生效。";
         break;
     case TOAST_CLIENT_UPDATED:
-        g_toastTitle = L"客户端版本已更新";
+        g_toastTitle = L"客户端版本已变化";
         g_toastBody = L"已重新抓取偏移，请退出游戏后重新进入。";
         break;
     case TOAST_QQ_COPIED:
@@ -4588,8 +5315,8 @@ static void ShowToastId(int id) {
         g_toastBody = L"请完全退出游戏和本程序，再右键本程序选择「以管理员身份运行」；游戏和战网若已提权，本程序也必须提权。";
         break;
     case TOAST_INJECT_HINT:
-        g_toastTitle = L"已自动开启注入模式";
-        g_toastBody = L"机器较慢，请在一分钟内重开游戏；超时会恢复默认。注入可能需给杀软加白名单。";
+        g_toastTitle = L"建议开启注入模式";
+        g_toastBody = L"默认值未抢到启动窗口。请到设置（齿轮）开启「注入模式」，下次启动游戏生效。注入可能需给杀软加白名单。";
         break;
     case TOAST_INJECT_ON:
         g_toastTitle = L"已开启注入模式";
@@ -4654,7 +5381,7 @@ static void ToggleInjectMode(void) {
     BOOL on = g_injectAllowed ? FALSE : TRUE;
     g_injectAllowed = on;
     g_injectManualOff = on ? FALSE : TRUE;
-    InterlockedExchange(&g_autoInjectPending, 0);  // 手动选择优先，取消自动回退
+    InterlockedExchange(&g_injectRecommended, 0);  // 用户已手动选择，清掉推荐标记
     const wchar_t *ini = g_iniActivePath[0] ? g_iniActivePath : g_iniCachePath;
     BOOL saved = IniWriteSettings(ini, on, g_exitAfterGame);
     PinLog("inject manual on=%d saved=%d ini=%ls", (int)on, (int)saved,
@@ -4686,8 +5413,10 @@ static void ShowFeedbackMenu(HWND h) {
     if (!menu) return;
     AppendMenuW(menu, MF_STRING | (g_exitAfterGame ? MF_CHECKED : 0),
                 IDM_EXIT_AFTER_GAME, L"游戏正常运行 2 分钟后退出");
+    const wchar_t *injLabel = (!g_injectAllowed && g_injectRecommended)
+                                  ? L"注入模式（建议开启）" : L"注入模式";
     AppendMenuW(menu, MF_STRING | (g_injectAllowed ? MF_CHECKED : 0),
-                IDM_INJECT_TOGGLE, L"注入模式");
+                IDM_INJECT_TOGGLE, injLabel);
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, IDM_FEEDBACK_GITHUB, L"新建 GitHub Issue");
     AppendMenuW(menu, MF_STRING, IDM_FEEDBACK_QQ, L"QQ 群 339651215（复制群号）");
