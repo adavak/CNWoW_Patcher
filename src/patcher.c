@@ -67,19 +67,25 @@
 #define IDM_FEEDBACK_LOG    2102
 #define IDM_INJECT_TOGGLE   2103
 #define IDM_EXIT_AFTER_GAME 2104
+#define IDM_AUTOSTART_TOGGLE 2105
 #define EXIT_AFTER_GAME_SECS 120
 
 #define WM_TRAYICON  (WM_APP + 1)
 #define WM_APP_LOG   (WM_APP + 3)
 #define WM_SHOW_EXISTING (WM_APP + 4)
 #define WM_SHOW_TOAST (WM_APP + 5)
+
+// 开机自启动：当前用户「启动」目录里的快捷方式（不写注册表，删除即还原）。
+#define AUTOSTART_LNK_NAME L"CN-WoW Patcher.lnk"
+#define AUTOSTART_DESC     L"CN-WoW Patcher"
 #define TIMER_TOAST_SLIDE 1
 #define TIMER_TOAST_HIDE  2
 #define TOAST_W 580
 #define TOAST_H 104
 enum { TOAST_INI_WARN, TOAST_OFFSETS_CAPTURED, TOAST_CLIENT_UPDATED,
        TOAST_QQ_COPIED, TOAST_QQ_FAILED, TOAST_ADMIN_REQUIRED, TOAST_INJECT_HINT,
-       TOAST_INJECT_ON, TOAST_INJECT_OFF, TOAST_EXIT_ON, TOAST_EXIT_OFF, TOAST_SETTINGS_WARN };
+       TOAST_INJECT_ON, TOAST_INJECT_OFF, TOAST_EXIT_ON, TOAST_EXIT_OFF, TOAST_SETTINGS_WARN,
+       TOAST_AUTOSTART_ON, TOAST_AUTOSTART_OFF, TOAST_AUTOSTART_FAIL };
 #define TIMER_SLIDE  2
 #define TIMER_CLOSE  3
 #define TIMER_BREATH 4
@@ -102,6 +108,8 @@ static HBRUSH g_brBG, g_brPanel;
 static int g_dpi = 96;
 static int Dpi(int v) { return MulDiv(v, g_dpi, 96); }
 static NOTIFYICONDATAW g_nid;
+static BOOL g_autoStart = FALSE;       // 开机自启动（启动目录快捷方式存在即开启）
+static BOOL g_startHidden = FALSE;     // 以 --tray 启动：直接驻留托盘
 static volatile BOOL g_gameRunning = FALSE;
 static BOOL g_logOpen = FALSE;
 static BOOL g_logPending = FALSE; // Protected by g_logCS along with g_logOpen.
@@ -5436,6 +5444,18 @@ static void ShowToastId(int id) {
         g_toastTitle = L"无法保存设置";
         g_toastBody = L"无法写入配置（%LOCALAPPDATA%\\CN-WoW Patcher）。本次仍会生效，下次启动不会保留。";
         break;
+    case TOAST_AUTOSTART_ON:
+        g_toastTitle = L"已开启开机自启动";
+        g_toastBody = L"已在「启动」目录创建快捷方式（不写注册表），登录后静默进托盘。";
+        break;
+    case TOAST_AUTOSTART_OFF:
+        g_toastTitle = L"已关闭开机自启动";
+        g_toastBody = L"已删除「启动」目录里的快捷方式，不写注册表。";
+        break;
+    case TOAST_AUTOSTART_FAIL:
+        g_toastTitle = L"无法设置开机自启动";
+        g_toastBody = L"创建「启动」目录快捷方式失败，可能被安全软件拦截。可手动把快捷方式放进该目录。";
+        break;
     }
     if (!g_toast) {
         g_toast = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
@@ -5486,6 +5506,136 @@ static BOOL CopyTextToClipboard(const wchar_t *s) {
     return copied;
 }
 
+// ---- 开机自启动（当前用户「启动」目录里的快捷方式）----
+// Windows 没有“只读本目录”的自启动机制。最小侵入的做法是往
+// %APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup 放一个指向本程序的
+// .lnk：不写注册表、不需要管理员、不改系统设置，删掉该快捷方式即完全还原。
+static const GUID kClsidShellLink = {0x00021401,0x0000,0x0000,{0xC0,0,0,0,0,0,0,0x46}};
+static const GUID kIidShellLinkW  = {0x000214F9,0x0000,0x0000,{0xC0,0,0,0,0,0,0,0x46}};
+static const GUID kIidPersistFile = {0x0000010B,0x0000,0x0000,{0xC0,0,0,0,0,0,0,0x46}};
+
+static void GetSelfPath(wchar_t *buf, int cap) {
+    if (!buf || cap <= 0) return;
+    buf[0] = 0;
+    DWORD n = GetModuleFileNameW(NULL, buf, (DWORD)cap);
+    if (!n || n >= (DWORD)cap) buf[0] = 0;
+}
+static BOOL GetStartupDir(wchar_t *dir, int cap) {
+    if (!dir || cap <= 0) return FALSE;
+    dir[0] = 0;
+    if (SHGetFolderPathW(NULL, CSIDL_STARTUP, NULL, SHGFP_TYPE_CURRENT, dir) != S_OK) {
+        dir[0] = 0;
+        return FALSE;
+    }
+    return dir[0] != 0;
+}
+// 启动目录里的快捷方式路径；目录名可能被系统本地化，一律用 API 取。
+static BOOL AutoStartLnkPath(wchar_t *out, int cap) {
+    if (!out || cap <= 0) return FALSE;
+    out[0] = 0;
+    wchar_t dir[MAX_PATH] = L"";
+    if (!GetStartupDir(dir, MAX_PATH)) return FALSE;
+    _snwprintf(out, cap, L"%ls\\%ls", dir, AUTOSTART_LNK_NAME);
+    out[cap - 1] = 0;
+    return out[0] != 0;
+}
+// 快捷方式写入/读取：不依赖 uuid.lib（GUID 本地定义），不新增链接库。
+static BOOL ShortcutWrite(const wchar_t *lnk, const wchar_t *target, const wchar_t *args) {
+    if (!lnk || !lnk[0] || !target || !target[0]) return FALSE;
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return FALSE;
+    BOOL weInit = (hr == S_OK || hr == S_FALSE);
+    BOOL ok = FALSE;
+    IShellLinkW *sl = NULL;
+    if (SUCCEEDED(CoCreateInstance(&kClsidShellLink, NULL, CLSCTX_INPROC_SERVER,
+                                  &kIidShellLinkW, (void**)&sl)) && sl) {
+        wchar_t work[1200] = L"";
+        wcsncpy(work, target, 1199);
+        wchar_t *slash = wcsrchr(work, L'\\');
+        if (slash) *slash = 0;
+        sl->lpVtbl->SetPath(sl, target);
+        if (args && args[0]) sl->lpVtbl->SetArguments(sl, args);
+        if (work[0]) sl->lpVtbl->SetWorkingDirectory(sl, work);
+        sl->lpVtbl->SetIconLocation(sl, target, 0);
+        sl->lpVtbl->SetDescription(sl, AUTOSTART_DESC);
+        IPersistFile *pf = NULL;
+        if (SUCCEEDED(sl->lpVtbl->QueryInterface(sl, &kIidPersistFile, (void**)&pf)) && pf) {
+            ok = SUCCEEDED(pf->lpVtbl->Save(pf, lnk, TRUE));
+            pf->lpVtbl->Release(pf);
+        }
+        sl->lpVtbl->Release(sl);
+    }
+    if (weInit) CoUninitialize();
+    return ok;
+}
+static BOOL ShortcutRead(const wchar_t *lnk, wchar_t *target, int cap,
+                         wchar_t *args, int argCap) {
+    if (!lnk || !lnk[0] || !target || cap <= 0) return FALSE;
+    target[0] = 0;
+    if (args && argCap > 0) args[0] = 0;
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return FALSE;
+    BOOL weInit = (hr == S_OK || hr == S_FALSE);
+    BOOL ok = FALSE;
+    IShellLinkW *sl = NULL;
+    if (SUCCEEDED(CoCreateInstance(&kClsidShellLink, NULL, CLSCTX_INPROC_SERVER,
+                                  &kIidShellLinkW, (void**)&sl)) && sl) {
+        IPersistFile *pf = NULL;
+        if (SUCCEEDED(sl->lpVtbl->QueryInterface(sl, &kIidPersistFile, (void**)&pf)) && pf) {
+            if (SUCCEEDED(pf->lpVtbl->Load(pf, lnk, STGM_READ))) {
+                WIN32_FIND_DATAW fd;
+                if (SUCCEEDED(sl->lpVtbl->GetPath(sl, target, cap, &fd, SLGP_RAWPATH)) && target[0]) {
+                    if (args && argCap > 0) sl->lpVtbl->GetArguments(sl, args, argCap);
+                    ok = TRUE;
+                }
+            }
+            pf->lpVtbl->Release(pf);
+        }
+        sl->lpVtbl->Release(sl);
+    }
+    if (weInit) CoUninitialize();
+    return ok;
+}
+static BOOL AutoStartSet(BOOL on) {
+    wchar_t lnk[MAX_PATH] = L"";
+    if (!AutoStartLnkPath(lnk, MAX_PATH)) return FALSE;
+    if (!on) {
+        if (DeleteFileW(lnk)) return TRUE;
+        return GetLastError() == ERROR_FILE_NOT_FOUND;
+    }
+    wchar_t self[1200] = L"";
+    GetSelfPath(self, 1200);
+    if (!self[0]) return FALSE;
+    return ShortcutWrite(lnk, self, L"--tray");
+}
+// 启动时读一次开关状态；exe 被移动/改名后重建快捷方式，避免开机仍指向旧路径。
+static void AutoStartLoad(void) {
+    wchar_t lnk[MAX_PATH] = L"", self[1200] = L"", target[1200] = L"";
+    if (!AutoStartLnkPath(lnk, MAX_PATH)) return;
+    if (GetFileAttributesW(lnk) == INVALID_FILE_ATTRIBUTES) return;
+    g_autoStart = TRUE;
+    GetSelfPath(self, 1200);
+    if (!self[0]) return;
+    if (ShortcutRead(lnk, target, 1200, NULL, 0) && _wcsicmp(target, self) != 0) {
+        if (AutoStartSet(TRUE)) PinLogW(L"autostart shortcut refreshed: %ls", lnk);
+    }
+    PinLog("autostart loaded on=1");
+}
+static void ToggleAutoStart(void) {
+    BOOL on = g_autoStart ? FALSE : TRUE;
+    if (!AutoStartSet(on)) {
+        PinLog("autostart set on=%d failed", (int)on);
+        LogMsg(L"开机自启动设置失败");
+        ShowToastId(TOAST_AUTOSTART_FAIL);
+        return;
+    }
+    g_autoStart = on;
+    if (g_lblHint) InvalidateRect(g_lblHint, NULL, FALSE);
+    PinLog("autostart manual on=%d", (int)on);
+    LogMsg(on ? L"开机自启动已开启" : L"开机自启动已关闭");
+    ShowToastId(on ? TOAST_AUTOSTART_ON : TOAST_AUTOSTART_OFF);
+}
+
 static void ToggleInjectMode(void) {
     BOOL on = g_injectAllowed ? FALSE : TRUE;
     g_injectAllowed = on;
@@ -5526,6 +5676,8 @@ static void ShowFeedbackMenu(HWND h) {
                                   ? L"注入模式（建议开启）" : L"注入模式";
     AppendMenuW(menu, MF_STRING | (g_injectAllowed ? MF_CHECKED : 0),
                 IDM_INJECT_TOGGLE, injLabel);
+    AppendMenuW(menu, MF_STRING | (g_autoStart ? MF_CHECKED : 0),
+                IDM_AUTOSTART_TOGGLE, L"开机自启动（托盘运行）");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, IDM_FEEDBACK_GITHUB, L"新建 GitHub Issue");
     AppendMenuW(menu, MF_STRING, IDM_FEEDBACK_QQ, L"QQ 群 339651215（复制群号）");
@@ -5552,6 +5704,8 @@ static void ShowFeedbackMenu(HWND h) {
         ToggleInjectMode();
     } else if (cmd == IDM_EXIT_AFTER_GAME) {
         ToggleExitAfterGame();
+    } else if (cmd == IDM_AUTOSTART_TOGGLE) {
+        ToggleAutoStart();
     }
 }
 
@@ -5799,6 +5953,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_nid.hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
         _snwprintf(g_nid.szTip, ARRAYSIZE(g_nid.szTip) - 1, L"CN-WoW Patcher " APP_VER L" - %ls", kWaitText);
         g_nid.szTip[ARRAYSIZE(g_nid.szTip) - 1] = 0;
+        AutoStartLoad();
 
         {
             HICON hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
@@ -5960,7 +6115,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (bw < 1 || bh < 1) return TRUE;
             const int SS = 4;
             // 与混乱图标一致：默认白色，任一项设置偏离默认才显示金色。
-            COLORREF gc = (g_injectAllowed || g_exitAfterGame) ? COL_GOLD : COL_TEXT;
+            COLORREF gc = (g_injectAllowed || g_exitAfterGame || g_autoStart) ? COL_GOLD : COL_TEXT;
             HDC mem = CreateCompatibleDC(hdc);
             HBITMAP bmp = mem ? CreateCompatibleBitmap(hdc, bw * SS, bh * SS) : NULL;
             if (mem && bmp) {
@@ -6175,6 +6330,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (LOWORD(lp) == WM_RBUTTONUP) {
             HMENU menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING, 1, L"显示窗口");
+            AppendMenuW(menu, MF_STRING | (g_autoStart ? MF_CHECKED : 0),
+                        3, L"开机自启动（托盘运行）");
             AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(menu, MF_STRING, 2, L"彻底退出");
             POINT pt; GetCursorPos(&pt);
@@ -6182,6 +6339,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int r = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
             DestroyMenu(menu);
             if (r == 1) { ShowWindow(hwnd, SW_SHOW); SetForegroundWindow(hwnd); TrayHide(); }
+            else if (r == 3) { ToggleAutoStart(); }
             else if (r == 2) { DestroyWindow(hwnd); }
         } else if (LOWORD(lp) == WM_LBUTTONDBLCLK) {
             ShowWindow(hwnd, SW_SHOW); SetForegroundWindow(hwnd); TrayHide();
@@ -6245,8 +6403,25 @@ static LRESULT CALLBACK LogWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
+// --tray / -tray / /tray / --minimized：开机自启动和计划任务用它静默驻留托盘。
+static BOOL HasTrayArg(LPCWSTR cmdLine) {
+    if (!cmdLine || !cmdLine[0]) return FALSE;
+    int argc = 0;
+    LPWSTR *argv = CommandLineToArgvW(cmdLine, &argc);
+    if (!argv) return FALSE;
+    BOOL found = FALSE;
+    for (int i = 0; i < argc && !found; i++) {
+        const wchar_t *a = argv[i];
+        while (*a == L'-' || *a == L'/') a++;
+        if (_wcsicmp(a, L"tray") == 0 || _wcsicmp(a, L"minimized") == 0) found = TRUE;
+    }
+    LocalFree(argv);
+    return found;
+}
+
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int) {
     GetSystemTimeAsFileTime(&g_appStartFt);
+    g_startHidden = HasTrayArg(cmdLine);
     // 单实例：第二次启动只把已有窗口叫出来，避免多个实例同时写游戏内存。
     HANDLE instMutex = CreateMutexW(NULL, TRUE, L"Local\\CNWoWPatcher_SingleInstance");
     if (instMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -6255,7 +6430,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
             existing = FindWindowW(L"CNWoWPatcherMain", NULL);
             if (!existing) Sleep(50);
         }
-        if (existing) {
+        // 静默启动（开机自启动）时不要打扰已经在后台运行的实例。
+        if (existing && !g_startHidden) {
             ShowWindow(existing, SW_SHOW);
             ShowWindow(existing, SW_RESTORE);
             SetForegroundWindow(existing);
@@ -6326,15 +6502,21 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         CW_USEDEFAULT, CW_USEDEFAULT, Dpi(720), Dpi(400), NULL, NULL, hInst, NULL);
     if (!hwnd) return 0;
     SetDarkTitle(hwnd);
-    ShowWindow(hwnd, SW_SHOW);
+    if (g_startHidden) {
+        // 开机自启动：驻留托盘，不弹主窗口、不抢焦点。
+        TrayShow();
+        PinLog("start hidden to tray");
+    } else {
+        ShowWindow(hwnd, SW_SHOW);
 
-    {
-        int sw = GetSystemMetrics(SM_CXSCREEN);
-        int sh = GetSystemMetrics(SM_CYSCREEN);
-        RECT wr;
-        GetWindowRect(hwnd, &wr);
-        int w = wr.right - wr.left, h = wr.bottom - wr.top;
-        SetWindowPos(hwnd, NULL, (sw - w) / 2, (sh - h) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        {
+            int sw = GetSystemMetrics(SM_CXSCREEN);
+            int sh = GetSystemMetrics(SM_CYSCREEN);
+            RECT wr;
+            GetWindowRect(hwnd, &wr);
+            int w = wr.right - wr.left, h = wr.bottom - wr.top;
+            SetWindowPos(hwnd, NULL, (sw - w) / 2, (sh - h) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        }
     }
 
     MSG msg;

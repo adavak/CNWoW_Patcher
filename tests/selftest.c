@@ -189,6 +189,26 @@ int main(void) {
         DeleteFileW(tmpIni);
     }
     {
+        // 绿色自启动：启动目录里的快捷方式（不写注册表）。用临时 .lnk 验证读写，
+        // 不碰真实的启动目录。
+        wchar_t tmp[MAX_PATH] = L"", lnk[MAX_PATH] = L"", self[MAX_PATH] = L"";
+        wchar_t tgt[MAX_PATH] = L"", args[64] = L"", path[MAX_PATH] = L"";
+        GetTempPathW(MAX_PATH, tmp);
+        swprintf(lnk, MAX_PATH, L"%ls\\cnwow_selftest_autostart.lnk", tmp);
+        DeleteFileW(lnk);
+        GetModuleFileNameW(NULL, self, MAX_PATH);
+        check(ShortcutWrite(lnk, self, L"--tray"), "autostart: shortcut written");
+        check(ShortcutRead(lnk, tgt, MAX_PATH, args, 64) && _wcsicmp(tgt, self) == 0,
+              "autostart: shortcut target reads back");
+        check(wcscmp(args, L"--tray") == 0, "autostart: shortcut args read back");
+        check(AutoStartLnkPath(path, MAX_PATH) &&
+              wcsstr(path, L"Startup\\CN-WoW Patcher.lnk") != NULL,
+              "autostart: shortcut lives in Startup folder");
+        DeleteFileW(lnk);
+        check(GetFileAttributesW(lnk) == INVALID_FILE_ATTRIBUTES,
+              "autostart: removing shortcut restores state");
+    }
+    {
         // exe 更新：settings 保留，其它段按内置重置；完整且比内置新的段保留，
         // 缺必需键的段丢弃。
         wchar_t tmpIni[512] = L"";
