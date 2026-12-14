@@ -28,7 +28,7 @@
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #endif
 
-#define APP_VER  L"v1.35.1"
+#define APP_VER  L"v1.37.0"
 #define CFG_NAME L"数据库"
 #define LogMsg(...) ((void)0)
 #define PinLog(...) ((void)0)
@@ -119,7 +119,7 @@ static BOOL ProcExistedBeforeApp(ULONGLONG procStartFt) {
 }
 // 服务对象里 overrideArchive 数值三元组的默认偏移（12.x 布局）。
 #define DEFAULT_SVC_VALUE_OFF 0x120
-static struct { DWORD pid; ULONGLONG startTime; int target; BOOL parsedDone; BOOL t2Scan; } g_targets[MAX_PROC];
+static struct { DWORD pid; ULONGLONG startTime; int target; BOOL parsedDone; BOOL t2Scan; BOOL anchorRun; } g_targets[MAX_PROC];
 static int g_targetCount = 0;
 static DWORD g_done[MAX_PROC];
 typedef struct {
@@ -883,11 +883,21 @@ static DWORD WINAPI T2ScanThread(LPVOID p) {
 
 // 全量扫描实测可达 25 秒（跨进程读内存受换页限制），放在后台线程跑，避免
 // 堵住状态轮询。同一时间只允许一个全量扫描。
+static void StartAnchorProbe(DWORD pid, int target, ULONGLONG startFt);
 typedef struct { DWORD pid; int target; BOOL verifyOnly; ULONGLONG endTick; } FullScanJob;
 static volatile LONG g_fullScanBusy = 0;
 static int g_scanTurn = 0;
 static DWORD WINAPI FullScanThread(LPVOID p) {
     FullScanJob *j = (FullScanJob*)p;
+    // 正式服载入界面：锚点探测与全堆扫描并行；命中后由探测线程记 parsedDone。
+    if (!j->verifyOnly) {
+        ULONGLONG st = 0;
+        EnterCriticalSection(&g_patchCS);
+        for (int i = 0; i < g_targetCount; i++)
+            if (g_targets[i].pid == j->pid && g_targets[i].target == j->target) { st = g_targets[i].startTime; break; }
+        LeaveCriticalSection(&g_patchCS);
+        if (st) StartAnchorProbe(j->pid, j->target, st);
+    }
     int parsedWritten = 0, parsedVerified = 0, parsedWriteFailed = 0, parsedUnread = 0;
     SIZE_T t2[4]; int t2n = 0;
     ULONGLONG t0 = GetTickCount64();
@@ -956,14 +966,14 @@ static DWORD WINAPI FullScanThread(LPVOID p) {
 // 版本相关偏移。默认值对应当前适配的客户端；exe 同目录的
 // "CN-WoW Patcher.ini" 可以覆盖，客户端更新后只改 ini 即可，不必重新编译。
 // 偏移全部留空，第一次运行时从正在运行的客户端里自动扫描并写入 ini。
-typedef struct { DWORD uncensor_rva, svc_rva, region_rva, sig_rva, svc_value_off, violence_rva; } ClientOffsets;
-static ClientOffsets g_offRetail  = { 0, 0, 0, 0, 0 };
-static ClientOffsets g_offForever = { 0, 0, 0, 0, 0 };
+typedef struct { DWORD uncensor_rva, svc_rva, region_rva, sig_rva, svc_value_off, locale_db_rva, violence_rva; } ClientOffsets;
+static ClientOffsets g_offRetail  = { 0 };
+static ClientOffsets g_offForever = { 0 };
 // 其他国服客户端同样是空配置，扫描后写入 ini；全 0 表示未适配（跳过）
-static ClientOffsets g_offClassicEra   = { 0, 0, 0, 0, 0 };  // _classic_era_  永久 60
-static ClientOffsets g_offAnniversary  = { 0, 0, 0, 0, 0 };  // _anniversary_  周年服（TBC）
-static ClientOffsets g_offClassicTitan = { 0, 0, 0, 0, 0 };  // _classic_titan_ 时光服
-static ClientOffsets g_offClassic      = { 0, 0, 0, 0, 0 };  // _classic_      熊猫人怀旧
+static ClientOffsets g_offClassicEra   = { 0 };  // _classic_era_  永久 60
+static ClientOffsets g_offAnniversary  = { 0 };  // _anniversary_  周年服（TBC）
+static ClientOffsets g_offClassicTitan = { 0 };  // _classic_titan_ 时光服
+static ClientOffsets g_offClassic      = { 0 };  // _classic_      熊猫人怀旧
 static BOOL OffReady(const ClientOffsets *o) {
     // region_rva 只用于日志探测，不参与写入；缺它不应阻止已有偏移生效。
     return o && o->uncensor_rva && o->svc_rva && o->sig_rva && o->svc_value_off;
@@ -1045,7 +1055,8 @@ typedef struct {
     char  version[32];
     char  sha256[64];
     DWORD violence_rva;     // violenceLevel 运行时全局（旧记录为 0，运行时扫描补齐）
-    BYTE  reserved1[48];
+    DWORD locale_db_rva;    // 正式服载入界面锚点（旧记录保留区为 0，运行时校准）
+    BYTE  reserved1[44];
 } DbRecord;
 #pragma pack(pop)
 typedef char DbRecordSizeCheck[(sizeof(DbRecord) == DB_REC_SIZE) ? 1 : -1];
@@ -1260,6 +1271,7 @@ static void LoadOffsets(void) {
         o->region_rva    = g_dbRecs[i].region_rva;
         o->sig_rva       = g_dbRecs[i].sig_rva;
         o->svc_value_off = g_dbRecs[i].svc_value_off;
+        o->locale_db_rva = g_dbRecs[i].locale_db_rva;
         o->violence_rva  = g_dbRecs[i].violence_rva;
         if ((g_dbRecs[i].flags & 1) && g_dbRecs[i].expan_pairs[0] && g_dbRecs[i].expan_pairs[1]) {
             g_expanPairs[0][0] = (unsigned char)(g_dbRecs[i].expan_pairs[0] >> 8);
@@ -1534,17 +1546,30 @@ static DWORD FindViolenceRva(const BYTE *tx, DWORD size) {
     return 0;
 }
 
-// 扫描并校验 violenceLevel 运行时全局：读 .text、跑特征、确认目标可写且当前值 ≤2。
+// 扫描并校验 violenceLevel 运行时全局：流式读 .text、跑特征，确认目标可写且当前值 ≤2。
 // 成功返回 TRUE，*out 为全局 RVA。正式服/无限服/经典系所有客户端共用。
 static BOOL TryScanViolenceRva(HANDLE h, BYTE *base, DWORD *out) {
     PeSection text;
     if (!GetPeSection(h, base, ".text", &text)) return FALSE;
-    BYTE *tx = ReadSection(h, base, &text);
-    if (!tx) return FALSE;
-    DWORD off = FindViolenceRva(tx, text.size);
-    free(tx);
-    if (!off) return FALSE;
-    DWORD rva = text.va + off;
+    const DWORD CH = 1024 * 1024, OV = 32;
+    BYTE *buf = (BYTE*)malloc(CH + OV);
+    if (!buf) return FALSE;
+    DWORD found = 0;
+    for (DWORD pos = 0; pos < text.size; ) {
+        DWORD chunk = text.size - pos;
+        if (chunk > CH) chunk = CH;
+        DWORD want = chunk + OV;
+        if (pos + want > text.size) want = text.size - pos;
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(h, base + text.va + pos, buf, want, &got) || got < 26) break;
+        DWORD off = FindViolenceRva(buf, (DWORD)got);
+        if (off) { found = pos + off; break; }
+        if (got < want) break;
+        pos += chunk;
+    }
+    free(buf);
+    if (!found) return FALSE;
+    DWORD rva = text.va + found;
     if (RvaWritable(h, base, rva, (DWORD)sizeof(DWORD)) == 0) return FALSE;
     DWORD cur = 0;
     if (ReadProcessMemory(h, base + rva, &cur, 4, NULL) && cur > 2) return FALSE;
@@ -1733,6 +1758,7 @@ static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
     r->region_rva    = o->region_rva;
     r->sig_rva       = o->sig_rva;
     r->svc_value_off = o->svc_value_off;
+    r->locale_db_rva = o->locale_db_rva;
     r->violence_rva  = o->violence_rva;
     if (g_expanPairsValid) {
         r->expan_pairs[0] = (WORD)((g_expanPairs[0][0] << 8) | g_expanPairs[0][1]);
@@ -1762,6 +1788,304 @@ static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
     PinLog("db saved section=%s ok=%d", name, (int)any);
     return any;
 }
+
+// ---- 正式服载入界面：DB2Storage 对象锚点直达 ----
+// 运行时描述符在堆里，但它的节点指针保存在 .data 的 DB2Storage 对象里。
+// 锚点 = 该对象存 DB2Meta_Locale 指针的字段 RVA；运行时只需读 1KB、走一层
+// 指针、用 CheckRetailDescAt 校验，避免全堆扫描。
+// 校准：.rdata 里按 Locale.db2 的 FileDataID/hash 找到 DB2Meta_Locale，再在
+// .data 里找值为 base+meta 的 qword，就是锚点字段。
+#define ANCHOR_IO_CHUNK (1024 * 1024)
+#define ANCHOR_META_FDID 0xC3BAAu
+#define ANCHOR_META_HASH 0x3F85ABB7u
+
+static BOOL IsUserPtr64(ULONGLONG p) {
+    return p >= 0x10000ULL && p < 0x0001000000000000ULL && (p & 7) == 0;
+}
+
+// 字符串指针不要求 8 字节对齐（DB2Meta 的 name 指针实测 4 字节对齐）。
+static BOOL IsUserPtr64Any(ULONGLONG p) {
+    return p >= 0x10000ULL && p < 0x0001000000000000ULL;
+}
+
+static BOOL AnchorLocaleReady(void) {
+    return g_offRetail.locale_db_rva != 0;
+}
+
+static ULONGLONG ProcAgeMsFromFt(ULONGLONG startFt) {
+    if (!startFt) return 0;
+    FILETIME nft; GetSystemTimeAsFileTime(&nft);
+    ULONGLONG now = ((ULONGLONG)nft.dwHighDateTime << 32) | nft.dwLowDateTime;
+    return now > startFt ? (now - startFt) / 10000 : 0;
+}
+
+// 扫描一个 1KB 节点；命中描述符时按 verifyOnly 写/验。返回是否命中。
+static BOOL AnchorScanNode(HANDLE h, const BYTE *buf, SIZE_T size, int target, BOOL verifyOnly,
+                           int *w, int *v, int *f, int *u) {
+    int lw = 0, lv = 0, lf = 0, lu = 0;
+    for (SIZE_T p = 0; p + 0x70 <= size; p += 4)
+        CheckRetailDescAt(h, buf, size, target, p, &lw, &lv, &lf, &lu, verifyOnly);
+    *w += lw; *v += lv; *f += lf; *u += lu;
+    return (lw || lv || lf || lu) != 0;
+}
+
+// 从锚点字段读 1KB，depth=1、budget=64 跟随指针，逐节点校验描述符。
+static BOOL AnchorBfsAt(HANDLE h, BYTE *base, DWORD anchorRva, int target, BOOL verifyOnly,
+                        int *pw, int *pv, int *pf, int *pu, int *reads) {
+    if (!anchorRva || !base) return FALSE;
+    ULONGLONG root = (ULONGLONG)(ULONG_PTR)base + anchorRva;
+    ULONGLONG q = 0;
+    if (!ReadProcessMemory(h, (BYTE*)(ULONG_PTR)root, &q, sizeof(q), NULL) || !IsUserPtr64(q))
+        return FALSE;  // 存储对象还没构造好（或锚点已失效）
+    ULONGLONG queue[64];
+    int qh = 0, qt = 0;
+    queue[qt++] = root;
+    BOOL hit = FALSE;
+    int nread = 0;
+    while (qh < qt && nread < 64) {
+        ULONGLONG addr = queue[qh++];
+        BYTE buf[1024];
+        SIZE_T got = 0;
+        nread++;
+        if (!ReadProcessMemory(h, (BYTE*)(ULONG_PTR)addr, buf, sizeof(buf), &got) || got < 0x70)
+            continue;
+        int lw = 0, lv = 0, lf = 0, lu = 0;
+        if (AnchorScanNode(h, buf, got, target, verifyOnly, &lw, &lv, &lf, &lu)) {
+            hit = TRUE;
+            *pw += lw; *pv += lv; *pf += lf; *pu += lu;
+        }
+        if (addr != root) continue;  // 只跟一层
+        for (SIZE_T off = 0; off + 8 <= got && qt < 64; off += 8) {
+            ULONGLONG ptr = 0;
+            memcpy(&ptr, buf + off, 8);
+            if (!IsUserPtr64(ptr) || ptr == addr) continue;
+            BOOL dup = FALSE;
+            for (int k = 0; k < qt; k++) if (queue[k] == ptr) { dup = TRUE; break; }
+            if (!dup) queue[qt++] = ptr;
+        }
+    }
+    if (reads) *reads += nread;
+    return hit;
+}
+
+// 在 .rdata 里按 Locale.db2 的 FileDataID + hash 找 DB2Meta_Locale；要求唯一。
+static BOOL FindDb2MetaLocaleRva(HANDLE h, BYTE *base, DWORD *outRva) {
+    PeSection rd;
+    if (!GetPeSection(h, base, ".rdata", &rd) || !rd.size) return FALSE;
+    BYTE *buf = (BYTE*)malloc(ANCHOR_IO_CHUNK + 0x80);
+    if (!buf) return FALSE;
+    DWORD found = 0;
+    int count = 0;
+    for (DWORD off = 0; off < rd.size; ) {
+        SIZE_T want = ANCHOR_IO_CHUNK;
+        if (rd.size - off < want) want = rd.size - off;
+        SIZE_T extra = 0x80;
+        if ((SIZE_T)off + want + extra > rd.size) extra = (SIZE_T)(rd.size - off - want);
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(h, base + rd.va + off, buf, want + extra, &got) || got < 0x60) {
+            off += (DWORD)want;
+            continue;
+        }
+        for (SIZE_T i = 0; i < want && i + 0x60 <= got; i += 4) {
+            if (*(DWORD*)(buf + i) != ANCHOR_META_FDID) continue;
+            if (*(DWORD*)(buf + i + 0x54) != ANCHOR_META_HASH) continue;
+            DWORD metaRva = rd.va + off + (DWORD)i - 8;
+            ULONGLONG namePtr = 0;
+            if (!ReadProcessMemory(h, base + metaRva, &namePtr, sizeof(namePtr), NULL) ||
+                !IsUserPtr64Any(namePtr)) continue;
+            char nm[8] = {0};
+            if (!ReadProcessMemory(h, (BYTE*)(ULONG_PTR)namePtr, nm, 6, NULL)) continue;
+            if (memcmp(nm, "Locale", 6) != 0) continue;
+            if (count == 0) found = metaRva;
+            count++;
+        }
+        if (got < want + extra) break;
+        off += (DWORD)want;
+    }
+    free(buf);
+    if (count != 1) {
+        if (count > 1) PinLog("anchor meta ambiguous n=%d", count);
+        return FALSE;
+    }
+    *outRva = found;
+    return TRUE;
+}
+
+// 在模块 .data 里找值为 base+metaRva 的 qword；返回候选字段 RVA（可能有多个）。
+static int FindLocaleAnchorRvas(HANDLE h, BYTE *base, DWORD metaRva, DWORD *out, int cap) {
+    PeSection dt;
+    if (!GetPeSection(h, base, ".data", &dt) || !dt.size) return 0;
+    ULONGLONG target = (ULONGLONG)(ULONG_PTR)base + metaRva;
+    BYTE *buf = (BYTE*)malloc(ANCHOR_IO_CHUNK + 8);
+    if (!buf) return 0;
+    int n = 0;
+    for (DWORD off = 0; off < dt.size && n < cap; ) {
+        SIZE_T want = ANCHOR_IO_CHUNK;
+        if (dt.size - off < want) want = dt.size - off;
+        SIZE_T extra = 8;
+        if ((SIZE_T)off + want + extra > dt.size) extra = (SIZE_T)(dt.size - off - want);
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(h, base + dt.va + off, buf, want + extra, &got)) {
+            off += 0x1000;  // 极端情况下有不可读页，跳一页继续
+            continue;
+        }
+        for (SIZE_T i = 0; i + 8 <= want && i + 8 <= got; i += 8) {
+            ULONGLONG v = 0;
+            memcpy(&v, buf + i, 8);
+            if (v != target) continue;
+            out[n++] = dt.va + off + (DWORD)i;
+            if (n >= cap) break;
+        }
+        if (got < want + extra) break;
+        off += (DWORD)want;
+    }
+    free(buf);
+    return n;
+}
+
+// 首次/客户端更新后校准锚点：找 meta → 找字段 → 校验 → 写回数据库。
+static BOOL AnchorLocaleCalibrate(DWORD pid, ULONGLONG startFt, int target) {
+    // DB2 Locale 存储的 meta 指针实测在启动 ~605ms 写入，等到 700ms 再扫。
+    for (int i = 0; i < 40 && ProcAgeMsFromFt(startFt) < 700; i++) Sleep(20);
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE |
+                           PROCESS_VM_OPERATION | SYNCHRONIZE, FALSE, pid);
+    if (!h) return FALSE;
+    BYTE *base = FindWowModuleBaseFast(pid);
+    if (!base) { CloseHandle(h); return FALSE; }
+    DWORD metaRva = 0;
+    if (!FindDb2MetaLocaleRva(h, base, &metaRva)) {
+        PinLog("anchor calib meta fail pid=%lu", (unsigned long)pid);
+        CloseHandle(h);
+        return FALSE;
+    }
+    DWORD cands[8];
+    int nc = 0;
+    for (int attempt = 0; attempt < 10 && nc == 0; attempt++) {
+        nc = FindLocaleAnchorRvas(h, base, metaRva, cands, 8);
+        if (!nc) Sleep(100);
+    }
+    DWORD anchor = 0;
+    // 先保存候选字段（此时 DB2 Locale 的运行时映射可能还没建好，不能以一次
+    // BFS 校验失败就否决锚点）；真正写入由运行时轮询到描述符出现后再做。
+    if (nc > 0) anchor = cands[0];
+    for (int i = 0; i < nc && i < 2; i++) {
+        int w = 0, v = 0, f = 0, u = 0, reads = 0;
+        BOOL okBfs = AnchorBfsAt(h, base, cands[i], target, TRUE, &w, &v, &f, &u, &reads);
+        PinLog("anchor calib cand pid=%lu rva=0x%lX hit=%d w=%d v=%d f=%d u=%d reads=%d",
+               (unsigned long)pid, (unsigned long)cands[i], (int)okBfs, w, v, f, u, reads);
+        if (okBfs && (w || v)) { anchor = cands[i]; break; }
+    }
+    if (anchor) {
+        g_offRetail.locale_db_rva = anchor;
+        wchar_t path[1024];
+        BOOL have = GetProcessPath(pid, path, 1024);
+        BOOL saved = SaveOffsets(CK_RETAIL, &g_offRetail, have ? path : NULL);
+        PinLog("anchor calib pid=%lu meta=0x%lX anchor=0x%lX saved=%d",
+               (unsigned long)pid, (unsigned long)metaRva, (unsigned long)anchor, (int)saved);
+    } else {
+        PinLog("anchor calib fail pid=%lu meta=0x%lX cands=%d",
+               (unsigned long)pid, (unsigned long)metaRva, nc);
+    }
+    CloseHandle(h);
+    return anchor != 0;
+}
+
+typedef struct { DWORD pid; int target; ULONGLONG startFt; } AnchorJob;
+
+static void AnchorSlotDone(DWORD pid, ULONGLONG startFt, int state) {
+    EnterCriticalSection(&g_patchCS);
+    for (int i = 0; i < g_targetCount; i++) {
+        if (g_targets[i].pid == pid && g_targets[i].startTime == startFt) {
+            g_targets[i].anchorRun = FALSE;
+            if (state) g_targets[i].parsedDone = TRUE;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_patchCS);
+    if (state) VerifySetLocale(pid, state);
+}
+
+// 与全堆扫描并行的锚点探测：轮询锚点直到描述符出现，命中后写并记 parsedDone。
+static DWORD WINAPI AnchorProbeThread(LPVOID p) {
+    AnchorJob *a = (AnchorJob*)p;
+    wchar_t path[1024] = L"";
+    if (!GetProcessPath(a->pid, path, 1024) || KindFromPath(path) != CK_RETAIL)
+        goto done;
+    if (!AnchorLocaleReady())
+        AnchorLocaleCalibrate(a->pid, a->startFt, a->target);
+    if (!AnchorLocaleReady()) goto done;
+    {
+        HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE |
+                               PROCESS_VM_OPERATION | SYNCHRONIZE, FALSE, a->pid);
+        if (!h) goto done;
+        BYTE *base = FindWowModuleBaseFast(a->pid);
+        if (!base) { CloseHandle(h); goto done; }
+        DWORD rva = g_offRetail.locale_db_rva;
+        while (g_thrRunning) {
+            BOOL stop = FALSE, slotFound = FALSE;
+            EnterCriticalSection(&g_patchCS);
+            for (int i = 0; i < g_targetCount; i++) {
+                if (g_targets[i].pid == a->pid && g_targets[i].startTime == a->startFt) {
+                    slotFound = TRUE;
+                    if (g_targets[i].parsedDone) stop = TRUE;
+                    break;
+                }
+            }
+            LeaveCriticalSection(&g_patchCS);
+            if (!slotFound) break;
+            if (stop) { AnchorSlotDone(a->pid, a->startFt, 0); break; }
+            if (ProcAgeMsFromFt(a->startFt) >= PATCH_ACTIVE_MS) break;
+            int w = 0, v = 0, f = 0, u = 0, r = 0;
+            BOOL hit = AnchorBfsAt(h, base, rva, a->target, FALSE, &w, &v, &f, &u, &r);
+            if (hit && (w || v || f || u)) {
+                AnchorSlotDone(a->pid, a->startFt,
+                               v > 0 ? 1 : (f > 0 ? 5 : (u > 0 ? 3 : 2)));
+                break;
+            }
+            if (WaitForSingleObject(h, 20) == WAIT_OBJECT_0) break;
+        }
+        CloseHandle(h);
+    }
+done:
+    EnterCriticalSection(&g_patchCS);
+    for (int i = 0; i < g_targetCount; i++)
+        if (g_targets[i].pid == a->pid && g_targets[i].startTime == a->startFt) {
+            g_targets[i].anchorRun = FALSE;
+            break;
+        }
+    LeaveCriticalSection(&g_patchCS);
+    free(a);
+    return 0;
+}
+
+static void StartAnchorProbe(DWORD pid, int target, ULONGLONG startFt) {
+    if (!startFt || ProcAgeMsFromFt(startFt) >= PATCH_ACTIVE_MS) return;
+    EnterCriticalSection(&g_patchCS);
+    BOOL claimed = FALSE;
+    for (int i = 0; i < g_targetCount; i++) {
+        if (g_targets[i].pid == pid && g_targets[i].startTime == startFt) {
+            if (!g_targets[i].anchorRun) { g_targets[i].anchorRun = TRUE; claimed = TRUE; }
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_patchCS);
+    if (!claimed) return;
+    AnchorJob *a = (AnchorJob*)malloc(sizeof(AnchorJob));
+    if (a) {
+        a->pid = pid; a->target = target; a->startFt = startFt;
+        HANDLE t = CreateThread(NULL, 0, AnchorProbeThread, a, 0, NULL);
+        if (t) { CloseHandle(t); return; }
+        free(a);
+    }
+    EnterCriticalSection(&g_patchCS);
+    for (int i = 0; i < g_targetCount; i++)
+        if (g_targets[i].pid == pid && g_targets[i].startTime == startFt) {
+            g_targets[i].anchorRun = FALSE;
+            break;
+        }
+    LeaveCriticalSection(&g_patchCS);
+}
+
 // 重扫并写回 ini；成功返回 TRUE。
 static BOOL ScanAndSaveOffsets(HANDLE h, BYTE *base, ClientKind kind, const wchar_t *path, BOOL havePath, ClientOffsets *off, BOOL *saved) {
     ClientOffsets sc;
@@ -2709,6 +3033,7 @@ static void ResetTarget(int slot, DWORD pid, ULONGLONG st) {
     g_targets[slot].target = TargetForProcess(st);
     g_targets[slot].parsedDone = FALSE;
     g_targets[slot].t2Scan = FALSE;
+    g_targets[slot].anchorRun = FALSE;
 }
 static void PatchAll(void) {
     EnterCriticalSection(&g_patchCS);

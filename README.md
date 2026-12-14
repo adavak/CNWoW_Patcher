@@ -1,37 +1,23 @@
 # CN-WoW Patcher CLI
 
-国服《魔兽世界》客户端修复工具的无窗口版本：反和谐、暴力表现和正式服载入界面。C / Win32 单文件 exe，零依赖，只改内存。
+国服《魔兽世界》客户端修复工具的无窗口版本：解除模型和谐、恢复暴力表现和当前版本载入界面。C / Win32 单文件 exe，零依赖，只改内存。
 
 > 作者：Adavak　来源：https://github.com/adavak/CNWoW_Patcher　再分发请保留本人信息和来源。
 
 > 这是 `headless` 分支，只有 CLI（`CN-WoW Patcher CLI.exe`），无窗口/托盘/控制台/日志；GUI 版在 `master` 分支。
 
-## 用法
+## 使用
+
+**黑盒工坊、大脚已内置本软件功能，使用时不要重复开启；其集成的版本较旧，功能可能落后。**
+
+**推荐 Mac 用户使用：[vecelli12/CNWoW-Patcher-Mac](https://github.com/vecelli12/CNWoW-Patcher-Mac)。**
 
 运行 `CN-WoW Patcher CLI.exe`，在游戏启动前保持后台运行；无参数。
 
-- 内置偏移数据库；客户端更新后自动扫描并写回 `%LOCALAPPDATA%\CN-WoW Patcher\CN-WoW Patcher CLI.db`。
-- 游戏/战网以管理员权限运行时，CLI 也必须以管理员身份运行。
-- 默认开启正式服载入界面修复（仅正式服 + `textLocale=zhCN`）。
-- 默认锁定暴力档位 2（zhCN/koKR 默认被钳到 1）；数据库缺 `violence_rva` 时自动扫描并写回。
-
-## 时限
-
-- 反和谐写入在启动后 20 秒内完成；除暴力外，对游戏进程的读写最长到进程启动后 2 分钟。
-- exe 重启后只对已在运行的游戏做一次只读状态重探测。
-- 暴力单独设置：初始写入 2 后每 5 秒等进世界那次钳回；补写成功后 30 秒再确认，仍为 2 就停止，不再操作。
-
-## 偏移数据库
-
-发版时 `CN-WoW Patcher CLI.db` 编译进 exe 作为内置默认；自动扫描的新偏移写到 `%LOCALAPPDATA%\CN-WoW Patcher\CN-WoW Patcher CLI.db`。手动覆盖的 db 放在 exe 同目录，比缓存新才生效。
-
-二进制格式：24 字节头 + 192 字节定长记录 + CRC32，小端，零第三方依赖：
-
-```text
-header: magic[8]="CNWOWDB1", u32 version=1, u32 rec_size=192, u32 count, u32 crc32(records)
-record: name[16], u32 uncensor_rva/svc_rva/region_rva/sig_rva/svc_value_off/violence_rva,
-        u16 expan_pairs[2], u16 flags, char version[32], char sha256[64], ...
-```
+- 支持全部国服客户端；首次运行自动扫描偏移，客户端更新后自动重扫。
+- CLI 自身不限制实例数；请只运行一个，重复启动会重复写入。
+- 游戏以管理员权限运行时，CLI 也必须以管理员身份运行，否则无法写入。
+- 游戏可多开，CLI 会同时处理所有客户端。
 
 ## 编译与测试
 
@@ -44,7 +30,7 @@ gcc -O2 -mconsole -finput-charset=UTF-8 -o selftest.exe tests/selftest.c -luser3
 ./selftest.exe
 ```
 
-正式服载入界面修复固定开启。`src/patcher.c` 是 CLI 单文件实现，`tests/selftest.c` 覆盖扫描/写入逻辑；headless 分支用 `cli-v*` tag 发布。
+发布工作流打包前会跑同一套自测；headless 分支用 `v*-cli` tag 发布。
 
 ## 许可证
 

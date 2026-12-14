@@ -30,6 +30,7 @@ int main(void) {
         recs[0].svc_rva = 0x123460;
         recs[0].sig_rva = 0x123470;
         recs[0].svc_value_off = 0x120;
+        recs[0].locale_db_rva = 0x63BE818;
         recs[0].violence_rva = 0x87616B4;
         wchar_t tmpDb[512] = L"";
         DWORD tn = GetTempPathW(512, tmpDb);
@@ -39,7 +40,8 @@ int main(void) {
         DbRecord back[DB_MAX_REC];
         int bn = 0;
         check(DbRead(tmpDb, back, &bn) && bn == 1 && strcmp(back[0].name, "retail") == 0 &&
-              back[0].uncensor_rva == 0x123456 && back[0].violence_rva == 0x87616B4, "db readback");
+              back[0].uncensor_rva == 0x123456 && back[0].locale_db_rva == 0x63BE818 &&
+              back[0].violence_rva == 0x87616B4, "db readback");
         DeleteFileW(tmpDb);
         g_dbCount = 0;
         DbMerge(recs, 1);
