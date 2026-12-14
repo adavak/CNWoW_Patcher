@@ -51,7 +51,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.37.0"
+#define APP_VER  L"v1.37.2"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
@@ -2410,7 +2410,9 @@ static BOOL AnchorScanNode(HANDLE h, const BYTE *buf, SIZE_T size, int target, B
     return (lw || lv || lf || lu) != 0;
 }
 
-// 从锚点字段读 1KB，depth=1、budget=64 跟随指针，逐节点校验描述符。
+// 从锚点字段读 4KB，depth=1、budget=64 跟随指针，逐节点校验描述符。
+// 三元组在节点内的偏移随堆分配对齐漂移（实测 0x98，也可能落在 1KB 之外），
+// 1KB 窗口会漏；指针仍只跟随第一段 1KB，避免无关指针挤掉真正的存储节点。
 static BOOL AnchorBfsAt(HANDLE h, BYTE *base, DWORD anchorRva, int target, BOOL verifyOnly,
                         int *pw, int *pv, int *pf, int *pu, int *reads) {
     if (!anchorRva || !base) return FALSE;
@@ -2425,18 +2427,23 @@ static BOOL AnchorBfsAt(HANDLE h, BYTE *base, DWORD anchorRva, int target, BOOL 
     int nread = 0;
     while (qh < qt && nread < 64) {
         ULONGLONG addr = queue[qh++];
-        BYTE buf[1024];
+        BYTE buf[4096];
         SIZE_T got = 0;
         nread++;
-        if (!ReadProcessMemory(h, (BYTE*)(ULONG_PTR)addr, buf, sizeof(buf), &got) || got < 0x70)
-            continue;
+        if (!ReadProcessMemory(h, (BYTE*)(ULONG_PTR)addr, buf, sizeof(buf), &got) || got < 0x70) {
+            // 节点靠近区域边界时 4KB 可能跨到未提交页；退回原来的 1KB。
+            got = 0;
+            if (!ReadProcessMemory(h, (BYTE*)(ULONG_PTR)addr, buf, 1024, &got) || got < 0x70)
+                continue;
+        }
         int lw = 0, lv = 0, lf = 0, lu = 0;
         if (AnchorScanNode(h, buf, got, target, verifyOnly, &lw, &lv, &lf, &lu)) {
             hit = TRUE;
             *pw += lw; *pv += lv; *pf += lf; *pu += lu;
         }
         if (addr != root) continue;  // 只跟一层
-        for (SIZE_T off = 0; off + 8 <= got && qt < 64; off += 8) {
+        SIZE_T follow = got < 1024 ? got : 1024;
+        for (SIZE_T off = 0; off + 8 <= follow && qt < 64; off += 8) {
             ULONGLONG ptr = 0;
             memcpy(&ptr, buf + off, 8);
             if (!IsUserPtr64(ptr) || ptr == addr) continue;
@@ -2616,7 +2623,9 @@ static DWORD WINAPI AnchorProbeThread(LPVOID p) {
             if (g_targets[i].pid == a->pid && g_targets[i].target == a->target &&
                 g_targets[i].startTime == a->startFt) {
                 slotFound = TRUE;
-                if (g_targets[i].parsedDone || g_targets[i].cancel) done = TRUE;
+                // 只认锚点自己的命中（cancel）；全量/近窗扫描的 t3 命中写的可能是
+                // 别的 common_data 表，不能因为它就把锚点停掉。
+                if (g_targets[i].cancel) done = TRUE;
                 break;
             }
         }
