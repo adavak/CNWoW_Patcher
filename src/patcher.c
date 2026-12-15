@@ -16,6 +16,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 #include <math.h>
 #include <time.h>
 
@@ -44,7 +45,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.36.0"
+#define APP_VER  L"v1.37.5"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
@@ -85,7 +86,8 @@ static HFONT g_fontUI, g_fontTitle, g_fontSmall, g_fontMono;
 static HBRUSH g_brBG, g_brPanel;
 static NOTIFYICONDATAW g_nid;
 static volatile BOOL g_gameRunning = FALSE;
-static volatile BOOL g_logOpen = FALSE;
+static BOOL g_logOpen = FALSE;
+static BOOL g_logPending = FALSE; // Protected by g_logCS along with g_logOpen.
 static CRITICAL_SECTION g_logCS;
 static wchar_t g_logBuf[64][160];
 static int g_logCount = 0;
@@ -125,21 +127,23 @@ static wchar_t g_wordBuf[32];
 static int g_wordBufLen = 0;
 
 static void LogMsg(const wchar_t *fmt, ...) {
-    wchar_t line[160];
+    wchar_t line[ARRAYSIZE(g_logBuf[0])] = {0};
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    int prefix = swprintf(line, ARRAYSIZE(line), L"[%02d:%02d:%02d] ", st.wHour, st.wMinute, st.wSecond);
+    if (prefix < 0 || (size_t)prefix >= ARRAYSIZE(line)) return;
     va_list ap;
     va_start(ap, fmt);
-    _vsnwprintf(line, 159, fmt, ap);
+    _vsnwprintf(line + prefix, ARRAYSIZE(line) - prefix - 1, fmt, ap);
     va_end(ap);
     EnterCriticalSection(&g_logCS);
-    wchar_t ts[16];
-    SYSTEMTIME st; GetLocalTime(&st);
-    swprintf(ts, 16, L"[%02d:%02d:%02d] ", st.wHour, st.wMinute, st.wSecond);
-    swprintf(g_logBuf[g_logHead], 160, L"%ls%ls", ts, line);
+    memcpy(g_logBuf[g_logHead], line, sizeof(line));
     g_logHead = (g_logHead + 1) % 64;
     if (g_logCount < 64) g_logCount++;
     else g_logStart = (g_logStart + 1) % 64;
+    if (g_logOpen && !g_logPending)
+        g_logPending = PostMessageW(g_hwndLog, WM_APP_LOG, 0, 0);
     LeaveCriticalSection(&g_logCS);
-    if (g_logOpen && g_hwndLog) PostMessageW(g_hwndLog, WM_APP_LOG, 0, 0);
 }
 
 static BOOL IsWowName(const wchar_t *n) {
@@ -568,6 +572,8 @@ static const IniSection g_iniSections[] = {
 static wchar_t g_iniUserPath[1200];
 static wchar_t g_iniCachePath[1200];
 static wchar_t g_iniActivePath[1200];
+// Remember the last successful save for each client without switching other sections.
+static PVOID volatile g_savedIniPath[CK_NONE];
 static BOOL g_iniResolved = FALSE;
 static BOOL g_iniActiveIsCache = FALSE;
 
@@ -1014,16 +1020,19 @@ static const wchar_t *SectionForKind(ClientKind k) {
     default: return NULL;
     }
 }
-// Read the client build recorded in the active ini layer. When the signature
+// Prefer the last successful save for this client, then the startup source.
+// Missing fields fall back to the embedded ini. When the signature
 // check passes the client is the recorded build, so the log reuses version and
 // sha256 instead of hashing Wow.exe (100+ MB) again during the startup window.
 static BOOL ReadRecordedBuild(ClientKind kind, wchar_t *ver, DWORD vcap, wchar_t *sha, DWORD scap) {
     const wchar_t *sec = SectionForKind(kind);
     if (!sec || !ver || !vcap || !sha || !scap) return FALSE;
     BOOL v = FALSE, s = FALSE;
-    if (g_iniActivePath[0]) {
-        v = IniGetString(g_iniActivePath, sec, L"version", ver, vcap);
-        s = IniGetString(g_iniActivePath, sec, L"sha256", sha, scap);
+    const wchar_t *ini = InterlockedCompareExchangePointer(&g_savedIniPath[kind], NULL, NULL);
+    if (!ini) ini = g_iniActivePath;
+    if (ini[0]) {
+        v = IniGetString(ini, sec, L"version", ver, vcap);
+        s = IniGetString(ini, sec, L"sha256", sha, scap);
     }
     if (!v) v = IniGetString(NULL, sec, L"version", ver, vcap);
     if (!s) s = IniGetString(NULL, sec, L"sha256", sha, scap);
@@ -1281,12 +1290,19 @@ static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
     const ClientMeta *meta = MetaForKind(k);
     if (!sec || !meta) return FALSE;
     ResolveIniSources();
-    BOOL any = FALSE;
-    if (g_iniCachePath[0]) any |= SaveOffsetsTo(g_iniCachePath, sec, meta, o, exePath);
-    // Keep an existing ini next to the exe in sync; this also heals an old release's ini.
-    if (g_iniUserPath[0] && GetFileAttributesW(g_iniUserPath) != INVALID_FILE_ATTRIBUTES)
-        any |= SaveOffsetsTo(g_iniUserPath, sec, meta, o, exePath);
-    return any;
+    wchar_t *savedPath = NULL;
+    if (g_iniCachePath[0] && SaveOffsetsTo(g_iniCachePath, sec, meta, o, exePath))
+        savedPath = g_iniCachePath;
+    // Keep a manual override active if both writes succeed. Otherwise prefer the cache.
+    if (g_iniUserPath[0] && GetFileAttributesW(g_iniUserPath) != INVALID_FILE_ATTRIBUTES &&
+        SaveOffsetsTo(g_iniUserPath, sec, meta, o, exePath)) {
+        if (!savedPath || (g_iniActivePath[0] && !g_iniActiveIsCache))
+            savedPath = g_iniUserPath;
+    }
+    if (!savedPath) return FALSE;
+    InterlockedExchangePointer(&g_savedIniPath[k], savedPath);
+    PinLogW(L"ini saved source=%ls section=%ls", savedPath == g_iniCachePath ? L"cache" : L"file", sec);
+    return TRUE;
 }
 
 // Rescan and write the ini back; TRUE on success.
@@ -2204,14 +2220,20 @@ static void HandleKey(const wchar_t *k) {
 
 static HWND g_logEdit;
 static wchar_t *BuildLogText(void) {
+    wchar_t *all = malloc(ARRAYSIZE(g_logBuf) * (ARRAYSIZE(g_logBuf[0]) + 2) * sizeof(*all));
     EnterCriticalSection(&g_logCS);
-    wchar_t *all = malloc(((size_t)g_logCount * 170 + 8) * sizeof(wchar_t));
+    g_logPending = FALSE;
     if (all) {
-        all[0] = 0;
+        wchar_t *dst = all;
         for (int i = 0; i < g_logCount; i++) {
-            wcscat(all, g_logBuf[(g_logStart + i) % 64]);
-            wcscat(all, L"\r\n");
+            const wchar_t *src = g_logBuf[(g_logStart + i) % ARRAYSIZE(g_logBuf)];
+            size_t len = wcslen(src);
+            wmemcpy(dst, src, len);
+            dst += len;
+            *dst++ = L'\r';
+            *dst++ = L'\n';
         }
+        *dst = 0;
     }
     LeaveCriticalSection(&g_logCS);
     return all;
@@ -2240,15 +2262,19 @@ static void SetDarkTitle(HWND hwnd) {
 }
 static void OpenLogWindow(void) {
     if (g_logOpen) return;
-    g_logOpen = TRUE;
     g_hwndLog = CreateWindowExW(0, L"WoWHarmonizerLog", L"WoW Harmonizer · Log",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 675, 525, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    if (!g_hwndLog) return;
     SetDarkTitle(g_hwndLog);
     RECT cr; GetClientRect(g_hwndLog, &cr);
     g_logEdit = CreateWindowExW(0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL,
         0, 0, cr.right, cr.bottom, g_hwndLog, NULL, GetModuleHandleW(NULL), NULL);
+    if (!g_logEdit) {
+        DestroyWindow(g_hwndLog);
+        return;
+    }
     SendMessageW(g_logEdit, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
     {
         HMODULE ux = GetModuleHandleW(L"uxtheme.dll");
@@ -2265,16 +2291,18 @@ static void OpenLogWindow(void) {
     RECT r; GetWindowRect(g_hwnd, &r);
     SetWindowPos(g_hwndLog, NULL, r.right + 8, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
     ShowWindow(g_hwndLog, SW_SHOW);
-
-    wchar_t *all = BuildLogText();
-    if (all) { SetWindowTextW(g_logEdit, all); free(all); }
+    EnterCriticalSection(&g_logCS);
+    g_logOpen = TRUE;
+    LeaveCriticalSection(&g_logCS);
     LogMsg(L"Cheat code accepted! Log mode enabled");
 }
 
 static void RefreshLog(void) {
     wchar_t *all = BuildLogText();
     if (all) { SetWindowTextW(g_logEdit, all); free(all); }
-    SendMessageW(g_logEdit, EM_SETSEL, -1, -1);
+    int end = GetWindowTextLengthW(g_logEdit);
+    SendMessageW(g_logEdit, EM_SETSEL, end, end);
+    SendMessageW(g_logEdit, EM_SCROLLCARET, 0, 0);
 }
 
 static void SlideHandleRect(HWND h, RECT *handle) {
@@ -3148,12 +3176,11 @@ static LRESULT CALLBACK LogWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             MoveWindow(g_logEdit, 0, 0, cr.right, cr.bottom, TRUE);
         }
         return 0;
-    case WM_CLOSE:
-        g_logOpen = FALSE;
-        DestroyWindow(hwnd);
-        return 0;
     case WM_DESTROY:
-        g_hwndLog = NULL;
+        EnterCriticalSection(&g_logCS);
+        g_logOpen = g_logPending = FALSE;
+        g_hwndLog = g_logEdit = NULL;
+        LeaveCriticalSection(&g_logCS);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);

@@ -16,6 +16,22 @@ static void check(int cond, const char *name) {
 }
 
 int main(void) {
+    InitializeCriticalSection(&g_logCS);
+    {
+        wchar_t longLine[512];
+        wmemset(longLine, L'x', 511);
+        longLine[511] = 0;
+        LogMsg(L"%ls", longLine);
+        wchar_t *log = BuildLogText();
+        check(log && wcslen(log) == 161 && !wcscmp(log + 158, L"x\r\n"), "bounded log line");
+        free(log);
+        for (int i = 0; i < 66; i++) LogMsg(L"item%d", i);
+        log = BuildLogText();
+        check(log && g_logCount == 64 && !wcsncmp(log + 11, L"item2\r\n", 7)
+              && wcslen(log) >= 8 && !wcscmp(log + wcslen(log) - 8, L"item65\r\n"), "log ring order");
+        free(log);
+        g_logCount = g_logHead = g_logStart = 0;
+    }
     check(KindFromPath(L"C:\\Games\\World of Warcraft\\_retail_\\Wow.exe") == CK_RETAIL,
           "kind: retail");
     check(KindFromPath(L"C:\\Games\\World of Warcraft\\_classic_era_\\WowClassic.exe") == CK_CLASSIC_ERA,
@@ -62,6 +78,25 @@ int main(void) {
         DWORD rv = 0;
         check(IniTryFile(tmpIni, L"retail", L"uncensor_rva", FALSE, &rv) && rv == 0x123456,
               "saved ini reads back");
+        DeleteFileW(tmpIni);
+        // Start with embedded defaults, then read the saved build without restarting.
+        g_iniResolved = TRUE;
+        wcscpy(g_iniCachePath, tmpIni);
+        wchar_t exe[MAX_PATH] = L"", expected[64], actual[64], hash[80];
+        GetModuleFileNameW(GetModuleHandleW(L"kernel32.dll"), exe, MAX_PATH);
+        GetExeVersion(exe, expected, ARRAYSIZE(expected));
+        check(expected[0] && SaveOffsets(CK_FOREVER, &so, exe), "first cache save");
+        check(ReadRecordedBuild(CK_FOREVER, actual, 64, hash, 80) && !wcscmp(actual, expected),
+              "read newly saved version without restart");
+        check(!g_iniActivePath[0] && !g_savedIniPath[CK_RETAIL], "other sections retain startup source");
+        wcscpy(g_iniUserPath, tmpIni);
+        g_iniCachePath[0] = 0;
+        check(SaveOffsets(CK_FOREVER, &so, exe) &&
+              ReadRecordedBuild(CK_FOREVER, actual, 64, hash, 80) && !wcscmp(actual, expected),
+              "read user file when cache unavailable");
+        g_savedIniPath[CK_FOREVER] = NULL;
+        g_iniUserPath[0] = 0;
+        g_iniResolved = FALSE;
         DeleteFileW(tmpIni);
     }
 
