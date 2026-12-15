@@ -52,7 +52,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.37.5"
+#define APP_VER  L"v1.38.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
@@ -79,7 +79,7 @@
 #define TOAST_H 104
 enum { TOAST_INI_WARN, TOAST_OFFSETS_CAPTURED, TOAST_CLIENT_UPDATED,
        TOAST_QQ_COPIED, TOAST_QQ_FAILED, TOAST_ADMIN_REQUIRED, TOAST_INJECT_HINT,
-       TOAST_INJECT_ON, TOAST_INJECT_OFF, TOAST_EXIT_ON, TOAST_EXIT_OFF };
+       TOAST_INJECT_ON, TOAST_INJECT_OFF, TOAST_EXIT_ON, TOAST_EXIT_OFF, TOAST_SETTINGS_WARN };
 #define TIMER_SLIDE  2
 #define TIMER_CLOSE  3
 #define TIMER_BREATH 4
@@ -278,13 +278,24 @@ static void LogMsg(const wchar_t *fmt, ...) {
     LeaveCriticalSection(&g_logCS);
 }
 
+// 进程名比较热路径（看门狗每轮遍历全部进程）：ASCII 忽略大小写手写比较，
+// 避免每轮几千次 _wcsicmp 的 locale 开销。
+static BOOL AsciiEqI(const wchar_t *a, const wchar_t *b) {
+    for (;; a++, b++) {
+        wchar_t ca = *a, cb = *b;
+        if (ca >= L'A' && ca <= L'Z') ca += 32;
+        if (cb >= L'A' && cb <= L'Z') cb += 32;
+        if (ca != cb) return FALSE;
+        if (!ca) return TRUE;
+    }
+}
 static BOOL IsWowName(const wchar_t *n) {
-    return _wcsicmp(n, L"wow.exe") == 0 || _wcsicmp(n, L"wow") == 0 ||
-           _wcsicmp(n, L"wowclassic.exe") == 0 || _wcsicmp(n, L"wowclassic") == 0;
+    return AsciiEqI(n, L"wow.exe") || AsciiEqI(n, L"wow") ||
+           AsciiEqI(n, L"wowclassic.exe") || AsciiEqI(n, L"wowclassic");
 }
 static BOOL IsBnetName(const wchar_t *n) {
-    return _wcsicmp(n, L"battle.net.exe") == 0 || _wcsicmp(n, L"battle.net") == 0 ||
-           _wcsicmp(n, L"battle.net launcher.exe") == 0 || _wcsicmp(n, L"battle.net launcher") == 0;
+    return AsciiEqI(n, L"battle.net.exe") || AsciiEqI(n, L"battle.net") ||
+           AsciiEqI(n, L"battle.net launcher.exe") || AsciiEqI(n, L"battle.net launcher");
 }
 
 // 客户端类型：按安装目录名区分。经典系（经典旧世/周年服/时光服/怀旧服）
@@ -329,88 +340,95 @@ static const ClientMeta *MetaForKind(ClientKind k) {
     return NULL;
 }
 
-// 快速进程枚举：NtQuerySystemInformation(SystemProcessInformation) 单次系统调用，
-// 比 Toolhelp 快一个数量级，适合 100ms 级轮询。布局只取到 UniqueProcessId（x64）。
-typedef struct { USHORT Length, MaximumLength; PWSTR Buffer; } UNI_STR;
+// 快速进程枚举：K32EnumProcesses 只取 PID 列表（单次系统调用约 20µs），
+// 而 NtQuerySystemInformation(SystemProcessInformation) 会为每个进程附带
+// 全部线程信息（本机 300+ 进程 / 7000+ 线程时单次约 5ms）。看门狗 25ms 一轮，
+// 空转就占掉约 0.2 个核（20 核机器上任务管理器显示 1%）。这里按 PID 快照
+// 维护「PID -> 映像名」缓存：每轮只比对新出现的 PID，只对新 PID 查一次
+// 映像名，空闲时几乎不消耗 CPU；稳态下与新进程的检测延迟不变（仍是本轮可见）。
 typedef struct {
-    ULONG NextEntryOffset;
-    ULONG NumberOfThreads;
-    LARGE_INTEGER WorkingSetPrivateSize;
-    ULONG HardFaultCount;
-    ULONG NumberOfThreadsHighWatermark;
-    ULONGLONG CycleTime;
-    LARGE_INTEGER CreateTime;
-    LARGE_INTEGER UserTime;
-    LARGE_INTEGER KernelTime;
-    UNI_STR ImageName;
-    LONG BasePriority;
-    HANDLE UniqueProcessId;
-} SPI_HEAD;
-
-// 进程枚举缓冲常驻复用：看门狗 25ms 一轮，每次 malloc/free 2MB 会把时间
-// 大量花在堆上；缓存后只在系统进程数增长时扩容。调用方有两个常驻线程加
-// 界面线程，用一把锁串行化（一次 NtQuerySystemInformation 是亚毫秒级）。
-static BYTE *g_procBuf = NULL;
-static ULONG g_procBufSize = 0;
-static CRITICAL_SECTION g_procBufCS;
-static INIT_ONCE g_procBufOnce = INIT_ONCE_STATIC_INIT;
-static BOOL CALLBACK ProcBufCsInit(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    DWORD pid;
+    wchar_t name[64];
+} ProcCacheEntry;
+#define PROC_CACHE_MAX 1024
+#define PROC_SNAP_MAX  4096
+static ProcCacheEntry g_procCache[PROC_CACHE_MAX];
+static ProcCacheEntry g_procCacheTmp[PROC_CACHE_MAX];
+static int g_procCacheN = 0;
+static CRITICAL_SECTION g_procCacheCS;
+static INIT_ONCE g_procCacheOnce = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK ProcCacheCsInit(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once; (void)param; (void)ctx;
-    InitializeCriticalSection(&g_procBufCS);
+    InitializeCriticalSection(&g_procCacheCS);
     return TRUE;
+}
+static int CmpDword(const void *a, const void *b) {
+    DWORD x = *(const DWORD*)a, y = *(const DWORD*)b;
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+// 1 = 取到映像名；0 = 瞬态失败（刚退出/未就绪，不缓存，下一轮重查）；
+// -1 = 打不开（无权限等，缓存空名占位，避免每轮重复 OpenProcess）。
+static int QueryProcBaseName(DWORD pid, wchar_t *out, int cap) {
+    out[0] = 0;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return GetLastError() == ERROR_ACCESS_DENIED ? -1 : 0;
+    wchar_t path[1024];
+    DWORD sz = 1024;
+    BOOL ok = QueryFullProcessImageNameW(h, 0, path, &sz);
+    DWORD err = ok ? 0 : GetLastError();
+    CloseHandle(h);
+    if (!ok) return err == ERROR_ACCESS_DENIED ? -1 : 0;
+    const wchar_t *base = path;
+    for (const wchar_t *p = path; *p; p++)
+        if (*p == L'\\' || *p == L'/') base = p + 1;
+    wcsncpy(out, base, (size_t)cap - 1);
+    out[cap - 1] = 0;
+    return 1;
 }
 
 static int FindProcessesFast(BOOL (*match)(const wchar_t*), DWORD *pids, int max) {
-#ifdef _WIN64
-    typedef LONG (WINAPI *NtQSI)(ULONG, PVOID, ULONG, PULONG);
-    static NtQSI qsi = NULL;
+    typedef BOOL (WINAPI *EnumProcFn)(DWORD*, DWORD, LPDWORD);
+    static EnumProcFn enumProc = NULL;
     static BOOL tried = FALSE;
     if (!tried) {
         tried = TRUE;
-        qsi = (NtQSI)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
+        enumProc = (EnumProcFn)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "K32EnumProcesses");
     }
-    if (!qsi) return -1;
-    InitOnceExecuteOnce(&g_procBufOnce, ProcBufCsInit, NULL, NULL);
-    EnterCriticalSection(&g_procBufCS);
-    int result = -1;
-    ULONG size = g_procBufSize >= (2u << 20) ? g_procBufSize : (2u << 20);
-    for (int tries = 0; tries < 8 && result < 0; tries++) {
-        if (g_procBufSize < size) {
-            BYTE *nb = (BYTE*)realloc(g_procBuf, size);
-            if (!nb) break;
-            g_procBuf = nb;
-            g_procBufSize = size;
+    if (!enumProc) return -1;  // 解析失败：交给 Toolhelp 兜底
+    InitOnceExecuteOnce(&g_procCacheOnce, ProcCacheCsInit, NULL, NULL);
+    DWORD snap[PROC_SNAP_MAX];
+    DWORD need = 0;
+    if (!enumProc(snap, sizeof(snap), &need) || need == 0 || need > sizeof(snap)) return -1;
+    int cnt = (int)(need / sizeof(DWORD));
+    qsort(snap, (size_t)cnt, sizeof(DWORD), CmpDword);
+
+    EnterCriticalSection(&g_procCacheCS);
+    int n = 0;
+    int nout = 0;
+    int i = 0;
+    for (int j = 0; j < cnt; j++) {
+        DWORD pid = snap[j];
+        if (j + 1 < cnt && snap[j + 1] == pid) continue;  // 排序后相邻去重
+        while (i < g_procCacheN && g_procCache[i].pid < pid) i++;  // 已退出的缓存项丢弃
+        if (i < g_procCacheN && g_procCache[i].pid == pid) {
+            if (g_procCache[i].name[0] && match(g_procCache[i].name) && n < max) pids[n++] = pid;
+            if (nout < PROC_CACHE_MAX) g_procCacheTmp[nout++] = g_procCache[i];
+            i++;
+            continue;
         }
-        ULONG ret = 0;
-        LONG st = qsi(5, g_procBuf, size, &ret);  // 5 = SystemProcessInformation（进程信息）
-        if (st == 0) {
-            int n = 0;
-            BYTE *p = g_procBuf;
-            for (;;) {
-                SPI_HEAD *spi = (SPI_HEAD*)p;
-                if (spi->ImageName.Buffer && spi->ImageName.Length >= 2) {
-                    wchar_t name[64];
-                    int len = spi->ImageName.Length / (int)sizeof(wchar_t);
-                    if (len > 63) len = 63;
-                    memcpy(name, spi->ImageName.Buffer, len * sizeof(wchar_t));
-                    name[len] = 0;
-                    if (match(name) && n < max) pids[n++] = (DWORD)(ULONG_PTR)spi->UniqueProcessId;
-                }
-                if (!spi->NextEntryOffset) break;
-                p += spi->NextEntryOffset;
-            }
-            result = n;
-        } else if ((ULONG)st != 0xC0000004UL) {
-            break;  // STATUS_INFO_LENGTH_MISMATCH 之外不重试
-        } else {
-            size = ret + 0x10000;
-        }
+        // 新 PID：查一次映像名。pid 0/4 是空闲/System 伪进程，没有映像名。
+        ProcCacheEntry e;
+        e.pid = pid;
+        e.name[0] = 0;
+        int r = (pid == 0 || pid == 4) ? -1 : QueryProcBaseName(pid, e.name, 64);
+        if (r == 0) continue;  // 瞬态失败：不缓存，下一轮重查，避免漏掉刚启动的客户端
+        if (e.name[0] && match(e.name) && n < max) pids[n++] = pid;
+        if (nout < PROC_CACHE_MAX) g_procCacheTmp[nout++] = e;
     }
-    LeaveCriticalSection(&g_procBufCS);
-    return result;
-#else
-    return -1;
-#endif
+    memcpy(g_procCache, g_procCacheTmp, (size_t)nout * sizeof(g_procCacheTmp[0]));
+    g_procCacheN = nout;
+    LeaveCriticalSection(&g_procCacheCS);
+    return n;
 }
 
 static int FindProcesses(BOOL (*match)(const wchar_t*), DWORD *pids, int max) {
@@ -431,9 +449,9 @@ static int FindProcesses(BOOL (*match)(const wchar_t*), DWORD *pids, int max) {
     return n;
 }
 
-// 轻量新进程检测已被移除：EnumProcesses + 「只查一次名」缓存会在进程启动
-// 瞬间查询失败时把 pid 永久记为已见，导致该进程整个生命周期漏 pin。
-// 看门狗改为 25ms 全量枚举 + PinOnce 内部 active/节流去重，失败可重试。
+// 进程名缓存只保留「查到映像名」或「确定打不开」的 PID；查询瞬态失败不写缓存，
+// 下一轮重查，不会像旧的「只查一次名」方案那样在进程启动瞬间把 pid 永久漏掉。
+// 看门狗保持 25ms 轮询，PinOnce 内部按 active/节流去重，失败线程会被重试。
 static int GetProcessPath(DWORD pid, wchar_t *buf, int cap);
 
 static ULONGLONG GetProcStartTime(DWORD pid) {
@@ -1203,7 +1221,7 @@ static DWORD WINAPI FullScanThread(LPVOID p) {
                 }
             }
             if (c > 0 && !j->verifyOnly) {
-                LogMsg(L"PID %lu: 已修改 %d 处 → 值 %d", (unsigned long)j->pid, c, j->target);
+                LogMsg(L"PID %lu: 已修改 %d 处 → 值 %d", (unsigned long)j->pid, c, j->target + 1);
                 PinLog("locale patch pid=%lu count=%d target=%d", (unsigned long)j->pid, c, j->target);
             }
             break;
@@ -1448,7 +1466,7 @@ static wchar_t g_iniActivePath[1200];
 // 按客户端类型记录最近写入成功的 ini，不改其它段的读取来源。
 static PVOID volatile g_savedIniPath[CK_NONE];
 static volatile BOOL g_injectAllowed = FALSE;
-static volatile BOOL g_injectManualOff = FALSE;  // 用户手动关闭后，慢机器自动开启不得再覆盖
+static volatile BOOL g_injectManualOff = FALSE;  // 用户手动关闭注入后，不再弹出开启建议
 static volatile BOOL g_exitAfterGame = FALSE;    // 游戏正常运行后定时退出本程序
 static ULONGLONG g_exitAt = 0;                   // 自动退出时间点；0 = 未安排
 // 慢机器（注入模式已开）上运行时界面表可能晚于 20 秒才建立：界面扫描窗口
@@ -1851,6 +1869,8 @@ static BOOL TryScanViolenceRva(HANDLE h, BYTE *base, DWORD *out) {
 }
 
 #define CT_CAP (1u << 22)
+static SIZE_T ReadObjPrefix(HANDLE h, ULONGLONG addr, BYTE *buf, SIZE_T cap);
+static BOOL ObjHasName(HANDLE h, const BYTE *buf, SIZE_T got);
 static BOOL ScanWowOffsets(HANDLE h, BYTE *base, ClientOffsets *out) {
     memset(out, 0, sizeof(*out));
     PeSection text, rdata, data, rodata;
@@ -1970,20 +1990,31 @@ static BOOL ScanWowOffsets(HANDLE h, BYTE *base, ClientOffsets *out) {
     BOOL nameFound = FALSE, tripleFound = FALSE;
     if (ReadProcessMemory(h, base + (uncRva - 0xB8), &svcPtr, 8, NULL) && svcPtr) {
         BYTE obj[0x400];
-        SIZE_T got = 0;
-        if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcPtr, obj, sizeof(obj), &got)) {
+        SIZE_T got = ReadObjPrefix(h, svcPtr, obj, sizeof(obj));
+        if (got >= 0x18 && ObjHasName(h, obj, got)) {
+            nameFound = TRUE;
             DWORD namePos = 0;
-            if (MemFind(obj, (DWORD)got, "overrideArchive", &namePos)) {
-                nameFound = TRUE;
-                for (DWORD k = namePos; k + 12 <= got; k++) {
-                    if (*(DWORD*)(obj + k) == 0x3F800000 &&
-                        *(DWORD*)(obj + k + 4) == 1 &&
-                        *(DWORD*)(obj + k + 8) == 1) {
-                        svcValueOff = k;
-                        tripleFound = TRUE;
-                        break;
-                    }
+            DWORD start = 0;
+            if (MemFind(obj, (DWORD)got, "overrideArchive", &namePos)) start = namePos;
+            for (DWORD k = start; k + 12 <= got; k++) {
+                if (*(DWORD*)(obj + k) == 0x3F800000 &&
+                    *(DWORD*)(obj + k + 4) == 1 &&
+                    *(DWORD*)(obj + k + 8) == 1) {
+                    svcValueOff = k;
+                    tripleFound = TRUE;
+                    break;
                 }
+            }
+            if (!tripleFound) {
+                BYTE tb[12];
+                SIZE_T tg = ReadObjPrefix(h, (ULONGLONG)(ULONG_PTR)svcPtr + DEFAULT_SVC_VALUE_OFF, tb, sizeof(tb));
+                DWORD probe[3] = {0};
+                if (tg == sizeof(tb)) memcpy(probe, tb, sizeof(probe));
+                if (tg == sizeof(tb) && probe[0] == 0x3F800000 && probe[1] == 1 && probe[2] == 1)
+                    tripleFound = TRUE;
+                // 名称已确认但对象前缀被页边界截短读不到三元组：回退默认偏移；
+                // 写入前 SvcNormalize 仍会校验该处确实是 1/1/1 或 0/0/0。
+                svcValueOff = DEFAULT_SVC_VALUE_OFF;
             }
         }
     }
@@ -2653,7 +2684,7 @@ static DWORD WINAPI AnchorProbeThread(LPVOID p) {
             int state = v > 0 ? 1 : (f > 0 ? 5 : (u > 0 ? 3 : 2));
             VerifySetLocale(a->pid, state);
             if (w > 0) {
-                LogMsg(L"PID %lu: 已修改 %d 处 → 值 %d", (unsigned long)a->pid, w, a->target);
+                LogMsg(L"PID %lu: 已修改 %d 处 → 值 %d", (unsigned long)a->pid, w, a->target + 1);
                 PinLog("locale patch pid=%lu count=%d target=%d (anchor)",
                        (unsigned long)a->pid, w, a->target);
             }
@@ -3626,7 +3657,7 @@ static void PinMarkAccessFail(DWORD pid, const char *stage, DWORD err) {
     ClientKind kind = ResolvePinKind(pid, path, 1024, &havePath);
     // q=1 说明进程还在、受限查询能过，只是全权限句柄被拒（典型提权问题）
     PinLog("pin %s fail pid=%lu err=%lu q=%d", stage, (unsigned long)pid, (unsigned long)err, havePath ? 1 : 0);
-    LogMsg(L"PID %lu: 无法访问游戏进程（错误 %lu），请退出游戏和本程序后以管理员身份重新运行",
+    LogMsg(L"PID %lu: 无法访问游戏进程（错误 %lu），请完全退出游戏和本程序，再右键本程序选择「以管理员身份运行」",
            (unsigned long)pid, (unsigned long)err);
     if (err == ERROR_ACCESS_DENIED) {
         static LONG lastAdminPid = 0;
@@ -3641,12 +3672,14 @@ static void PinMarkAccessFail(DWORD pid, const char *stage, DWORD err) {
 // 看门狗按 PIN_RETRY_MS 节流重试，而不是一次失败终身跳过。
 static DWORD WINAPI UncensorPinThread(LPVOID param) {
     DWORD pid = (DWORD)(ULONG_PTR)param;
+    PinLog("-------------PID %5lu-------------", (unsigned long)pid);
     DWORD r = UncensorPinThreadBody(pid);
     EnterCriticalSection(&g_pinCS);
     for (int i = 0; i < g_pinN; i++) {
         if (g_pinPids[i].pid == pid) { g_pinPids[i].active = FALSE; break; }
     }
     LeaveCriticalSection(&g_pinCS);
+    PinLog("-------------END %5lu-------------", (unsigned long)pid);
     return r;
 }
 
@@ -3685,7 +3718,7 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
                    (unsigned long)pid, recVer, curVer);
         }
     }
-    // 客户端版本变了：旧 inject 不再沿用，等自动开关重新判断。
+    // 客户端版本变了：旧 inject 不再沿用，需用户在设置里重新开启。
     if (g_injectAllowed && buildChanged) {
         g_injectAllowed = FALSE;
         PinLog("inject reset build pid=%lu rec=%ls cur=%ls",
@@ -4246,8 +4279,8 @@ static DWORD WINAPI UncensorWatchThread(LPVOID) {
     while (g_thrRunning) {
         PrunePinPids();
         DWORD pids[16];
-        // 每轮全量枚举（单次 NtQuerySystemInformation，缓冲常驻复用）：
-        // 不再用「只对新 pid 查名」的缓存，避免进程启动瞬间查询失败被永久漏掉；
+        // 每轮 PID 快照比对（见 FindProcessesFast）：只有新 PID 才查映像名，
+        // 查询瞬态失败不入缓存、下一轮重查，不会漏掉刚启动的客户端；
         // PinOnce 内部按 active/节流去重，失败线程会被重试。
         int n = FindProcesses(IsWowName, pids, 16);
         for (int i = 0; i < n; i++) {
@@ -4436,8 +4469,18 @@ static void PatchAll(void) {
     }
     LeaveCriticalSection(&g_patchCS);
 }
-static void TrayShow(void) { Shell_NotifyIconW(NIM_ADD, &g_nid); }
-static void TrayHide(void) { Shell_NotifyIconW(NIM_DELETE, &g_nid); }
+static BOOL g_inTray = FALSE;
+static void TrayShow(void) { if (Shell_NotifyIconW(NIM_ADD, &g_nid)) g_inTray = TRUE; }
+static void TrayHide(void) { if (Shell_NotifyIconW(NIM_DELETE, &g_nid)) g_inTray = FALSE; }
+// 托盘悬停提示带上当前状态，窗口在托盘时也能看到进展。
+static void TrayUpdateTip(const wchar_t *status) {
+    wchar_t tip[ARRAYSIZE(g_nid.szTip)];
+    _snwprintf(tip, ARRAYSIZE(tip) - 1, L"CN-WoW Patcher " APP_VER L" - %ls", status ? status : L"");
+    tip[ARRAYSIZE(tip) - 1] = 0;
+    if (wcscmp(tip, g_nid.szTip) == 0) return;
+    wcscpy(g_nid.szTip, tip);
+    if (g_inTray) Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+}
 
 static LRESULT WINAPI OnCtlColor(HWND hwnd, HDC hdc, HWND child, int) {
     int id = GetDlgCtrlID(child);
@@ -4603,7 +4646,7 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor, B
     const ClientMeta *cm = MetaForKind((ClientKind)r->kind);
     const wchar_t *label = cm ? cm->label : L"客户端";
     wchar_t who[96];
-    if (multi) swprintf(who, 96, L"%ls (PID %lu)", label, (unsigned long)r->pid);
+    if (multi) swprintf(who, 96, L"%ls（PID %lu）", label, (unsigned long)r->pid);
     else { wcsncpy(who, label, 95); who[95] = 0; }
 
     wchar_t loc[40] = L"";
@@ -4626,6 +4669,7 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor, B
     if (r->antiState == 0) {
         applicable += 2;
         pending += 2;
+        wcscpy(anti, L"反和谐检测中…");
     } else if (r->antiState == 2) {
         wcscpy(anti, L"非国服");
     } else if (r->antiState == 3) {
@@ -4648,13 +4692,14 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor, B
             else {
                 int aok = (a == 1) + (b == 1);
                 if (aok == 0) wcscpy(anti, (a == 2 || b == 2) ? L"反和谐值不对" : L"反和谐未读回");
-                else swprintf(anti, 64, L"反和谐部分(%d/2)", aok);
+                else swprintf(anti, 64, L"反和谐部分（%d/2）", aok);
             }
         } else if (a == 2 || b == 2) {
             wcscpy(anti, L"反和谐值不对");
         } else if (a == 3 || b == 3) {
             wcscpy(anti, L"反和谐未读回");
         }
+        if (!anti[0]) wcscpy(anti, L"反和谐检测中…");
     }
 
     wchar_t violence[40] = L"";
@@ -4670,7 +4715,6 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor, B
     if (loc[0]) { wcscat(line, L" · "); wcscat(line, loc); }
     if (anti[0]) { wcscat(line, L" · "); wcscat(line, anti); }
     if (violence[0]) { wcscat(line, L" · "); wcscat(line, violence); }
-    if (!loc[0] && !anti[0] && !violence[0]) wcscat(line, L" · 已生效");
     wcsncpy(out, line, cap - 1); out[cap - 1] = 0;
 
     if (applicable == 0) *outColor = COL_GRAY;
@@ -4682,20 +4726,29 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor, B
 }
 static void UpdateUI(void) {
     if (!g_hwnd) return;
+    static BOOL prevGameRunning = FALSE;
+    // 新一局游戏开始：上一局留下的自动退出倒计时作废，等本局验证通过后重新计时。
+    if (g_gameRunning && !prevGameRunning && g_exitAt) {
+        g_exitAt = 0;
+        KillTimer(g_hwnd, TIMER_EXIT);
+    }
+    prevGameRunning = g_gameRunning;
+    wchar_t statusBuf[256];
     if (g_gameRunning) {
-        wchar_t buf[256];
         COLORREF dot = COL_GRAY;
         BOOL settled = FALSE;
-        BuildLatestClientStatus(buf, 256, &dot, &settled);
+        BuildLatestClientStatus(statusBuf, 256, &dot, &settled);
         if (settled) g_runOk = TRUE;
         g_clientSettled = settled;
-        SetTextIfChanged(g_lblStatus, buf);
+        SetTextIfChanged(g_lblStatus, statusBuf);
         SetDot(g_dotStatus, &g_statusColor, dot);
     } else {
         g_clientSettled = FALSE;
-        SetTextIfChanged(g_lblStatus, kWaitText);
+        wcscpy(statusBuf, kWaitText);
+        SetTextIfChanged(g_lblStatus, statusBuf);
         SetDot(g_dotStatus, &g_statusColor, COL_GRAY);
     }
+    TrayUpdateTip(statusBuf);
     if (g_closeWait && g_runOk && (!g_gameRunning || g_clientSettled)) {
         g_closeWait = FALSE;
         g_closeAt = GetTickCount64() + (ULONGLONG)CLOSE_SECONDS * 1000;
@@ -4703,8 +4756,8 @@ static void UpdateUI(void) {
         SetTimer(g_hwnd, TIMER_CLOSE, 200, NULL);
         InvalidateRect(g_btnStart, NULL, FALSE);
     }
-    // 自动退出：从“游戏功能已验证”开始计时，给多开留固定窗口；到点直接退出。
-    if (g_exitAfterGame && g_runOk && g_gameRunning && !g_exitAt) {
+    // 自动退出：从本局“游戏功能已验证”开始计时，给多开留固定窗口；到点直接退出。
+    if (g_exitAfterGame && g_gameRunning && g_clientSettled && !g_exitAt) {
         g_exitAt = GetTickCount64() + (ULONGLONG)EXIT_AFTER_GAME_SECS * 1000;
         SetTimer(g_hwnd, TIMER_EXIT, 1000, NULL);
         PinLog("auto exit scheduled %ds after game ok", EXIT_AFTER_GAME_SECS);
@@ -4996,7 +5049,9 @@ static void Subclass(HWND ctl) {
 
 static const wchar_t kOpenBnetText[] = L"▶  打开战网";
 static const wchar_t kChaosText[] = L"混乱模式";
-static const wchar_t kChaosTip[] = L"仅正式服";
+static const wchar_t kChaosTipOn[] = L"仅正式服";
+static const wchar_t kChaosTipOff[] = L"已关闭 · 仅正式服";
+static const wchar_t kChaosTipMenu[] = L"右键选版本";
 static const wchar_t kHintTip[] = L"设置/反馈";
 static const wchar_t *kExpansionNames[] = {
     L"经典旧世", L"燃烧的远征", L"巫妖王之怒", L"大地的裂变",
@@ -5009,6 +5064,7 @@ static BOOL ChaosWarn(void) {
     return ChaosChecked() && g_chaosFixed == 3;
 }
 
+// 关闭状态下按初始状态显示「混乱模式」，不把上次固定选择的资料片带出来。
 static void ChaosName(wchar_t *out, int cap) {
     if (ChaosChecked() && g_chaosFixed >= 1 && g_chaosFixed <= 12)
         swprintf(out, cap, L"%ls（%d.0）", kExpansionNames[g_chaosFixed - 1], g_chaosFixed);
@@ -5041,20 +5097,21 @@ static LRESULT CALLBACK ChaosTipProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         HGDIOBJ old = SelectObject(hdc, g_fontSmall);
         wchar_t name[32];
         ChaosName(name, 32);
-        SIZE a, b;
+        const wchar_t *state = ChaosChecked() ? kChaosTipOn : kChaosTipOff;
+        const wchar_t *line2 = ChaosWarn() ? kWotlkWarn : kChaosTipMenu;
+        SIZE a, b, c;
         GetTextExtentPoint32W(hdc, name, (int)wcslen(name), &a);
-        GetTextExtentPoint32W(hdc, kChaosTip, (int)wcslen(kChaosTip), &b);
+        GetTextExtentPoint32W(hdc, state, (int)wcslen(state), &b);
+        GetTextExtentPoint32W(hdc, line2, (int)wcslen(line2), &c);
         int x = Dpi(12);
-        int total = a.cy + (ChaosWarn() ? Dpi(4) + b.cy : 0);
+        int total = a.cy + Dpi(4) + c.cy;
         int y = (rc.bottom - total) / 2;
         SetTextColor(hdc, COL_TEXT);
         TextOutW(hdc, x, y, name, (int)wcslen(name));
         SetTextColor(hdc, COL_MUTED);
-        TextOutW(hdc, x + a.cx + Dpi(8), y, kChaosTip, (int)wcslen(kChaosTip));
-        if (ChaosWarn()) {
-            SetTextColor(hdc, COL_ORANGE);
-            TextOutW(hdc, x, y + a.cy + Dpi(4), kWotlkWarn, (int)wcslen(kWotlkWarn));
-        }
+        TextOutW(hdc, x + a.cx + Dpi(8), y, state, (int)wcslen(state));
+        SetTextColor(hdc, ChaosWarn() ? COL_ORANGE : COL_MUTED);
+        TextOutW(hdc, x, y + a.cy + Dpi(4), line2, (int)wcslen(line2));
         SelectObject(hdc, old);
         EndPaint(hwnd, &ps);
         return 0;
@@ -5069,19 +5126,17 @@ static void LayoutChaosTip(void) {
     HGDIOBJ old = SelectObject(hdc, g_fontSmall);
     wchar_t name[32];
     ChaosName(name, 32);
-    SIZE a, b, warn;
+    const wchar_t *state = ChaosChecked() ? kChaosTipOn : kChaosTipOff;
+    const wchar_t *line2 = ChaosWarn() ? kWotlkWarn : kChaosTipMenu;
+    SIZE a, b, c;
     GetTextExtentPoint32W(hdc, name, (int)wcslen(name), &a);
-    GetTextExtentPoint32W(hdc, kChaosTip, (int)wcslen(kChaosTip), &b);
-    GetTextExtentPoint32W(hdc, kWotlkWarn, (int)wcslen(kWotlkWarn), &warn);
+    GetTextExtentPoint32W(hdc, state, (int)wcslen(state), &b);
+    GetTextExtentPoint32W(hdc, line2, (int)wcslen(line2), &c);
     SelectObject(hdc, old);
     ReleaseDC(g_tipChaos, hdc);
-    int w = Dpi(12) * 2 + a.cx + Dpi(8) + b.cx;
-    int h = a.cy + Dpi(12);
-    if (ChaosWarn()) {
-        int ww = Dpi(12) * 2 + warn.cx;
-        if (ww > w) w = ww;
-        h += Dpi(4) + warn.cy;
-    }
+    int w1 = a.cx + Dpi(8) + b.cx;
+    int w = Dpi(12) * 2 + (w1 > c.cx ? w1 : c.cx);
+    int h = a.cy + Dpi(4) + c.cy + Dpi(12);
     SetWindowPos(g_tipChaos, NULL, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
@@ -5173,7 +5228,10 @@ static void HideHintTip(void) {
 }
 
 static void UpdateChaosLabel(void) {
-    if (g_tipChaos) LayoutChaosTip();
+    if (g_tipChaos) {
+        LayoutChaosTip();
+        InvalidateRect(g_tipChaos, NULL, TRUE);
+    }
     InvalidateRect(g_chkChaos, NULL, FALSE);
 }
 static void ApplyChaosSelection(int id) {
@@ -5193,11 +5251,11 @@ static void ShowChaosMenu(HWND h) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     UINT flags = MF_STRING | (g_chaosFixed == 0 ? MF_CHECKED : 0);
-    AppendMenuW(menu, flags, IDM_CHAOS_RANDOM, kChaosText);
+    AppendMenuW(menu, flags, IDM_CHAOS_RANDOM, L"混乱模式（随机）");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     for (int n = 1; n <= 12; n++) {
-        wchar_t label[16];
-        swprintf(label, 16, L"%d.0", n);
+        wchar_t label[64];
+        swprintf(label, 64, L"%ls（%d.0）", kExpansionNames[n - 1], n);
         UINT f = MF_STRING | (g_chaosFixed == n ? MF_CHECKED : 0);
         AppendMenuW(menu, f, IDM_CHAOS_RANDOM + n, label);
     }
@@ -5340,7 +5398,7 @@ static void ShowToastId(int id) {
         break;
     case TOAST_CLIENT_UPDATED:
         g_toastTitle = L"客户端版本已变化";
-        g_toastBody = L"已重新抓取偏移，请退出游戏后重新进入。";
+        g_toastBody = L"已重新抓取偏移，请正常退出游戏，再次进入即可生效。";
         break;
     case TOAST_QQ_FAILED:
         g_toastTitle = L"复制失败";
@@ -5364,15 +5422,19 @@ static void ShowToastId(int id) {
         break;
     case TOAST_INJECT_OFF:
         g_toastTitle = L"已关闭注入模式";
-        g_toastBody = L"下次启动游戏生效；慢机器不会再自动开启。";
+        g_toastBody = L"下次启动游戏生效。";
         break;
     case TOAST_EXIT_ON:
         g_toastTitle = L"已开启自动退出";
-        g_toastBody = L"游戏正常运行 2 分钟后本程序自动退出。多开时可能无效：其它客户端可能还没处理完。";
+        g_toastBody = L"游戏正常运行 2 分钟后本程序自动退出。多开时其它客户端可能还没处理完，请谨慎开启。";
         break;
     case TOAST_EXIT_OFF:
         g_toastTitle = L"已关闭自动退出";
         g_toastBody = L"本程序会继续在后台运行。";
+        break;
+    case TOAST_SETTINGS_WARN:
+        g_toastTitle = L"无法保存设置";
+        g_toastBody = L"无法写入配置（%LOCALAPPDATA%\\CN-WoW Patcher）。本次仍会生效，下次启动不会保留。";
         break;
     }
     if (!g_toast) {
@@ -5383,8 +5445,13 @@ static void ShowToastId(int id) {
         HRGN rgn = CreateRoundRectRgn(0, 0, Dpi(TOAST_W) + 1, Dpi(TOAST_H) + 1, Dpi(12), Dpi(12));
         if (rgn) SetWindowRgn(g_toast, rgn, TRUE);
     }
-    RECT wa;
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    // 跟随主窗口所在显示器，而不是固定主屏。
+    RECT wa = { 0, 0, 1024, 768 };
+    MONITORINFO mi = { sizeof(mi) };
+    if (GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST), &mi))
+        wa = mi.rcWork;
+    else
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     g_toastX = wa.right - Dpi(TOAST_W) - Dpi(24);
     g_toastTargetY = wa.bottom - Dpi(TOAST_H) - Dpi(24);
     g_toastStartY = g_toastTargetY + Dpi(32);
@@ -5429,7 +5496,7 @@ static void ToggleInjectMode(void) {
     PinLog("inject manual on=%d saved=%d ini=%ls", (int)on, (int)saved,
            (ini && ini[0]) ? ini : L"?");
     LogMsg(on ? L"注入模式已手动开启" : L"注入模式已手动关闭");
-    if (!saved) ShowToastId(TOAST_INI_WARN);
+    if (!saved) ShowToastId(TOAST_SETTINGS_WARN);
     else ShowToastId(on ? TOAST_INJECT_ON : TOAST_INJECT_OFF);
 }
 
@@ -5445,7 +5512,7 @@ static void ToggleExitAfterGame(void) {
     PinLog("exit_after_game manual on=%d saved=%d ini=%ls", (int)on, (int)saved,
            (ini && ini[0]) ? ini : L"?");
     LogMsg(on ? L"自动退出已开启" : L"自动退出已关闭");
-    if (!saved) ShowToastId(TOAST_INI_WARN);
+    if (!saved) ShowToastId(TOAST_SETTINGS_WARN);
     else ShowToastId(on ? TOAST_EXIT_ON : TOAST_EXIT_OFF);
 }
 
@@ -5466,6 +5533,7 @@ static void ShowFeedbackMenu(HWND h) {
     AppendMenuW(menu, MF_STRING, IDM_FEEDBACK_LOG, L"打开日志目录");
     POINT pt;
     GetCursorPos(&pt);
+    SetForegroundWindow(g_hwnd);
     int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hwnd, NULL);
     DestroyMenu(menu);
     if (cmd == IDM_FEEDBACK_GITHUB) {
@@ -5599,6 +5667,66 @@ static void DrawChaosSwitch(HDC hdc, const RECT *r, BOOL icon) {
     }
 }
 
+// 只画滑动按钮上的呼吸手柄（4x 超采样）：超采样缓冲复用，不重建整块按钮离屏位图。
+static void DrawBreathHandle(HDC hdc, HWND btn, COLORREF bg, double breath) {
+    if (breath <= 0.001) return;
+    RECT handle;
+    SlideHandleRect(btn, &handle);
+    COLORREF base = BlendColor(bg, RGB(255, 255, 255), 0.62);
+    COLORREF hc = BlendColor(bg, base, breath);
+    int hw = handle.right - handle.left, hh = handle.bottom - handle.top;
+    const int SS = 4;
+    static HDC hmem = NULL;
+    static HBITMAP hbmp = NULL;
+    static int cw = 0, ch = 0;
+    if (hmem && (cw != hw || ch != hh)) {
+        DeleteDC(hmem);
+        DeleteObject(hbmp);
+        hmem = NULL;
+        hbmp = NULL;
+    }
+    if (!hmem) {
+        hmem = CreateCompatibleDC(hdc);
+        hbmp = hmem ? CreateCompatibleBitmap(hdc, hw * SS, hh * SS) : NULL;
+        if (!hmem || !hbmp) {
+            if (hbmp) DeleteObject(hbmp);
+            if (hmem) DeleteDC(hmem);
+            hmem = NULL;
+            hbmp = NULL;
+        } else {
+            cw = hw;
+            ch = hh;
+        }
+    }
+    if (hmem && hbmp) {
+        HGDIOBJ oldHB = SelectObject(hmem, hbmp);
+        RECT hr = { 0, 0, hw * SS, hh * SS };
+        HBRUSH hbg = CreateSolidBrush(bg);
+        FillRect(hmem, &hr, hbg);
+        DeleteObject(hbg);
+        HBRUSH handleBr = CreateSolidBrush(hc);
+        HGDIOBJ oldBrush = SelectObject(hmem, handleBr);
+        HGDIOBJ oldPen = SelectObject(hmem, GetStockObject(NULL_PEN));
+        RoundRect(hmem, 0, 0, hw * SS, hh * SS, Dpi(8) * SS, Dpi(8) * SS);
+        SelectObject(hmem, oldBrush);
+        SelectObject(hmem, oldPen);
+        DeleteObject(handleBr);
+        int oldMode = SetStretchBltMode(hdc, HALFTONE);
+        SetBrushOrgEx(hdc, 0, 0, NULL);
+        StretchBlt(hdc, handle.left, handle.top, hw, hh, hmem, 0, 0, hw * SS, hh * SS, SRCCOPY);
+        if (oldMode) SetStretchBltMode(hdc, oldMode);
+        SelectObject(hmem, oldHB);
+    } else {
+        HBRUSH handleBr = CreateSolidBrush(hc);
+        HGDIOBJ oldBrush = SelectObject(hdc, handleBr);
+        HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(NULL_PEN));
+        RoundRect(hdc, handle.left, handle.top, handle.right, handle.bottom, Dpi(8), Dpi(8));
+        SelectObject(hdc, oldBrush);
+        SelectObject(hdc, oldPen);
+        DeleteObject(handleBr);
+    }
+}
+
 static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
@@ -5628,8 +5756,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         g_dotStatus = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
             bx, Dpi(207), Dpi(18), Dpi(18), hwnd, (HMENU)IDC_STATUS_DOT, NULL, NULL);
+        // 高度留两行：多开/长状态折行时第二行不会被裁掉。
         g_lblStatus = CreateWindowExW(0, L"STATIC", kWaitText, WS_CHILD | WS_VISIBLE,
-            bx + Dpi(30), Dpi(201), Dpi(600), Dpi(30), hwnd, (HMENU)IDC_STATUS_LBL, NULL, NULL);
+            bx + Dpi(30), Dpi(201), Dpi(600), Dpi(64), hwnd, (HMENU)IDC_STATUS_LBL, NULL, NULL);
         SendMessageW(g_lblStatus, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
 
         int cw = Dpi(36) + Dpi(10) + Dpi(20);
@@ -5668,7 +5797,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         g_nid.uCallbackMessage = WM_TRAYICON;
         g_nid.hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
-        wcscpy(g_nid.szTip, L"CN-WoW Patcher " APP_VER);
+        _snwprintf(g_nid.szTip, ARRAYSIZE(g_nid.szTip) - 1, L"CN-WoW Patcher " APP_VER L" - %ls", kWaitText);
+        g_nid.szTip[ARRAYSIZE(g_nid.szTip) - 1] = 0;
 
         {
             HICON hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
@@ -5703,6 +5833,34 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             BOOL down = !disabled && (di->itemState & ODS_SELECTED) != 0;
             COLORREF bg = disabled ? COL_PANEL : (down ? COL_ACCENT_H : (g_btnHover ? COL_ACCENT_HV : COL_ACCENT));
 
+            // 呼吸手柄每周期最后 2 秒出现；悬停/拖动/关闭状态下常亮。
+            double breath = 1.0;
+            if (g_slidePos == 0 && !g_slideDragging && !g_closeWait && !g_closeAt && !g_btnHover) {
+                ULONGLONG cyc = (GetTickCount64() - g_breathStart) % BREATH_CYCLE_MS;
+                if (cyc < BREATH_LIT_MS) breath = 0.0;
+                else {
+                    double t = (double)(cyc - BREATH_LIT_MS) / (double)(BREATH_CYCLE_MS - BREATH_LIT_MS);
+                    breath = sin(t * 3.14159265358979323846);
+                }
+            }
+            // 呼吸帧只触发手柄小区域重绘：直接填该区域背景并画手柄，跳过整块按钮的离屏合成。
+            if (!disabled && !down && g_slidePos == 0 && !g_slideDragging &&
+                !g_closeWait && !g_closeAt && !g_btnHover) {
+                RECT hr;
+                SlideHandleRect(di->hwndItem, &hr);
+                InflateRect(&hr, Dpi(2), Dpi(2));
+                RECT clip;
+                if (GetClipBox(hdc, &clip) > 0 &&
+                    clip.left >= hr.left && clip.top >= hr.top &&
+                    clip.right <= hr.right && clip.bottom <= hr.bottom) {
+                    HBRUSH fastBg = CreateSolidBrush(bg);
+                    FillRect(hdc, &clip, fastBg);
+                    DeleteObject(fastBg);
+                    DrawBreathHandle(hdc, di->hwndItem, bg, breath);
+                    return TRUE;
+                }
+            }
+
             HDC mem = CreateCompatibleDC(hdc);
             HBITMAP bmp = CreateCompatibleBitmap(hdc, bw, bh);
             HGDIOBJ oldBmp = SelectObject(mem, bmp);
@@ -5719,14 +5877,14 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const wchar_t *label = kOpenBnetText;
             COLORREF txt = RGB(255, 255, 255);
             if (g_closeAt) {
-                swprintf(closeLabel, 32, L"%d 秒后关闭", g_closeShown);
+                swprintf(closeLabel, 32, L"%d 秒后退出", g_closeShown);
                 label = closeLabel;
                 txt = COL_GOLD;
             } else if (g_closeWait) {
-                label = L"游戏成功运行后关闭…";
+                label = L"游戏正常运行后退出…";
                 txt = COL_GOLD;
             } else if (pos >= mid) {
-                label = L"彻底关闭";
+                label = L"彻底退出";
                 int k = mid + SLIDE_FADE - pos;
                 if (k <= 0) {
                     txt = COL_GOLD;
@@ -5749,56 +5907,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetTextColor(mem, txt);
             DrawTextW(mem, label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-            double breath = 1.0;
-            if (g_slidePos == 0 && !g_slideDragging && !g_closeWait && !g_closeAt && !g_btnHover) {
-                ULONGLONG cyc = (GetTickCount64() - g_breathStart) % BREATH_CYCLE_MS;
-                if (cyc < BREATH_LIT_MS) breath = 0.0;
-                else {
-                    double t = (double)(cyc - BREATH_LIT_MS) / (double)(BREATH_CYCLE_MS - BREATH_LIT_MS);
-                    breath = sin(t * 3.14159265358979323846);
-                }
-            }
-            if (breath > 0.001) {
-                RECT handle;
-                SlideHandleRect(di->hwndItem, &handle);
-                COLORREF base = BlendColor(bg, RGB(255, 255, 255), 0.62);
-                COLORREF hc = BlendColor(bg, base, breath);
-                int hw = handle.right - handle.left, hh = handle.bottom - handle.top;
-                const int SS = 4;
-                HDC hmem = CreateCompatibleDC(hdc);
-                HBITMAP hbmp = hmem ? CreateCompatibleBitmap(hdc, hw * SS, hh * SS) : NULL;
-                if (hmem && hbmp) {
-                    HGDIOBJ oldHB = SelectObject(hmem, hbmp);
-                    RECT hr = { 0, 0, hw * SS, hh * SS };
-                    HBRUSH hbg = CreateSolidBrush(bg);
-                    FillRect(hmem, &hr, hbg);
-                    DeleteObject(hbg);
-                    HBRUSH handleBr = CreateSolidBrush(hc);
-                    HGDIOBJ oldBrush = SelectObject(hmem, handleBr);
-                    HGDIOBJ oldPen = SelectObject(hmem, GetStockObject(NULL_PEN));
-                    RoundRect(hmem, 0, 0, hw * SS, hh * SS, Dpi(8) * SS, Dpi(8) * SS);
-                    SelectObject(hmem, oldBrush);
-                    SelectObject(hmem, oldPen);
-                    DeleteObject(handleBr);
-                    int oldMode = SetStretchBltMode(mem, HALFTONE);
-                    SetBrushOrgEx(mem, 0, 0, NULL);
-                    StretchBlt(mem, handle.left, handle.top, hw, hh, hmem, 0, 0, hw * SS, hh * SS, SRCCOPY);
-                    if (oldMode) SetStretchBltMode(mem, oldMode);
-                    SelectObject(hmem, oldHB);
-                } else {
-                    HBRUSH handleBr = CreateSolidBrush(hc);
-                    HGDIOBJ oldBrush = SelectObject(mem, handleBr);
-                    HGDIOBJ oldPen = SelectObject(mem, GetStockObject(NULL_PEN));
-                    RoundRect(mem, handle.left, handle.top, handle.right, handle.bottom, Dpi(8), Dpi(8));
-                    SelectObject(mem, oldBrush);
-                    SelectObject(mem, oldPen);
-                    DeleteObject(handleBr);
-                }
-                if (hbmp) DeleteObject(hbmp);
-                if (hmem) DeleteDC(hmem);
-            }
-
             BitBlt(hdc, r.left, r.top, bw, bh, mem, r.left, r.top, SRCCOPY);
+            DrawBreathHandle(hdc, di->hwndItem, bg, breath);
             SelectObject(mem, oldFont);
             SelectObject(mem, oldBmp);
             DeleteObject(bmp);
@@ -5986,11 +6096,16 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (g_btnStart && g_slidePos == 0 && !g_slideDragging &&
                 !g_closeWait && !g_closeAt && !g_btnHover) {
-                // 手柄呼吸只在每周期最后 2 秒出现：只在亮起期间重绘，
-                // 熄灭时补一帧，空转时不再每秒 20 次重画整个按钮。
+                // 手柄呼吸只在每周期最后 2 秒出现：只失效手柄所在小块区域，
+                // 熄灭时补一帧擦除；空转时不再重画整块按钮。
                 ULONGLONG cyc = (GetTickCount64() - g_breathStart) % BREATH_CYCLE_MS;
                 BOOL lit = (cyc >= BREATH_LIT_MS);
-                if (lit || g_breathLit) InvalidateRect(g_btnStart, NULL, FALSE);
+                if (lit || g_breathLit) {
+                    RECT hr;
+                    SlideHandleRect(g_btnStart, &hr);
+                    InflateRect(&hr, Dpi(2), Dpi(2));
+                    InvalidateRect(g_btnStart, &hr, FALSE);
+                }
                 g_breathLit = lit;
             }
             return 0;

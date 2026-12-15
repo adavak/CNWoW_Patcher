@@ -8,6 +8,13 @@
 
 static int failures;
 
+static BOOL MatchSelftestProc(const wchar_t *n) {
+    return _wcsicmp(n, L"selftest.exe") == 0;
+}
+static BOOL MatchDummyProc(const wchar_t *n) {
+    return _wcsicmp(n, L"cnwow_selftest_dummy.exe") == 0;
+}
+
 static void check(int cond, const char *name) {
     if (cond) {
         printf("ok: %s\n", name);
@@ -658,6 +665,52 @@ int main(void) {
     size_t rva = (size_t)((BYTE*)&failures - (BYTE*)base);
     check(RvaWritable(GetCurrentProcess(), (BYTE*)base, (DWORD)rva, 4) == 1,
           "RvaWritable finds .data");
+
+    // 进程枚举缓存：本进程可见、缓存复用稳定、新出现的 PID 当轮即可发现。
+    {
+        DWORD fp[64];
+        int fn = FindProcesses(MatchSelftestProc, fp, 64);
+        BOOL self = FALSE;
+        for (int i = 0; i < fn; i++) if (fp[i] == GetCurrentProcessId()) self = TRUE;
+        check(fn > 0 && self, "FindProcesses finds own process");
+        int fn2 = FindProcesses(MatchSelftestProc, fp, 64);
+        check(fn2 == fn, "FindProcesses cache stable");
+
+        wchar_t src[MAX_PATH] = L"", dst[MAX_PATH] = L"";
+        GetSystemDirectoryW(src, MAX_PATH);
+        wcscat(src, L"\\ping.exe");
+        DWORD tn = GetTempPathW(MAX_PATH, dst);
+        if (tn && tn < MAX_PATH - 40) wcscat(dst, L"cnwow_selftest_dummy.exe");
+        DeleteFileW(dst);
+        BOOL copied = dst[0] && CopyFileW(src, dst, FALSE);
+        STARTUPINFOW si;
+        PROCESS_INFORMATION pi;
+        ZeroMemory(&si, sizeof(si));
+        si.cb = sizeof(si);
+        ZeroMemory(&pi, sizeof(pi));
+        wchar_t cmd[MAX_PATH + 64];
+        swprintf(cmd, MAX_PATH + 64, L"\"%ls\" -n 10 127.0.0.1", dst);
+        BOOL spawned = copied && CreateProcessW(dst, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
+                                                NULL, NULL, &si, &pi);
+        if (spawned) CloseHandle(pi.hThread);
+        BOOL found = FALSE;
+        if (spawned) {
+            ULONGLONG end = GetTickCount64() + 1500;
+            do {
+                int dn = FindProcesses(MatchDummyProc, fp, 64);
+                for (int i = 0; i < dn; i++) if (fp[i] == pi.dwProcessId) found = TRUE;
+                if (found) break;
+                Sleep(10);
+            } while (GetTickCount64() < end);
+        }
+        check(spawned && found, "FindProcesses detects new pid");
+        if (spawned) {
+            TerminateProcess(pi.hProcess, 0);
+            WaitForSingleObject(pi.hProcess, 1000);
+            CloseHandle(pi.hProcess);
+        }
+        if (copied) DeleteFileW(dst);
+    }
 
     _wremove(wtf);
     swprintf(wtf, MAX_PATH, L"%ls\\WTF", dir);
