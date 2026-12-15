@@ -28,7 +28,7 @@
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #endif
 
-#define APP_VER  L"v1.37.2"
+#define APP_VER  L"v1.37.5"
 #define CFG_NAME L"数据库"
 #define LogMsg(...) ((void)0)
 #define PinLog(...) ((void)0)
@@ -1201,6 +1201,8 @@ static BOOL DbReadRes(DbRecord *recs, int *count) {
 static wchar_t g_dbUserPath[1200];
 static wchar_t g_dbCachePath[1200];
 static wchar_t g_dbActivePath[1200];
+// db 每次整库写回，重新加载时优先读最近保存成功的那一份。
+static PVOID volatile g_savedDbPath;
 static BOOL g_dbResolved = FALSE;
 static BOOL g_dbActiveIsCache = FALSE;
 static DbRecord g_dbRecs[DB_MAX_REC];
@@ -1253,15 +1255,21 @@ static void DbMerge(const DbRecord *src, int n) {
     }
 }
 
-static void LoadOffsets(void) {
+static void DbLoadRecords(void) {
     ResolveDbSources();
+    const wchar_t *path = InterlockedCompareExchangePointer(&g_savedDbPath, NULL, NULL);
+    if (!path) path = g_dbActivePath;
     g_dbCount = 0;
     if (!DbReadRes(g_dbRecs, &g_dbCount)) DbInitEmpty(g_dbRecs, &g_dbCount);
-    if (g_dbActivePath[0]) {
+    if (path[0]) {
         DbRecord tmp[DB_MAX_REC];
         int tn = 0;
-        if (DbRead(g_dbActivePath, tmp, &tn)) DbMerge(tmp, tn);
+        if (DbRead(path, tmp, &tn)) DbMerge(tmp, tn);
     }
+}
+
+static void LoadOffsets(void) {
+    DbLoadRecords();
     for (int i = 0; i < g_dbCount; i++) {
         ClientKind k = DbKindForName(g_dbRecs[i].name);
         ClientOffsets *o = DbOffSlot(k);
@@ -1733,15 +1741,8 @@ done:
 static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exePath) {
     const char *name = DbNameForKind(k);
     if (!name) return FALSE;
-    ResolveDbSources();
-    if (g_dbCount <= 0) {
-        if (!DbReadRes(g_dbRecs, &g_dbCount)) DbInitEmpty(g_dbRecs, &g_dbCount);
-        if (g_dbActivePath[0]) {
-            DbRecord tmp[DB_MAX_REC];
-            int tn = 0;
-            if (DbRead(g_dbActivePath, tmp, &tn)) DbMerge(tmp, tn);
-        }
-    }
+    if (g_dbCount <= 0) DbLoadRecords();
+    else ResolveDbSources();
     int idx = -1;
     for (int i = 0; i < g_dbCount; i++) {
         if (strncmp(g_dbRecs[i].name, name, sizeof(g_dbRecs[i].name)) == 0) { idx = i; break; }
@@ -1781,12 +1782,17 @@ static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
     size_t sl = strlen(sha);
     if (sl > sizeof(r->sha256)) sl = sizeof(r->sha256);
     memcpy(r->sha256, sha, sl);
-    BOOL any = FALSE;
-    if (g_dbCachePath[0]) any |= DbWrite(g_dbCachePath, g_dbRecs, g_dbCount);
-    if (g_dbUserPath[0] && GetFileAttributesW(g_dbUserPath) != INVALID_FILE_ATTRIBUTES)
-        any |= DbWrite(g_dbUserPath, g_dbRecs, g_dbCount);
-    PinLog("db saved section=%s ok=%d", name, (int)any);
-    return any;
+    wchar_t *savedPath = NULL;
+    if (g_dbCachePath[0] && DbWrite(g_dbCachePath, g_dbRecs, g_dbCount))
+        savedPath = g_dbCachePath;
+    if (g_dbUserPath[0] && GetFileAttributesW(g_dbUserPath) != INVALID_FILE_ATTRIBUTES &&
+        DbWrite(g_dbUserPath, g_dbRecs, g_dbCount)) {
+        if (!savedPath || (g_dbActivePath[0] && !g_dbActiveIsCache))
+            savedPath = g_dbUserPath;
+    }
+    if (!savedPath) return FALSE;
+    InterlockedExchangePointer(&g_savedDbPath, savedPath);
+    return TRUE;
 }
 
 // ---- 正式服载入界面：DB2Storage 对象锚点直达 ----

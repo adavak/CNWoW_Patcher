@@ -46,6 +46,27 @@ int main(void) {
         g_dbCount = 0;
         DbMerge(recs, 1);
         check(g_dbCount == 1 && strcmp(g_dbRecs[0].name, "retail") == 0, "db merge");
+        // 首次保存后从磁盘重载，确认没有退回内置记录。
+        g_dbResolved = TRUE;
+        wcscpy(g_dbCachePath, tmpDb);
+        ClientOffsets saved = {0};
+        wchar_t exePath[MAX_PATH] = L"";
+        GetModuleFileNameW(GetModuleHandleW(L"kernel32.dll"), exePath, MAX_PATH);
+        check(SaveOffsets(CK_RETAIL, &saved, exePath), "first db cache save");
+        DbRecord expected = g_dbRecs[0];
+        DbLoadRecords();
+        check(g_dbCount && expected.version[0] != '?' && !memcmp(&expected, &g_dbRecs[0], sizeof(expected)),
+              "reload saved db without restart");
+        wcscpy(g_dbUserPath, tmpDb);
+        g_dbCachePath[0] = 0;
+        check(SaveOffsets(CK_RETAIL, &saved, NULL), "save db without cache");
+        DbLoadRecords();
+        check(g_dbCount && !strcmp(g_dbRecs[0].version, "?"), "reload user db");
+        g_savedDbPath = NULL;
+        g_dbUserPath[0] = 0;
+        g_dbResolved = FALSE;
+        g_dbCount = 0;
+        DeleteFileW(tmpDb);
     }
 
     ClientOffsets off = { 1, 2, 0, 3, 4 };
