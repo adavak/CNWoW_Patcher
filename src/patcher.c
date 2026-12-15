@@ -28,7 +28,7 @@
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #endif
 
-#define APP_VER  L"v1.37.5"
+#define APP_VER  L"v1.38.0"
 #define CFG_NAME L"数据库"
 #define LogMsg(...) ((void)0)
 #define PinLog(...) ((void)0)
@@ -143,9 +143,20 @@ static int g_keyBufLen = 0;
 static wchar_t g_wordBuf[32];
 static int g_wordBufLen = 0;
 
+// 进程名比较热路径（主循环每轮遍历全部进程）：ASCII 忽略大小写手写比较，
+// 避免每轮几千次 _wcsicmp 的 locale 开销。
+static BOOL AsciiEqI(const wchar_t *a, const wchar_t *b) {
+    for (;; a++, b++) {
+        wchar_t ca = *a, cb = *b;
+        if (ca >= L'A' && ca <= L'Z') ca += 32;
+        if (cb >= L'A' && cb <= L'Z') cb += 32;
+        if (ca != cb) return FALSE;
+        if (!ca) return TRUE;
+    }
+}
 static BOOL IsWowName(const wchar_t *n) {
-    return _wcsicmp(n, L"wow.exe") == 0 || _wcsicmp(n, L"wow") == 0 ||
-           _wcsicmp(n, L"wowclassic.exe") == 0 || _wcsicmp(n, L"wowclassic") == 0;
+    return AsciiEqI(n, L"wow.exe") || AsciiEqI(n, L"wow") ||
+           AsciiEqI(n, L"wowclassic.exe") || AsciiEqI(n, L"wowclassic");
 }
 // 客户端类型：按安装目录名区分。经典系（经典旧世/周年服/时光服/怀旧服）
 // 的进程是 WowClassic.exe，正式服与无限服是 Wow.exe。
@@ -169,88 +180,95 @@ static ClientKind KindFromPath(const wchar_t *path) {
     if (ContainsNoCase(path, L"_retail_")) return CK_RETAIL;
     return CK_NONE;
 }
-// 快速进程枚举：NtQuerySystemInformation(SystemProcessInformation) 单次系统调用，
-// 比 Toolhelp 快一个数量级，适合 100ms 级轮询。布局只取到 UniqueProcessId（x64）。
-typedef struct { USHORT Length, MaximumLength; PWSTR Buffer; } UNI_STR;
+// 快速进程枚举：K32EnumProcesses 只取 PID 列表（单次系统调用约 20µs），
+// 而 NtQuerySystemInformation(SystemProcessInformation) 会为每个进程附带
+// 全部线程信息（本机 300+ 进程 / 7000+ 线程时单次约 5ms）。CLI 主循环每
+// 100ms 轮询两次，空转就会占掉约 0.1 个核。这里按 PID 快照维护「PID ->
+// 映像名」缓存：每轮只比对新出现的 PID，只对新 PID 查一次映像名，空闲时
+// 几乎不消耗 CPU；稳态下与新进程的检测延迟不变（仍是本轮可见）。
 typedef struct {
-    ULONG NextEntryOffset;
-    ULONG NumberOfThreads;
-    LARGE_INTEGER WorkingSetPrivateSize;
-    ULONG HardFaultCount;
-    ULONG NumberOfThreadsHighWatermark;
-    ULONGLONG CycleTime;
-    LARGE_INTEGER CreateTime;
-    LARGE_INTEGER UserTime;
-    LARGE_INTEGER KernelTime;
-    UNI_STR ImageName;
-    LONG BasePriority;
-    HANDLE UniqueProcessId;
-} SPI_HEAD;
-
-// 进程枚举缓冲常驻复用：看门狗 25ms 一轮，每次 malloc/free 2MB 会把时间
-// 大量花在堆上；缓存后只在系统进程数增长时扩容。调用方有两个常驻线程加
-// 界面线程，用一把锁串行化（一次 NtQuerySystemInformation 是亚毫秒级）。
-static BYTE *g_procBuf = NULL;
-static ULONG g_procBufSize = 0;
-static CRITICAL_SECTION g_procBufCS;
-static INIT_ONCE g_procBufOnce = INIT_ONCE_STATIC_INIT;
-static BOOL CALLBACK ProcBufCsInit(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    DWORD pid;
+    wchar_t name[64];
+} ProcCacheEntry;
+#define PROC_CACHE_MAX 1024
+#define PROC_SNAP_MAX  4096
+static ProcCacheEntry g_procCache[PROC_CACHE_MAX];
+static ProcCacheEntry g_procCacheTmp[PROC_CACHE_MAX];
+static int g_procCacheN = 0;
+static CRITICAL_SECTION g_procCacheCS;
+static INIT_ONCE g_procCacheOnce = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK ProcCacheCsInit(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once; (void)param; (void)ctx;
-    InitializeCriticalSection(&g_procBufCS);
+    InitializeCriticalSection(&g_procCacheCS);
     return TRUE;
+}
+static int CmpDword(const void *a, const void *b) {
+    DWORD x = *(const DWORD*)a, y = *(const DWORD*)b;
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+// 1 = 取到映像名；0 = 瞬态失败（刚退出/未就绪，不缓存，下一轮重查）；
+// -1 = 打不开（无权限等，缓存空名占位，避免每轮重复 OpenProcess）。
+static int QueryProcBaseName(DWORD pid, wchar_t *out, int cap) {
+    out[0] = 0;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return GetLastError() == ERROR_ACCESS_DENIED ? -1 : 0;
+    wchar_t path[1024];
+    DWORD sz = 1024;
+    BOOL ok = QueryFullProcessImageNameW(h, 0, path, &sz);
+    DWORD err = ok ? 0 : GetLastError();
+    CloseHandle(h);
+    if (!ok) return err == ERROR_ACCESS_DENIED ? -1 : 0;
+    const wchar_t *base = path;
+    for (const wchar_t *p = path; *p; p++)
+        if (*p == L'\\' || *p == L'/') base = p + 1;
+    wcsncpy(out, base, (size_t)cap - 1);
+    out[cap - 1] = 0;
+    return 1;
 }
 
 static int FindProcessesFast(BOOL (*match)(const wchar_t*), DWORD *pids, int max) {
-#ifdef _WIN64
-    typedef LONG (WINAPI *NtQSI)(ULONG, PVOID, ULONG, PULONG);
-    static NtQSI qsi = NULL;
+    typedef BOOL (WINAPI *EnumProcFn)(DWORD*, DWORD, LPDWORD);
+    static EnumProcFn enumProc = NULL;
     static BOOL tried = FALSE;
     if (!tried) {
         tried = TRUE;
-        qsi = (NtQSI)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
+        enumProc = (EnumProcFn)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "K32EnumProcesses");
     }
-    if (!qsi) return -1;
-    InitOnceExecuteOnce(&g_procBufOnce, ProcBufCsInit, NULL, NULL);
-    EnterCriticalSection(&g_procBufCS);
-    int result = -1;
-    ULONG size = g_procBufSize >= (2u << 20) ? g_procBufSize : (2u << 20);
-    for (int tries = 0; tries < 8 && result < 0; tries++) {
-        if (g_procBufSize < size) {
-            BYTE *nb = (BYTE*)realloc(g_procBuf, size);
-            if (!nb) break;
-            g_procBuf = nb;
-            g_procBufSize = size;
+    if (!enumProc) return -1;  // 解析失败：交给 Toolhelp 兜底
+    InitOnceExecuteOnce(&g_procCacheOnce, ProcCacheCsInit, NULL, NULL);
+    DWORD snap[PROC_SNAP_MAX];
+    DWORD need = 0;
+    if (!enumProc(snap, sizeof(snap), &need) || need == 0 || need > sizeof(snap)) return -1;
+    int cnt = (int)(need / sizeof(DWORD));
+    qsort(snap, (size_t)cnt, sizeof(DWORD), CmpDword);
+
+    EnterCriticalSection(&g_procCacheCS);
+    int n = 0;
+    int nout = 0;
+    int i = 0;
+    for (int j = 0; j < cnt; j++) {
+        DWORD pid = snap[j];
+        if (j + 1 < cnt && snap[j + 1] == pid) continue;  // 排序后相邻去重
+        while (i < g_procCacheN && g_procCache[i].pid < pid) i++;  // 已退出的缓存项丢弃
+        if (i < g_procCacheN && g_procCache[i].pid == pid) {
+            if (g_procCache[i].name[0] && match(g_procCache[i].name) && n < max) pids[n++] = pid;
+            if (nout < PROC_CACHE_MAX) g_procCacheTmp[nout++] = g_procCache[i];
+            i++;
+            continue;
         }
-        ULONG ret = 0;
-        LONG st = qsi(5, g_procBuf, size, &ret);  // 5 = SystemProcessInformation（进程信息）
-        if (st == 0) {
-            int n = 0;
-            BYTE *p = g_procBuf;
-            for (;;) {
-                SPI_HEAD *spi = (SPI_HEAD*)p;
-                if (spi->ImageName.Buffer && spi->ImageName.Length >= 2) {
-                    wchar_t name[64];
-                    int len = spi->ImageName.Length / (int)sizeof(wchar_t);
-                    if (len > 63) len = 63;
-                    memcpy(name, spi->ImageName.Buffer, len * sizeof(wchar_t));
-                    name[len] = 0;
-                    if (match(name) && n < max) pids[n++] = (DWORD)(ULONG_PTR)spi->UniqueProcessId;
-                }
-                if (!spi->NextEntryOffset) break;
-                p += spi->NextEntryOffset;
-            }
-            result = n;
-        } else if ((ULONG)st != 0xC0000004UL) {
-            break;  // STATUS_INFO_LENGTH_MISMATCH 之外不重试
-        } else {
-            size = ret + 0x10000;
-        }
+        // 新 PID：查一次映像名。pid 0/4 是空闲/System 伪进程，没有映像名。
+        ProcCacheEntry e;
+        e.pid = pid;
+        e.name[0] = 0;
+        int r = (pid == 0 || pid == 4) ? -1 : QueryProcBaseName(pid, e.name, 64);
+        if (r == 0) continue;  // 瞬态失败：不缓存，下一轮重查，避免漏掉刚启动的客户端
+        if (e.name[0] && match(e.name) && n < max) pids[n++] = pid;
+        if (nout < PROC_CACHE_MAX) g_procCacheTmp[nout++] = e;
     }
-    LeaveCriticalSection(&g_procBufCS);
-    return result;
-#else
-    return -1;
-#endif
+    memcpy(g_procCache, g_procCacheTmp, (size_t)nout * sizeof(g_procCacheTmp[0]));
+    g_procCacheN = nout;
+    LeaveCriticalSection(&g_procCacheCS);
+    return n;
 }
 
 static int FindProcesses(BOOL (*match)(const wchar_t*), DWORD *pids, int max) {
@@ -271,9 +289,9 @@ static int FindProcesses(BOOL (*match)(const wchar_t*), DWORD *pids, int max) {
     return n;
 }
 
-// 轻量新进程检测已被移除：EnumProcesses + 「只查一次名」缓存会在进程启动
-// 瞬间查询失败时把 pid 永久记为已见，导致该进程整个生命周期漏 pin。
-// 看门狗改为 100ms 全量枚举 + PinOnce 内部 active/节流去重，失败可重试。
+// 进程名缓存只保留「查到映像名」或「确定打不开」的 PID；查询瞬态失败不写缓存，
+// 下一轮重查，不会像旧的「只查一次名」方案那样在进程启动瞬间把 pid 永久漏掉。
+// 主循环保持 100ms 轮询，PinOnce 内部按 active/节流去重，失败线程会被重试。
 static int GetProcessPath(DWORD pid, wchar_t *buf, int cap);
 
 static ULONGLONG GetProcStartTime(DWORD pid) {
@@ -1385,6 +1403,8 @@ static BOOL MemFind(const BYTE *buf, DWORD size, const char *needle, DWORD *pos)
 static DWORD FindViolenceRva(const BYTE *tx, DWORD size);
 
 #define CT_CAP (1u << 22)
+static SIZE_T ReadObjPrefix(HANDLE h, ULONGLONG addr, BYTE *buf, SIZE_T cap);
+static BOOL ObjHasName(HANDLE h, const BYTE *buf, SIZE_T got);
 static BOOL ScanWowOffsets(HANDLE h, BYTE *base, ClientOffsets *out) {
     memset(out, 0, sizeof(*out));
     PeSection text, rdata, data, rodata;
@@ -1504,20 +1524,31 @@ static BOOL ScanWowOffsets(HANDLE h, BYTE *base, ClientOffsets *out) {
     BOOL nameFound = FALSE, tripleFound = FALSE;
     if (ReadProcessMemory(h, base + (uncRva - 0xB8), &svcPtr, 8, NULL) && svcPtr) {
         BYTE obj[0x400];
-        SIZE_T got = 0;
-        if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcPtr, obj, sizeof(obj), &got)) {
+        SIZE_T got = ReadObjPrefix(h, svcPtr, obj, sizeof(obj));
+        if (got >= 0x18 && ObjHasName(h, obj, got)) {
+            nameFound = TRUE;
             DWORD namePos = 0;
-            if (MemFind(obj, (DWORD)got, "overrideArchive", &namePos)) {
-                nameFound = TRUE;
-                for (DWORD k = namePos; k + 12 <= got; k++) {
-                    if (*(DWORD*)(obj + k) == 0x3F800000 &&
-                        *(DWORD*)(obj + k + 4) == 1 &&
-                        *(DWORD*)(obj + k + 8) == 1) {
-                        svcValueOff = k;
-                        tripleFound = TRUE;
-                        break;
-                    }
+            DWORD start = 0;
+            if (MemFind(obj, (DWORD)got, "overrideArchive", &namePos)) start = namePos;
+            for (DWORD k = start; k + 12 <= got; k++) {
+                if (*(DWORD*)(obj + k) == 0x3F800000 &&
+                    *(DWORD*)(obj + k + 4) == 1 &&
+                    *(DWORD*)(obj + k + 8) == 1) {
+                    svcValueOff = k;
+                    tripleFound = TRUE;
+                    break;
                 }
+            }
+            if (!tripleFound) {
+                BYTE tb[12];
+                SIZE_T tg = ReadObjPrefix(h, (ULONGLONG)(ULONG_PTR)svcPtr + DEFAULT_SVC_VALUE_OFF, tb, sizeof(tb));
+                DWORD probe[3] = {0};
+                if (tg == sizeof(tb)) memcpy(probe, tb, sizeof(probe));
+                if (tg == sizeof(tb) && probe[0] == 0x3F800000 && probe[1] == 1 && probe[2] == 1)
+                    tripleFound = TRUE;
+                // 名称已确认但对象前缀被页边界截短读不到三元组：回退默认偏移；
+                // 写入前 SvcNormalize 仍会校验该处确实是 1/1/1 或 0/0/0。
+                svcValueOff = DEFAULT_SVC_VALUE_OFF;
             }
         }
     }
@@ -3027,8 +3058,8 @@ static DWORD WINAPI UncensorWatchThread(LPVOID) {
     while (g_thrRunning) {
         PrunePinPids();
         DWORD pids[16];
-        // 每轮全量枚举（单次 NtQuerySystemInformation，100ms 一次开销可忽略）：
-        // 不再用「只对新 pid 查名」的缓存，避免进程启动瞬间查询失败被永久漏掉；
+        // 每轮 PID 快照比对（见 FindProcessesFast）：只有新 PID 才查映像名，
+        // 查询瞬态失败不入缓存、下一轮重查，不会漏掉刚启动的客户端；
         // PinOnce 内部按 active/节流去重，失败线程会被重试。
         int n = FindProcesses(IsWowName, pids, 16);
         for (int i = 0; i < n; i++) {
