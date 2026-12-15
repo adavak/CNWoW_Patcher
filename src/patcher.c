@@ -16,6 +16,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 #include <math.h>
 #include <time.h>
 #if defined(_M_X64) || defined(__x86_64__)
@@ -51,7 +52,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.37.2"
+#define APP_VER  L"v1.37.5"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
@@ -77,7 +78,7 @@
 #define TOAST_W 580
 #define TOAST_H 104
 enum { TOAST_INI_WARN, TOAST_OFFSETS_CAPTURED, TOAST_CLIENT_UPDATED,
-       TOAST_QQ_COPIED, TOAST_ADMIN_REQUIRED, TOAST_INJECT_HINT,
+       TOAST_QQ_COPIED, TOAST_QQ_FAILED, TOAST_ADMIN_REQUIRED, TOAST_INJECT_HINT,
        TOAST_INJECT_ON, TOAST_INJECT_OFF, TOAST_EXIT_ON, TOAST_EXIT_OFF };
 #define TIMER_SLIDE  2
 #define TIMER_CLOSE  3
@@ -102,7 +103,8 @@ static int g_dpi = 96;
 static int Dpi(int v) { return MulDiv(v, g_dpi, 96); }
 static NOTIFYICONDATAW g_nid;
 static volatile BOOL g_gameRunning = FALSE;
-static volatile BOOL g_logOpen = FALSE;
+static BOOL g_logOpen = FALSE;
+static BOOL g_logPending = FALSE; // Protected by g_logCS along with g_logOpen.
 static CRITICAL_SECTION g_logCS;
 static wchar_t g_logBuf[64][160];
 static int g_logCount = 0;
@@ -257,21 +259,23 @@ static wchar_t g_wordBuf[32];
 static int g_wordBufLen = 0;
 
 static void LogMsg(const wchar_t *fmt, ...) {
-    wchar_t line[160];
+    wchar_t line[ARRAYSIZE(g_logBuf[0])] = {0};
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    int prefix = swprintf(line, ARRAYSIZE(line), L"[%02d:%02d:%02d] ", st.wHour, st.wMinute, st.wSecond);
+    if (prefix < 0 || (size_t)prefix >= ARRAYSIZE(line)) return;
     va_list ap;
     va_start(ap, fmt);
-    _vsnwprintf(line, 159, fmt, ap);
+    _vsnwprintf(line + prefix, ARRAYSIZE(line) - prefix - 1, fmt, ap);
     va_end(ap);
     EnterCriticalSection(&g_logCS);
-    wchar_t ts[16];
-    SYSTEMTIME st; GetLocalTime(&st);
-    swprintf(ts, 16, L"[%02d:%02d:%02d] ", st.wHour, st.wMinute, st.wSecond);
-    swprintf(g_logBuf[g_logHead], 160, L"%ls%ls", ts, line);
+    memcpy(g_logBuf[g_logHead], line, sizeof(line));
     g_logHead = (g_logHead + 1) % 64;
     if (g_logCount < 64) g_logCount++;
     else g_logStart = (g_logStart + 1) % 64;
+    if (g_logOpen && !g_logPending)
+        g_logPending = PostMessageW(g_hwndLog, WM_APP_LOG, 0, 0);
     LeaveCriticalSection(&g_logCS);
-    if (g_logOpen && g_hwndLog) PostMessageW(g_hwndLog, WM_APP_LOG, 0, 0);
 }
 
 static BOOL IsWowName(const wchar_t *n) {
@@ -1441,6 +1445,8 @@ static const IniSection g_iniSections[] = {
 static wchar_t g_iniUserPath[1200];
 static wchar_t g_iniCachePath[1200];
 static wchar_t g_iniActivePath[1200];
+// 按客户端类型记录最近写入成功的 ini，不改其它段的读取来源。
+static PVOID volatile g_savedIniPath[CK_NONE];
 static volatile BOOL g_injectAllowed = FALSE;
 static volatile BOOL g_injectManualOff = FALSE;  // 用户手动关闭后，慢机器自动开启不得再覆盖
 static volatile BOOL g_exitAfterGame = FALSE;    // 游戏正常运行后定时退出本程序
@@ -1559,15 +1565,18 @@ static BOOL IniGetString(const wchar_t *ini, const wchar_t *section, const wchar
     DWORD n = GetPrivateProfileStringW(section, key, L"", out, cap, ini);
     return n > 0 && out[0] != 0;
 }
-// 取当前 ini 层记录的客户端构建。sig 校验通过时客户端与该记录一致，
+// 优先读该客户端最近写入成功的 ini，尚未保存时用启动时选定的来源。
+// version / sha256 缺哪个就从内置配置补哪个。sig 校验通过后，
 // 日志直接用记录值，不重算 Wow.exe 的 SHA256（100+ MB，启动窗口里不合算）。
 static BOOL ReadRecordedBuild(ClientKind kind, wchar_t *ver, DWORD vcap, wchar_t *sha, DWORD scap) {
     const wchar_t *sec = SectionForKind(kind);
     if (!sec || !ver || !vcap || !sha || !scap) return FALSE;
     BOOL v = FALSE, s = FALSE;
-    if (g_iniActivePath[0]) {
-        v = IniGetString(g_iniActivePath, sec, L"version", ver, vcap);
-        s = IniGetString(g_iniActivePath, sec, L"sha256", sha, scap);
+    const wchar_t *ini = InterlockedCompareExchangePointer(&g_savedIniPath[kind], NULL, NULL);
+    if (!ini) ini = g_iniActivePath;
+    if (ini[0]) {
+        v = IniGetString(ini, sec, L"version", ver, vcap);
+        s = IniGetString(ini, sec, L"sha256", sha, scap);
     }
     if (!v) v = IniGetString(NULL, sec, L"version", ver, vcap);
     if (!s) s = IniGetString(NULL, sec, L"sha256", sha, scap);
@@ -2351,11 +2360,11 @@ static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
     const ClientMeta *meta = MetaForKind(k);
     if (!sec || !meta) return FALSE;
     ResolveIniSources();
-    BOOL any = FALSE;
+    wchar_t *savedPath = NULL;
     BOOL explicitChoice = g_injectAllowed || g_injectManualOff;
     if (g_iniCachePath[0]) {
         if (SaveOffsetsTo(g_iniCachePath, sec, meta, o, exePath)) {
-            any = TRUE;
+            savedPath = g_iniCachePath;
             // 共用设置/版本标记固定在文件最上端 [settings]。
             IniWriteSettingsEx(g_iniCachePath, g_injectAllowed, g_exitAfterGame, explicitChoice);
         }
@@ -2363,11 +2372,17 @@ static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
     // 同目录 ini 存在时同步写回（旧版发布包/手动覆盖都靠它自愈）。
     if (g_iniUserPath[0] && GetFileAttributesW(g_iniUserPath) != INVALID_FILE_ATTRIBUTES) {
         if (SaveOffsetsTo(g_iniUserPath, sec, meta, o, exePath)) {
-            any = TRUE;
+            // 两份都写成时沿用启动时选中的外部 ini；从内置配置启动则优先用缓存。
+            // 缓存没写成时，改读刚写好的同目录 ini。
+            if (!savedPath || (g_iniActivePath[0] && !g_iniActiveIsCache))
+                savedPath = g_iniUserPath;
             IniWriteSettingsEx(g_iniUserPath, g_injectAllowed, g_exitAfterGame, explicitChoice);
         }
     }
-    return any;
+    if (!savedPath) return FALSE;
+    InterlockedExchangePointer(&g_savedIniPath[k], savedPath);
+    PinLogW(L"ini saved source=%ls section=%ls", savedPath == g_iniCachePath ? L"cache" : L"file", sec);
+    return TRUE;
 }
 
 // ---- 正式服载入界面：DB2Storage 对象锚点直达 ----
@@ -4738,14 +4753,20 @@ static void HandleKey(const wchar_t *k) {
 
 static HWND g_logEdit;
 static wchar_t *BuildLogText(void) {
+    wchar_t *all = malloc(ARRAYSIZE(g_logBuf) * (ARRAYSIZE(g_logBuf[0]) + 2) * sizeof(*all));
     EnterCriticalSection(&g_logCS);
-    wchar_t *all = malloc(((size_t)g_logCount * 170 + 8) * sizeof(wchar_t));
+    g_logPending = FALSE;
     if (all) {
-        all[0] = 0;
+        wchar_t *dst = all;
         for (int i = 0; i < g_logCount; i++) {
-            wcscat(all, g_logBuf[(g_logStart + i) % 64]);
-            wcscat(all, L"\r\n");
+            const wchar_t *src = g_logBuf[(g_logStart + i) % ARRAYSIZE(g_logBuf)];
+            size_t len = wcslen(src);
+            wmemcpy(dst, src, len);
+            dst += len;
+            *dst++ = L'\r';
+            *dst++ = L'\n';
         }
+        *dst = 0;
     }
     LeaveCriticalSection(&g_logCS);
     return all;
@@ -4774,15 +4795,19 @@ static void SetDarkTitle(HWND hwnd) {
 }
 static void OpenLogWindow(void) {
     if (g_logOpen) return;
-    g_logOpen = TRUE;
     g_hwndLog = CreateWindowExW(0, L"CNWoWPatcherLog", L"CN-WoW Patcher · Log",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, Dpi(675), Dpi(525), NULL, NULL, GetModuleHandleW(NULL), NULL);
+    if (!g_hwndLog) return;
     SetDarkTitle(g_hwndLog);
     RECT cr; GetClientRect(g_hwndLog, &cr);
     g_logEdit = CreateWindowExW(0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL,
         0, 0, cr.right, cr.bottom, g_hwndLog, NULL, GetModuleHandleW(NULL), NULL);
+    if (!g_logEdit) {
+        DestroyWindow(g_hwndLog);
+        return;
+    }
     SendMessageW(g_logEdit, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
     {
         HMODULE ux = GetModuleHandleW(L"uxtheme.dll");
@@ -4799,16 +4824,18 @@ static void OpenLogWindow(void) {
     RECT r; GetWindowRect(g_hwnd, &r);
     SetWindowPos(g_hwndLog, NULL, r.right + 8, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
     ShowWindow(g_hwndLog, SW_SHOW);
-
-    wchar_t *all = BuildLogText();
-    if (all) { SetWindowTextW(g_logEdit, all); free(all); }
+    EnterCriticalSection(&g_logCS);
+    g_logOpen = TRUE;
+    LeaveCriticalSection(&g_logCS);
     LogMsg(L"秘籍生效！Log 模式开启");
 }
 
 static void RefreshLog(void) {
     wchar_t *all = BuildLogText();
     if (all) { SetWindowTextW(g_logEdit, all); free(all); }
-    SendMessageW(g_logEdit, EM_SETSEL, -1, -1);
+    int end = GetWindowTextLengthW(g_logEdit);
+    SendMessageW(g_logEdit, EM_SETSEL, end, end);
+    SendMessageW(g_logEdit, EM_SCROLLCARET, 0, 0);
 }
 
 static void ShowChaosMenu(HWND h);
@@ -5315,6 +5342,10 @@ static void ShowToastId(int id) {
         g_toastTitle = L"客户端版本已变化";
         g_toastBody = L"已重新抓取偏移，请退出游戏后重新进入。";
         break;
+    case TOAST_QQ_FAILED:
+        g_toastTitle = L"复制失败";
+        g_toastBody = L"请在 QQ 中手动搜索群号 339651215。";
+        break;
     case TOAST_QQ_COPIED:
         g_toastTitle = L"QQ 群";
         g_toastBody = L"群号已复制：339651215。请在 QQ 中搜索加群。";
@@ -5368,22 +5399,24 @@ static void PostToast(int id) {
     if (g_hwnd) PostMessageW(g_hwnd, WM_SHOW_TOAST, (WPARAM)id, 0);
 }
 
-static void CopyTextToClipboard(const wchar_t *s) {
-    if (!OpenClipboard(g_hwnd)) return;
-    EmptyClipboard();
+static BOOL CopyTextToClipboard(const wchar_t *s) {
     size_t n = (wcslen(s) + 1) * sizeof(wchar_t);
     HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, n);
-    if (h) {
-        void *p = GlobalLock(h);
-        if (p) {
-            memcpy(p, s, n);
-            GlobalUnlock(h);
-            SetClipboardData(CF_UNICODETEXT, h);
-        } else {
-            GlobalFree(h);
-        }
+    if (!h) return FALSE;
+    void *p = GlobalLock(h);
+    if (!p) {
+        GlobalFree(h);
+        return FALSE;
     }
-    CloseClipboard();
+    memcpy(p, s, n);
+    GlobalUnlock(h);
+    BOOL copied = FALSE;
+    if (OpenClipboard(g_hwnd)) {
+        copied = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, h);
+        CloseClipboard();
+    }
+    if (!copied) GlobalFree(h);
+    return copied;
 }
 
 static void ToggleInjectMode(void) {
@@ -5438,8 +5471,7 @@ static void ShowFeedbackMenu(HWND h) {
     if (cmd == IDM_FEEDBACK_GITHUB) {
         ShellExecuteW(g_hwnd, L"open", L"https://github.com/adavak/CNWoW_Patcher/issues/new", NULL, NULL, SW_SHOWNORMAL);
     } else if (cmd == IDM_FEEDBACK_QQ) {
-        CopyTextToClipboard(L"339651215");
-        ShowToastId(TOAST_QQ_COPIED);
+        ShowToastId(CopyTextToClipboard(L"339651215") ? TOAST_QQ_COPIED : TOAST_QQ_FAILED);
     } else if (cmd == IDM_FEEDBACK_LOG) {
         if (g_pinLogDir[0]) {
             ShellExecuteW(g_hwnd, L"open", g_pinLogDir, NULL, NULL, SW_SHOWNORMAL);
@@ -6088,12 +6120,11 @@ static LRESULT CALLBACK LogWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             MoveWindow(g_logEdit, 0, 0, cr.right, cr.bottom, TRUE);
         }
         return 0;
-    case WM_CLOSE:
-        g_logOpen = FALSE;
-        DestroyWindow(hwnd);
-        return 0;
     case WM_DESTROY:
-        g_hwndLog = NULL;
+        EnterCriticalSection(&g_logCS);
+        g_logOpen = g_logPending = FALSE;
+        g_hwndLog = g_logEdit = NULL;
+        LeaveCriticalSection(&g_logCS);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
