@@ -45,7 +45,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.37.5"
+#define APP_VER  L"v1.38.0"
 #define APP_AUTH L"Adavak"
 
 #define IDC_START_BTN  1003
@@ -146,13 +146,25 @@ static void LogMsg(const wchar_t *fmt, ...) {
     LeaveCriticalSection(&g_logCS);
 }
 
+// Hot path for process-name matching (the watchdog walks every process each
+// round): hand-rolled ASCII case-insensitive compare avoids thousands of
+// locale-aware _wcsicmp calls per round.
+static BOOL AsciiEqI(const wchar_t *a, const wchar_t *b) {
+    for (;; a++, b++) {
+        wchar_t ca = *a, cb = *b;
+        if (ca >= L'A' && ca <= L'Z') ca += 32;
+        if (cb >= L'A' && cb <= L'Z') cb += 32;
+        if (ca != cb) return FALSE;
+        if (!ca) return TRUE;
+    }
+}
 static BOOL IsWowName(const wchar_t *n) {
-    return _wcsicmp(n, L"wow.exe") == 0 || _wcsicmp(n, L"wow") == 0 ||
-           _wcsicmp(n, L"wowclassic.exe") == 0 || _wcsicmp(n, L"wowclassic") == 0;
+    return AsciiEqI(n, L"wow.exe") || AsciiEqI(n, L"wow") ||
+           AsciiEqI(n, L"wowclassic.exe") || AsciiEqI(n, L"wowclassic");
 }
 static BOOL IsBnetName(const wchar_t *n) {
-    return _wcsicmp(n, L"battle.net.exe") == 0 || _wcsicmp(n, L"battle.net") == 0 ||
-           _wcsicmp(n, L"battle.net launcher.exe") == 0 || _wcsicmp(n, L"battle.net launcher") == 0;
+    return AsciiEqI(n, L"battle.net.exe") || AsciiEqI(n, L"battle.net") ||
+           AsciiEqI(n, L"battle.net launcher.exe") || AsciiEqI(n, L"battle.net launcher");
 }
 
 // Client type, distinguished by install directory. Classic-family clients
@@ -196,90 +208,99 @@ static const ClientMeta *MetaForKind(ClientKind k) {
     return NULL;
 }
 
-// Fast process enumeration: one NtQuerySystemInformation(SystemProcessInformation)
-// call is an order of magnitude faster than Toolhelp, good for 100 ms polling.
-// Only the layout up to UniqueProcessId is used (x64).
-typedef struct { USHORT Length, MaximumLength; PWSTR Buffer; } UNI_STR;
+// Fast process enumeration: K32EnumProcesses returns only the PID list
+// (~20 us per call), whereas NtQuerySystemInformation(SystemProcessInformation)
+// attaches thread info for every process (about 5 ms on a machine with 300+
+// processes / 7000+ threads). The watcher polls at a short interval, so idle
+// spinning would burn about 0.2 of a core (roughly 1% in Task Manager on a
+// 20-core machine). Keep a PID -> image name cache keyed by PID snapshots:
+// each round only compares PIDs and only new PIDs query the image name, so
+// idle CPU is near zero; detection latency for new processes is unchanged
+// (visible in the same round).
 typedef struct {
-    ULONG NextEntryOffset;
-    ULONG NumberOfThreads;
-    LARGE_INTEGER WorkingSetPrivateSize;
-    ULONG HardFaultCount;
-    ULONG NumberOfThreadsHighWatermark;
-    ULONGLONG CycleTime;
-    LARGE_INTEGER CreateTime;
-    LARGE_INTEGER UserTime;
-    LARGE_INTEGER KernelTime;
-    UNI_STR ImageName;
-    LONG BasePriority;
-    HANDLE UniqueProcessId;
-} SPI_HEAD;
-
-// Reuse one process-enumeration buffer: the watcher runs every 25 ms and a
-// malloc/free of 2 MB per round spends most of its time in the heap. Two
-// resident threads plus the UI thread call this, so serialize with one lock
-// (a single NtQuerySystemInformation call takes well under a millisecond).
-static BYTE *g_procBuf = NULL;
-static ULONG g_procBufSize = 0;
-static CRITICAL_SECTION g_procBufCS;
-static INIT_ONCE g_procBufOnce = INIT_ONCE_STATIC_INIT;
-static BOOL CALLBACK ProcBufCsInit(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    DWORD pid;
+    wchar_t name[64];
+} ProcCacheEntry;
+#define PROC_CACHE_MAX 1024
+#define PROC_SNAP_MAX  4096
+static ProcCacheEntry g_procCache[PROC_CACHE_MAX];
+static ProcCacheEntry g_procCacheTmp[PROC_CACHE_MAX];
+static int g_procCacheN = 0;
+static CRITICAL_SECTION g_procCacheCS;
+static INIT_ONCE g_procCacheOnce = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK ProcCacheCsInit(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once; (void)param; (void)ctx;
-    InitializeCriticalSection(&g_procBufCS);
+    InitializeCriticalSection(&g_procCacheCS);
     return TRUE;
+}
+static int CmpDword(const void *a, const void *b) {
+    DWORD x = *(const DWORD*)a, y = *(const DWORD*)b;
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+// 1 = got image name; 0 = transient failure (exiting / not ready, not cached,
+// retried next round); -1 = cannot open (no access etc., cached with an empty
+// name so OpenProcess is not repeated every round).
+static int QueryProcBaseName(DWORD pid, wchar_t *out, int cap) {
+    out[0] = 0;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return GetLastError() == ERROR_ACCESS_DENIED ? -1 : 0;
+    wchar_t path[1024];
+    DWORD sz = 1024;
+    BOOL ok = QueryFullProcessImageNameW(h, 0, path, &sz);
+    DWORD err = ok ? 0 : GetLastError();
+    CloseHandle(h);
+    if (!ok) return err == ERROR_ACCESS_DENIED ? -1 : 0;
+    const wchar_t *base = path;
+    for (const wchar_t *p = path; *p; p++)
+        if (*p == L'\\' || *p == L'/') base = p + 1;
+    wcsncpy(out, base, (size_t)cap - 1);
+    out[cap - 1] = 0;
+    return 1;
 }
 
 static int FindProcessesFast(BOOL (*match)(const wchar_t*), DWORD *pids, int max) {
-#ifdef _WIN64
-    typedef LONG (WINAPI *NtQSI)(ULONG, PVOID, ULONG, PULONG);
-    static NtQSI qsi = NULL;
+    typedef BOOL (WINAPI *EnumProcFn)(DWORD*, DWORD, LPDWORD);
+    static EnumProcFn enumProc = NULL;
     static BOOL tried = FALSE;
     if (!tried) {
         tried = TRUE;
-        qsi = (NtQSI)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
+        enumProc = (EnumProcFn)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "K32EnumProcesses");
     }
-    if (!qsi) return -1;
-    InitOnceExecuteOnce(&g_procBufOnce, ProcBufCsInit, NULL, NULL);
-    EnterCriticalSection(&g_procBufCS);
-    int result = -1;
-    ULONG size = g_procBufSize >= (2u << 20) ? g_procBufSize : (2u << 20);
-    for (int tries = 0; tries < 8 && result < 0; tries++) {
-        if (g_procBufSize < size) {
-            BYTE *nb = (BYTE*)realloc(g_procBuf, size);
-            if (!nb) break;
-            g_procBuf = nb;
-            g_procBufSize = size;
+    if (!enumProc) return -1;  // lookup failed: fall back to Toolhelp
+    InitOnceExecuteOnce(&g_procCacheOnce, ProcCacheCsInit, NULL, NULL);
+    DWORD snap[PROC_SNAP_MAX];
+    DWORD need = 0;
+    if (!enumProc(snap, sizeof(snap), &need) || need == 0 || need > sizeof(snap)) return -1;
+    int cnt = (int)(need / sizeof(DWORD));
+    qsort(snap, (size_t)cnt, sizeof(DWORD), CmpDword);
+
+    EnterCriticalSection(&g_procCacheCS);
+    int n = 0;
+    int nout = 0;
+    int i = 0;
+    for (int j = 0; j < cnt; j++) {
+        DWORD pid = snap[j];
+        if (j + 1 < cnt && snap[j + 1] == pid) continue;  // sorted adjacent dedupe
+        while (i < g_procCacheN && g_procCache[i].pid < pid) i++;  // drop exited entries
+        if (i < g_procCacheN && g_procCache[i].pid == pid) {
+            if (g_procCache[i].name[0] && match(g_procCache[i].name) && n < max) pids[n++] = pid;
+            if (nout < PROC_CACHE_MAX) g_procCacheTmp[nout++] = g_procCache[i];
+            i++;
+            continue;
         }
-        ULONG ret = 0;
-        LONG st = qsi(5, g_procBuf, size, &ret);  // SystemProcessInformation
-        if (st == 0) {
-            int n = 0;
-            BYTE *p = g_procBuf;
-            for (;;) {
-                SPI_HEAD *spi = (SPI_HEAD*)p;
-                if (spi->ImageName.Buffer && spi->ImageName.Length >= 2) {
-                    wchar_t name[64];
-                    int len = spi->ImageName.Length / (int)sizeof(wchar_t);
-                    if (len > 63) len = 63;
-                    memcpy(name, spi->ImageName.Buffer, len * sizeof(wchar_t));
-                    name[len] = 0;
-                    if (match(name) && n < max) pids[n++] = (DWORD)(ULONG_PTR)spi->UniqueProcessId;
-                }
-                if (!spi->NextEntryOffset) break;
-                p += spi->NextEntryOffset;
-            }
-            result = n;
-        } else if ((ULONG)st != 0xC0000004UL) {
-            break;  // no retry for anything other than STATUS_INFO_LENGTH_MISMATCH
-        } else {
-            size = ret + 0x10000;
-        }
+        // New PID: query the image name once. pid 0/4 are Idle/System pseudo-processes.
+        ProcCacheEntry e;
+        e.pid = pid;
+        e.name[0] = 0;
+        int r = (pid == 0 || pid == 4) ? -1 : QueryProcBaseName(pid, e.name, 64);
+        if (r == 0) continue;  // transient failure: do not cache, retry next round
+        if (e.name[0] && match(e.name) && n < max) pids[n++] = pid;
+        if (nout < PROC_CACHE_MAX) g_procCacheTmp[nout++] = e;
     }
-    LeaveCriticalSection(&g_procBufCS);
-    return result;
-#else
-    return -1;
-#endif
+    memcpy(g_procCache, g_procCacheTmp, (size_t)nout * sizeof(g_procCacheTmp[0]));
+    g_procCacheN = nout;
+    LeaveCriticalSection(&g_procCacheCS);
+    return n;
 }
 
 static int FindProcesses(BOOL (*match)(const wchar_t*), DWORD *pids, int max) {
@@ -300,11 +321,10 @@ static int FindProcesses(BOOL (*match)(const wchar_t*), DWORD *pids, int max) {
     return n;
 }
 
-// Lightweight new-process detection was removed: the EnumProcesses
-// "query the name only once" cache permanently marked a pid as seen when the
-// name lookup failed at process start, so that process was never pinned.
-// The watchdog now does a full 100 ms enumeration; PinOnce dedupes with
-// active/throttle and retries failed threads.
+// The process-name cache only keeps PIDs whose image name was resolved or that
+// definitely cannot be opened; transient lookup failures are not cached and
+// are retried next round, so a client starting up is never missed permanently.
+// PinOnce dedupes by active/throttle and retries failed threads.
 static int GetProcessPath(DWORD pid, wchar_t *buf, int cap);
 
 static ULONGLONG GetProcStartTime(DWORD pid) {
@@ -859,6 +879,8 @@ static BOOL MemFind(const BYTE *buf, DWORD size, const char *needle, DWORD *pos)
 }
 
 #define CT_CAP (1u << 22)
+static SIZE_T ReadObjPrefix(HANDLE h, ULONGLONG addr, BYTE *buf, SIZE_T cap);
+static BOOL ObjHasName(HANDLE h, const BYTE *buf, SIZE_T got);
 static BOOL ScanWowOffsets(HANDLE h, BYTE *base, ClientOffsets *out) {
     memset(out, 0, sizeof(*out));
     PeSection text, rdata, data, rodata;
@@ -974,18 +996,27 @@ static BOOL ScanWowOffsets(HANDLE h, BYTE *base, ClientOffsets *out) {
     ULONGLONG svcPtr = 0;
     if (ReadProcessMemory(h, base + (uncRva - 0xB8), &svcPtr, 8, NULL) && svcPtr) {
         BYTE obj[0x400];
-        SIZE_T got = 0;
-        if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcPtr, obj, sizeof(obj), &got)) {
+        SIZE_T got = ReadObjPrefix(h, svcPtr, obj, sizeof(obj));
+        if (got >= 0x18 && ObjHasName(h, obj, got)) {
             DWORD namePos = 0;
-            if (MemFind(obj, (DWORD)got, "overrideArchive", &namePos)) {
-                for (DWORD k = namePos; k + 12 <= got; k++) {
-                    if (*(DWORD*)(obj + k) == 0x3F800000 &&
-                        *(DWORD*)(obj + k + 4) == 1 &&
-                        *(DWORD*)(obj + k + 8) == 1) {
-                        svcValueOff = k;
-                        break;
-                    }
+            DWORD start = 0;
+            if (MemFind(obj, (DWORD)got, "overrideArchive", &namePos)) start = namePos;
+            for (DWORD k = start; k + 12 <= got; k++) {
+                if (*(DWORD*)(obj + k) == 0x3F800000 &&
+                    *(DWORD*)(obj + k + 4) == 1 &&
+                    *(DWORD*)(obj + k + 8) == 1) {
+                    svcValueOff = k;
+                    break;
                 }
+            }
+            if (!svcValueOff) {
+                BYTE tb[12];
+                SIZE_T tg = ReadObjPrefix(h, (ULONGLONG)(ULONG_PTR)svcPtr + DEFAULT_SVC_VALUE_OFF, tb, sizeof(tb));
+                DWORD probe[3] = {0};
+                if (tg == sizeof(tb)) memcpy(probe, tb, sizeof(probe));
+                (void)probe;  // name confirmed; SvcNormalize re-validates the triple before writing
+                // Fallback when the object prefix was cut at a page boundary.
+                svcValueOff = DEFAULT_SVC_VALUE_OFF;
             }
         }
     }
@@ -1573,7 +1604,7 @@ static void PinMarkAccessFail(DWORD pid, const char *stage, DWORD err) {
     // q=1 means the process is alive and limited queries work; only the
     // full-access handle was denied (a classic elevation problem).
     PinLog("pin %s fail pid=%lu err=%lu q=%d", stage, (unsigned long)pid, (unsigned long)err, havePath ? 1 : 0);
-    LogMsg(L"PID %lu: cannot access the game process (error %lu). Exit the game and this tool, then run this tool as administrator.",
+    LogMsg(L"PID %lu: cannot access the game process (error %lu). Close the game and this tool, then right-click this tool and choose Run as administrator.",
            (unsigned long)pid, (unsigned long)err);
     if (err == ERROR_ACCESS_DENIED) {
         static LONG lastAdminPid = 0;
@@ -1588,12 +1619,14 @@ static void PinMarkAccessFail(DWORD pid, const char *stage, DWORD err) {
 // PIN_RETRY_MS throttle instead of skipping the process for its lifetime.
 static DWORD WINAPI HarmonizePinThread(LPVOID param) {
     DWORD pid = (DWORD)(ULONG_PTR)param;
+    PinLog("-------------PID %5lu-------------", (unsigned long)pid);
     DWORD r = HarmonizePinThreadBody(pid);
     EnterCriticalSection(&g_pinCS);
     for (int i = 0; i < g_pinN; i++) {
         if (g_pinPids[i].pid == pid) { g_pinPids[i].active = FALSE; break; }
     }
     LeaveCriticalSection(&g_pinCS);
+    PinLog("-------------END %5lu-------------", (unsigned long)pid);
     return r;
 }
 
@@ -1949,10 +1982,10 @@ static DWORD WINAPI HarmonizeWatchThread(LPVOID) {
     while (g_thrRunning) {
         PrunePinPids();
         DWORD pids[16];
-        // Full enumeration every round (one NtQuerySystemInformation call;
-        // negligible at 100 ms). The old "query the name only once" cache
-        // permanently missed processes whose lookup failed at start-up;
-        // PinOnce dedupes by active/throttle and retries failed threads.
+        // Per-round PID snapshot comparison (see FindProcessesFast): only new
+        // PIDs query the image name, and transient lookup failures are not
+        // cached (retried next round), so newly started clients are never
+        // missed; PinOnce dedupes by active/throttle and retries failed threads.
         int n = FindProcesses(IsWowName, pids, 16);
         for (int i = 0; i < n; i++) {
             PinOnce(pids[i]);
@@ -1962,8 +1995,18 @@ static DWORD WINAPI HarmonizeWatchThread(LPVOID) {
     return 0;
 }
 
-static void TrayShow(void) { Shell_NotifyIconW(NIM_ADD, &g_nid); }
-static void TrayHide(void) { Shell_NotifyIconW(NIM_DELETE, &g_nid); }
+static BOOL g_inTray = FALSE;
+static void TrayShow(void) { if (Shell_NotifyIconW(NIM_ADD, &g_nid)) g_inTray = TRUE; }
+static void TrayHide(void) { if (Shell_NotifyIconW(NIM_DELETE, &g_nid)) g_inTray = FALSE; }
+// Tray hover tip carries the current status so it is visible while hidden in the tray.
+static void TrayUpdateTip(const wchar_t *status) {
+    wchar_t tip[ARRAYSIZE(g_nid.szTip)];
+    _snwprintf(tip, ARRAYSIZE(tip) - 1, L"WoW Harmonizer " APP_VER L" - %ls", status ? status : L"");
+    tip[ARRAYSIZE(tip) - 1] = 0;
+    if (wcscmp(tip, g_nid.szTip) == 0) return;
+    wcscpy(g_nid.szTip, tip);
+    if (g_inTray) Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+}
 
 static LRESULT WINAPI OnCtlColor(HWND hwnd, HDC hdc, HWND child, int) {
     int id = GetDlgCtrlID(child);
@@ -2155,20 +2198,22 @@ static void UpdateUI(void) {
         DWORD pids[16];
         g_gameRunning = FindProcesses(IsWowName, pids, 16) > 0;
     }
+    wchar_t statusBuf[192];
     if (!g_gameRunning) {
         g_clientSettled = FALSE;
-        SetTextIfChanged(g_lblStatus, kWaitText);
+        wcscpy(statusBuf, kWaitText);
+        SetTextIfChanged(g_lblStatus, statusBuf);
         SetDot(g_dotStatus, &g_statusColor, COL_GRAY);
     } else {
-        wchar_t buf[192];
         COLORREF dot = COL_GRAY;
         BOOL settled = FALSE;
-        BuildLatestClientStatus(buf, 192, &dot, &settled);
+        BuildLatestClientStatus(statusBuf, 192, &dot, &settled);
         if (settled) g_runOk = TRUE;
         g_clientSettled = settled;
-        SetTextIfChanged(g_lblStatus, buf);
+        SetTextIfChanged(g_lblStatus, statusBuf);
         SetDot(g_dotStatus, &g_statusColor, dot);
     }
+    TrayUpdateTip(statusBuf);
     if (g_closeWait && g_runOk && (!g_gameRunning || g_clientSettled)) {
         g_closeWait = FALSE;
         g_closeAt = GetTickCount64() + (ULONGLONG)CLOSE_SECONDS * 1000;
@@ -2591,8 +2636,13 @@ static void ShowToastId(int id) {
         HRGN rgn = CreateRoundRectRgn(0, 0, TOAST_W + 1, TOAST_H + 1, 12, 12);
         if (rgn) SetWindowRgn(g_toast, rgn, TRUE);
     }
-    RECT wa;
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    // Follow the monitor hosting the main window instead of always the primary one.
+    RECT wa = { 0, 0, 1024, 768 };
+    MONITORINFO mi = { sizeof(mi) };
+    if (GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST), &mi))
+        wa = mi.rcWork;
+    else
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     g_toastX = wa.right - TOAST_W - 24;
     g_toastTargetY = wa.bottom - TOAST_H - 24;
     g_toastStartY = g_toastTargetY + 32;
@@ -2617,6 +2667,7 @@ static void ShowFeedbackMenu(HWND h) {
     AppendMenuW(menu, MF_STRING, IDM_FEEDBACK_LOG, L"Open log folder");
     POINT pt;
     GetCursorPos(&pt);
+    SetForegroundWindow(g_hwnd);
     int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hwnd, NULL);
     DestroyMenu(menu);
     if (cmd == IDM_FEEDBACK_GITHUB) {
@@ -2746,6 +2797,67 @@ static void HideHintTip(void) {
 
 static const wchar_t kOpenBnetText[] = L"▶  Open Battle.net";
 
+// Draw only the breathing handle on the slide button (4x supersampling):
+// the supersample buffer is reused, no full-button off-screen bitmap per frame.
+static void DrawBreathHandle(HDC hdc, HWND btn, COLORREF bg, double breath) {
+    if (breath <= 0.001) return;
+    RECT handle;
+    SlideHandleRect(btn, &handle);
+    COLORREF base = BlendColor(bg, RGB(255, 255, 255), 0.62);
+    COLORREF hc = BlendColor(bg, base, breath);
+    int hw = handle.right - handle.left, hh = handle.bottom - handle.top;
+    const int SS = 4;
+    static HDC hmem = NULL;
+    static HBITMAP hbmp = NULL;
+    static int cw = 0, ch = 0;
+    if (hmem && (cw != hw || ch != hh)) {
+        DeleteDC(hmem);
+        DeleteObject(hbmp);
+        hmem = NULL;
+        hbmp = NULL;
+    }
+    if (!hmem) {
+        hmem = CreateCompatibleDC(hdc);
+        hbmp = hmem ? CreateCompatibleBitmap(hdc, hw * SS, hh * SS) : NULL;
+        if (!hmem || !hbmp) {
+            if (hbmp) DeleteObject(hbmp);
+            if (hmem) DeleteDC(hmem);
+            hmem = NULL;
+            hbmp = NULL;
+        } else {
+            cw = hw;
+            ch = hh;
+        }
+    }
+    if (hmem && hbmp) {
+        HGDIOBJ oldHB = SelectObject(hmem, hbmp);
+        RECT hr = { 0, 0, hw * SS, hh * SS };
+        HBRUSH hbg = CreateSolidBrush(bg);
+        FillRect(hmem, &hr, hbg);
+        DeleteObject(hbg);
+        HBRUSH handleBr = CreateSolidBrush(hc);
+        HGDIOBJ oldBrush = SelectObject(hmem, handleBr);
+        HGDIOBJ oldPen = SelectObject(hmem, GetStockObject(NULL_PEN));
+        RoundRect(hmem, 0, 0, hw * SS, hh * SS, 8 * SS, 8 * SS);
+        SelectObject(hmem, oldBrush);
+        SelectObject(hmem, oldPen);
+        DeleteObject(handleBr);
+        int oldMode = SetStretchBltMode(hdc, HALFTONE);
+        SetBrushOrgEx(hdc, 0, 0, NULL);
+        StretchBlt(hdc, handle.left, handle.top, hw, hh, hmem, 0, 0, hw * SS, hh * SS, SRCCOPY);
+        if (oldMode) SetStretchBltMode(hdc, oldMode);
+        SelectObject(hmem, oldHB);
+    } else {
+        HBRUSH handleBr = CreateSolidBrush(hc);
+        HGDIOBJ oldBrush = SelectObject(hdc, handleBr);
+        HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(NULL_PEN));
+        RoundRect(hdc, handle.left, handle.top, handle.right, handle.bottom, 8, 8);
+        SelectObject(hdc, oldBrush);
+        SelectObject(hdc, oldPen);
+        DeleteObject(handleBr);
+    }
+}
+
 static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
@@ -2775,8 +2887,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         g_dotStatus = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
             bx, 207, 18, 18, hwnd, (HMENU)IDC_STATUS_DOT, NULL, NULL);
+        // Leave room for two lines so wrapped multi-client/long statuses are not clipped.
         g_lblStatus = CreateWindowExW(0, L"STATIC", kWaitText, WS_CHILD | WS_VISIBLE,
-            bx + 30, 201, 600, 30, hwnd, (HMENU)IDC_STATUS_LBL, NULL, NULL);
+            bx + 30, 201, 600, 64, hwnd, (HMENU)IDC_STATUS_LBL, NULL, NULL);
         SendMessageW(g_lblStatus, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
 
         Subclass(g_btnStart);
@@ -2798,7 +2911,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         g_nid.uCallbackMessage = WM_TRAYICON;
         g_nid.hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
-        wcscpy(g_nid.szTip, L"WoW Harmonizer " APP_VER);
+        _snwprintf(g_nid.szTip, ARRAYSIZE(g_nid.szTip) - 1, L"WoW Harmonizer " APP_VER L" - %ls", kWaitText);
+        g_nid.szTip[ARRAYSIZE(g_nid.szTip) - 1] = 0;
 
         {
             HICON hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
@@ -2830,6 +2944,36 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             BOOL down = !disabled && (di->itemState & ODS_SELECTED) != 0;
             COLORREF bg = disabled ? COL_PANEL : (down ? COL_ACCENT_H : (g_btnHover ? COL_ACCENT_HV : COL_ACCENT));
 
+            // The breathing handle appears in the last 2 s of each cycle; it is
+            // solid while hovered/dragging/closing.
+            double breath = 1.0;
+            if (g_slidePos == 0 && !g_slideDragging && !g_closeWait && !g_closeAt && !g_btnHover) {
+                ULONGLONG cyc = (GetTickCount64() - g_breathStart) % BREATH_CYCLE_MS;
+                if (cyc < BREATH_LIT_MS) breath = 0.0;
+                else {
+                    double t = (double)(cyc - BREATH_LIT_MS) / (double)(BREATH_CYCLE_MS - BREATH_LIT_MS);
+                    breath = sin(t * 3.14159265358979323846);
+                }
+            }
+            // Pulse frames only repaint the small handle region: fill that patch
+            // with the background and draw the handle, skipping the full button.
+            if (!disabled && !down && g_slidePos == 0 && !g_slideDragging &&
+                !g_closeWait && !g_closeAt && !g_btnHover) {
+                RECT hr;
+                SlideHandleRect(di->hwndItem, &hr);
+                InflateRect(&hr, 2, 2);
+                RECT clip;
+                if (GetClipBox(hdc, &clip) > 0 &&
+                    clip.left >= hr.left && clip.top >= hr.top &&
+                    clip.right <= hr.right && clip.bottom <= hr.bottom) {
+                    HBRUSH fastBg = CreateSolidBrush(bg);
+                    FillRect(hdc, &clip, fastBg);
+                    DeleteObject(fastBg);
+                    DrawBreathHandle(hdc, di->hwndItem, bg, breath);
+                    return TRUE;
+                }
+            }
+
             HDC mem = CreateCompatibleDC(hdc);
             HBITMAP bmp = CreateCompatibleBitmap(hdc, bw, bh);
             HGDIOBJ oldBmp = SelectObject(mem, bmp);
@@ -2846,14 +2990,14 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const wchar_t *label = kOpenBnetText;
             COLORREF txt = RGB(255, 255, 255);
             if (g_closeAt) {
-                swprintf(closeLabel, 32, L"Closing in %d s", g_closeShown);
+                swprintf(closeLabel, 32, L"Exiting in %d s", g_closeShown);
                 label = closeLabel;
                 txt = COL_GOLD;
             } else if (g_closeWait) {
-                label = L"Closing after harmonizing…";
+                label = L"Exiting after harmonizing…";
                 txt = COL_GOLD;
             } else if (pos >= mid) {
-                label = L"Close completely";
+                label = L"Exit completely";
                 int k = mid + SLIDE_FADE - pos;
                 if (k <= 0) {
                     txt = COL_GOLD;
@@ -2876,56 +3020,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetTextColor(mem, txt);
             DrawTextW(mem, label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-            double breath = 1.0;
-            if (g_slidePos == 0 && !g_slideDragging && !g_closeWait && !g_closeAt && !g_btnHover) {
-                ULONGLONG cyc = (GetTickCount64() - g_breathStart) % BREATH_CYCLE_MS;
-                if (cyc < BREATH_LIT_MS) breath = 0.0;
-                else {
-                    double t = (double)(cyc - BREATH_LIT_MS) / (double)(BREATH_CYCLE_MS - BREATH_LIT_MS);
-                    breath = sin(t * 3.14159265358979323846);
-                }
-            }
-            if (breath > 0.001) {
-                RECT handle;
-                SlideHandleRect(di->hwndItem, &handle);
-                COLORREF base = BlendColor(bg, RGB(255, 255, 255), 0.62);
-                COLORREF hc = BlendColor(bg, base, breath);
-                int hw = handle.right - handle.left, hh = handle.bottom - handle.top;
-                const int SS = 4;
-                HDC hmem = CreateCompatibleDC(hdc);
-                HBITMAP hbmp = hmem ? CreateCompatibleBitmap(hdc, hw * SS, hh * SS) : NULL;
-                if (hmem && hbmp) {
-                    HGDIOBJ oldHB = SelectObject(hmem, hbmp);
-                    RECT hr = { 0, 0, hw * SS, hh * SS };
-                    HBRUSH hbg = CreateSolidBrush(bg);
-                    FillRect(hmem, &hr, hbg);
-                    DeleteObject(hbg);
-                    HBRUSH handleBr = CreateSolidBrush(hc);
-                    HGDIOBJ oldBrush = SelectObject(hmem, handleBr);
-                    HGDIOBJ oldPen = SelectObject(hmem, GetStockObject(NULL_PEN));
-                    RoundRect(hmem, 0, 0, hw * SS, hh * SS, 8 * SS, 8 * SS);
-                    SelectObject(hmem, oldBrush);
-                    SelectObject(hmem, oldPen);
-                    DeleteObject(handleBr);
-                    int oldMode = SetStretchBltMode(mem, HALFTONE);
-                    SetBrushOrgEx(mem, 0, 0, NULL);
-                    StretchBlt(mem, handle.left, handle.top, hw, hh, hmem, 0, 0, hw * SS, hh * SS, SRCCOPY);
-                    if (oldMode) SetStretchBltMode(mem, oldMode);
-                    SelectObject(hmem, oldHB);
-                } else {
-                    HBRUSH handleBr = CreateSolidBrush(hc);
-                    HGDIOBJ oldBrush = SelectObject(mem, handleBr);
-                    HGDIOBJ oldPen = SelectObject(mem, GetStockObject(NULL_PEN));
-                    RoundRect(mem, handle.left, handle.top, handle.right, handle.bottom, 8, 8);
-                    SelectObject(mem, oldBrush);
-                    SelectObject(mem, oldPen);
-                    DeleteObject(handleBr);
-                }
-                if (hbmp) DeleteObject(hbmp);
-                if (hmem) DeleteDC(hmem);
-            }
-
             BitBlt(hdc, r.left, r.top, bw, bh, mem, r.left, r.top, SRCCOPY);
+            DrawBreathHandle(hdc, di->hwndItem, bg, breath);
             SelectObject(mem, oldFont);
             SelectObject(mem, oldBmp);
             DeleteObject(bmp);
@@ -3052,11 +3148,16 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_btnStart && g_slidePos == 0 && !g_slideDragging &&
                 !g_closeWait && !g_closeAt && !g_btnHover) {
                 // The handle pulse only exists in the last 2 s of each cycle:
-                // repaint while lit and once more when it goes dark instead of
-                // repainting the whole button 20 times per second while idle.
+                // invalidate only the small handle patch while lit and once more
+                // when it goes dark instead of repainting the whole button.
                 ULONGLONG cyc = (GetTickCount64() - g_breathStart) % BREATH_CYCLE_MS;
                 BOOL lit = (cyc >= BREATH_LIT_MS);
-                if (lit || g_breathLit) InvalidateRect(g_btnStart, NULL, FALSE);
+                if (lit || g_breathLit) {
+                    RECT hr;
+                    SlideHandleRect(g_btnStart, &hr);
+                    InflateRect(&hr, 2, 2);
+                    InvalidateRect(g_btnStart, &hr, FALSE);
+                }
                 g_breathLit = lit;
             }
             return 0;
@@ -3117,7 +3218,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HMENU menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING, 1, L"Show window");
             AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-            AppendMenuW(menu, MF_STRING, 2, L"Exit");
+            AppendMenuW(menu, MF_STRING, 2, L"Exit completely");
             POINT pt; GetCursorPos(&pt);
             SetForegroundWindow(hwnd);
             int r = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);

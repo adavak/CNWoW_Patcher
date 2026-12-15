@@ -6,7 +6,7 @@ Use CN archive models on international World of Warcraft clients. C / Win32 sing
 
 Run `WoW Harmonizer.exe` in the background; start the game from Battle.net.
 
-- **Status light: green = everything applied; gray = waiting or checking; yellow = partially applied (exit and restart the game).**
+- **Status light: green = everything applied; orange = something not applied or needs action (follow the status text); gray = waiting or checking.**
 - Supports Retail, Classic Era / SoD, Anniversary, Classic and Forever. First run scans offsets; client updates rescan.
 - Only one WoW Harmonizer runs at a time; relaunching brings the existing window forward.
 - If the game runs elevated, run WoW Harmonizer as administrator too; otherwise it cannot write to the game process.
