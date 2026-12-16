@@ -189,24 +189,27 @@ int main(void) {
         DeleteFileW(tmpIni);
     }
     {
-        // 绿色自启动：启动目录里的快捷方式（不写注册表）。用临时 .lnk 验证读写，
-        // 不碰真实的启动目录。
-        wchar_t tmp[MAX_PATH] = L"", lnk[MAX_PATH] = L"", self[MAX_PATH] = L"";
-        wchar_t tgt[MAX_PATH] = L"", args[64] = L"", path[MAX_PATH] = L"";
-        GetTempPathW(MAX_PATH, tmp);
-        swprintf(lnk, MAX_PATH, L"%ls\\cnwow_selftest_autostart.lnk", tmp);
-        DeleteFileW(lnk);
-        GetModuleFileNameW(NULL, self, MAX_PATH);
-        check(ShortcutWrite(lnk, self, L"--tray"), "autostart: shortcut written");
-        check(ShortcutRead(lnk, tgt, MAX_PATH, args, 64) && _wcsicmp(tgt, self) == 0,
-              "autostart: shortcut target reads back");
-        check(wcscmp(args, L"--tray") == 0, "autostart: shortcut args read back");
-        check(AutoStartLnkPath(path, MAX_PATH) &&
-              wcsstr(path, L"Startup\\CN-WoW Patcher.lnk") != NULL,
-              "autostart: shortcut lives in Startup folder");
-        DeleteFileW(lnk);
-        check(GetFileAttributesW(lnk) == INVALID_FILE_ATTRIBUTES,
-              "autostart: removing shortcut restores state");
+        // 开机自启动：当前用户 Run 启动项。不碰真实的 Run 键，用临时子键验证读写。
+        wchar_t self[1200] = L"", cmd[1400] = L"", got[1400] = L"";
+        check(AutoStartBuildCommand(L"C:\\Program Files\\CN WoW\\Patcher.exe", cmd, 1400) &&
+              wcscmp(cmd, L"\"C:\\Program Files\\CN WoW\\Patcher.exe\" --tray") == 0,
+              "autostart: command quotes exe and passes --tray");
+        GetModuleFileNameW(NULL, self, 1200);
+        check(self[0] && AutoStartBuildCommand(self, cmd, 1400) &&
+              wcsstr(cmd, L"\" --tray") != NULL, "autostart: self command built");
+        const wchar_t *tk = L"Software\\CNWoW_Patcher_SelfTest";
+        RegDeleteKeyW(HKEY_CURRENT_USER, tk);
+        check(AutoStartWrite(tk, L"CN-WoW Patcher", TRUE), "autostart: registry value written");
+        check(AutoStartGet(tk, L"CN-WoW Patcher", got, 1400) && _wcsicmp(got, cmd) == 0,
+              "autostart: registry value reads back");
+        check(AutoStartWrite(tk, L"CN-WoW Patcher", FALSE) &&
+              !AutoStartGet(tk, L"CN-WoW Patcher", got, 1400),
+              "autostart: removing value restores state");
+        RegDeleteKeyW(HKEY_CURRENT_USER, tk);
+        check(HasTrayArg(L"\"C:\\CN-WoW Patcher.exe\" --tray") &&
+              HasTrayArg(L"\"C:\\CN-WoW Patcher.exe\" /minimized") &&
+              !HasTrayArg(L"\"C:\\CN-WoW Patcher.exe\""),
+              "autostart: --tray argument parsing");
     }
     {
         // exe 更新：settings 保留，其它段按内置重置；完整且比内置新的段保留，

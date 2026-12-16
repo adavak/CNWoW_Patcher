@@ -75,9 +75,9 @@
 #define WM_SHOW_EXISTING (WM_APP + 4)
 #define WM_SHOW_TOAST (WM_APP + 5)
 
-// 开机自启动：当前用户「启动」目录里的快捷方式（不写注册表，删除即还原）。
-#define AUTOSTART_LNK_NAME L"CN-WoW Patcher.lnk"
-#define AUTOSTART_DESC     L"CN-WoW Patcher"
+// 开机自启动：当前用户注册表启动项（HKCU\...\Run，删除该值即还原）。
+#define AUTOSTART_RUN_KEY    L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+#define AUTOSTART_VALUE_NAME L"CN-WoW Patcher"
 #define TIMER_TOAST_SLIDE 1
 #define TIMER_TOAST_HIDE  2
 #define TOAST_W 580
@@ -108,7 +108,7 @@ static HBRUSH g_brBG, g_brPanel;
 static int g_dpi = 96;
 static int Dpi(int v) { return MulDiv(v, g_dpi, 96); }
 static NOTIFYICONDATAW g_nid;
-static BOOL g_autoStart = FALSE;       // 开机自启动（启动目录快捷方式存在即开启）
+static BOOL g_autoStart = FALSE;       // 开机自启动（HKCU Run 启动项存在即开启）
 static BOOL g_startHidden = FALSE;     // 以 --tray 启动：直接驻留托盘
 static volatile BOOL g_gameRunning = FALSE;
 static BOOL g_logOpen = FALSE;
@@ -5446,15 +5446,15 @@ static void ShowToastId(int id) {
         break;
     case TOAST_AUTOSTART_ON:
         g_toastTitle = L"已开启开机自启动";
-        g_toastBody = L"已在「启动」目录创建快捷方式（不写注册表），登录后静默进托盘。";
+        g_toastBody = L"已写入当前用户的启动项，登录后以 --tray 静默驻留托盘。";
         break;
     case TOAST_AUTOSTART_OFF:
         g_toastTitle = L"已关闭开机自启动";
-        g_toastBody = L"已删除「启动」目录里的快捷方式，不写注册表。";
+        g_toastBody = L"已移除当前用户的启动项，下次登录不再自动运行。";
         break;
     case TOAST_AUTOSTART_FAIL:
         g_toastTitle = L"无法设置开机自启动";
-        g_toastBody = L"创建「启动」目录快捷方式失败，可能被安全软件拦截。可手动把快捷方式放进该目录。";
+        g_toastBody = L"写入当前用户的启动项失败，可能被安全软件拦截。";
         break;
     }
     if (!g_toast) {
@@ -5506,124 +5506,83 @@ static BOOL CopyTextToClipboard(const wchar_t *s) {
     return copied;
 }
 
-// ---- 开机自启动（当前用户「启动」目录里的快捷方式）----
-// Windows 没有“只读本目录”的自启动机制。最小侵入的做法是往
-// %APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup 放一个指向本程序的
-// .lnk：不写注册表、不需要管理员、不改系统设置，删掉该快捷方式即完全还原。
-static const GUID kClsidShellLink = {0x00021401,0x0000,0x0000,{0xC0,0,0,0,0,0,0,0x46}};
-static const GUID kIidShellLinkW  = {0x000214F9,0x0000,0x0000,{0xC0,0,0,0,0,0,0,0x46}};
-static const GUID kIidPersistFile = {0x0000010B,0x0000,0x0000,{0xC0,0,0,0,0,0,0,0x46}};
-
+// ---- 开机自启动（当前用户注册表 Run 启动项）----
+// 写入 HKCU\Software\Microsoft\Windows\CurrentVersion\Run 下的一个字符串值：
+// 不需要管理员权限，不改系统级设置，删除该值即完全还原；值为 "<exe>" --tray。
 static void GetSelfPath(wchar_t *buf, int cap) {
     if (!buf || cap <= 0) return;
     buf[0] = 0;
     DWORD n = GetModuleFileNameW(NULL, buf, (DWORD)cap);
     if (!n || n >= (DWORD)cap) buf[0] = 0;
 }
-static BOOL GetStartupDir(wchar_t *dir, int cap) {
-    if (!dir || cap <= 0) return FALSE;
-    dir[0] = 0;
-    if (SHGetFolderPathW(NULL, CSIDL_STARTUP, NULL, SHGFP_TYPE_CURRENT, dir) != S_OK) {
-        dir[0] = 0;
+static BOOL AutoStartBuildCommand(const wchar_t *exe, wchar_t *out, int cap) {
+    if (!exe || !exe[0] || !out || cap <= 0) return FALSE;
+    int n = _snwprintf(out, (size_t)cap, L"\"%ls\" --tray", exe);
+    if (n <= 0 || n >= cap) {
+        out[0] = 0;
         return FALSE;
     }
-    return dir[0] != 0;
-}
-// 启动目录里的快捷方式路径；目录名可能被系统本地化，一律用 API 取。
-static BOOL AutoStartLnkPath(wchar_t *out, int cap) {
-    if (!out || cap <= 0) return FALSE;
-    out[0] = 0;
-    wchar_t dir[MAX_PATH] = L"";
-    if (!GetStartupDir(dir, MAX_PATH)) return FALSE;
-    _snwprintf(out, cap, L"%ls\\%ls", dir, AUTOSTART_LNK_NAME);
     out[cap - 1] = 0;
-    return out[0] != 0;
+    return TRUE;
 }
-// 快捷方式写入/读取：不依赖 uuid.lib（GUID 本地定义），不新增链接库。
-static BOOL ShortcutWrite(const wchar_t *lnk, const wchar_t *target, const wchar_t *args) {
-    if (!lnk || !lnk[0] || !target || !target[0]) return FALSE;
-    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return FALSE;
-    BOOL weInit = (hr == S_OK || hr == S_FALSE);
-    BOOL ok = FALSE;
-    IShellLinkW *sl = NULL;
-    if (SUCCEEDED(CoCreateInstance(&kClsidShellLink, NULL, CLSCTX_INPROC_SERVER,
-                                  &kIidShellLinkW, (void**)&sl)) && sl) {
-        wchar_t work[1200] = L"";
-        wcsncpy(work, target, 1199);
-        wchar_t *slash = wcsrchr(work, L'\\');
-        if (slash) *slash = 0;
-        sl->lpVtbl->SetPath(sl, target);
-        if (args && args[0]) sl->lpVtbl->SetArguments(sl, args);
-        if (work[0]) sl->lpVtbl->SetWorkingDirectory(sl, work);
-        sl->lpVtbl->SetIconLocation(sl, target, 0);
-        sl->lpVtbl->SetDescription(sl, AUTOSTART_DESC);
-        IPersistFile *pf = NULL;
-        if (SUCCEEDED(sl->lpVtbl->QueryInterface(sl, &kIidPersistFile, (void**)&pf)) && pf) {
-            ok = SUCCEEDED(pf->lpVtbl->Save(pf, lnk, TRUE));
-            pf->lpVtbl->Release(pf);
-        }
-        sl->lpVtbl->Release(sl);
+// 读取启动项值；不存在/类型不对/空串都按未开启处理。
+static BOOL AutoStartGet(const wchar_t *runKey, const wchar_t *name, wchar_t *out, int cap) {
+    if (!runKey || !name || !out || cap <= 0) return FALSE;
+    out[0] = 0;
+    HKEY k = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, runKey, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS)
+        return FALSE;
+    DWORD type = 0;
+    DWORD bytes = (DWORD)cap * sizeof(wchar_t);
+    LONG r = RegQueryValueExW(k, name, NULL, &type, (BYTE*)out, &bytes);
+    RegCloseKey(k);
+    if (r != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) ||
+        bytes < sizeof(wchar_t) || !out[0]) {
+        out[0] = 0;
+        return FALSE;
     }
-    if (weInit) CoUninitialize();
-    return ok;
+    out[cap - 1] = 0;
+    return TRUE;
 }
-static BOOL ShortcutRead(const wchar_t *lnk, wchar_t *target, int cap,
-                         wchar_t *args, int argCap) {
-    if (!lnk || !lnk[0] || !target || cap <= 0) return FALSE;
-    target[0] = 0;
-    if (args && argCap > 0) args[0] = 0;
-    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return FALSE;
-    BOOL weInit = (hr == S_OK || hr == S_FALSE);
-    BOOL ok = FALSE;
-    IShellLinkW *sl = NULL;
-    if (SUCCEEDED(CoCreateInstance(&kClsidShellLink, NULL, CLSCTX_INPROC_SERVER,
-                                  &kIidShellLinkW, (void**)&sl)) && sl) {
-        IPersistFile *pf = NULL;
-        if (SUCCEEDED(sl->lpVtbl->QueryInterface(sl, &kIidPersistFile, (void**)&pf)) && pf) {
-            if (SUCCEEDED(pf->lpVtbl->Load(pf, lnk, STGM_READ))) {
-                WIN32_FIND_DATAW fd;
-                if (SUCCEEDED(sl->lpVtbl->GetPath(sl, target, cap, &fd, SLGP_RAWPATH)) && target[0]) {
-                    if (args && argCap > 0) sl->lpVtbl->GetArguments(sl, args, argCap);
-                    ok = TRUE;
-                }
-            }
-            pf->lpVtbl->Release(pf);
-        }
-        sl->lpVtbl->Release(sl);
-    }
-    if (weInit) CoUninitialize();
-    return ok;
-}
-static BOOL AutoStartSet(BOOL on) {
-    wchar_t lnk[MAX_PATH] = L"";
-    if (!AutoStartLnkPath(lnk, MAX_PATH)) return FALSE;
+// 写入/删除启动项值；返回 TRUE 表示当前状态已是目标状态。
+static BOOL AutoStartWrite(const wchar_t *runKey, const wchar_t *name, BOOL on) {
+    if (!runKey || !name) return FALSE;
     if (!on) {
-        if (DeleteFileW(lnk)) return TRUE;
-        return GetLastError() == ERROR_FILE_NOT_FOUND;
+        HKEY k = NULL;
+        LONG r = RegOpenKeyExW(HKEY_CURRENT_USER, runKey, 0, KEY_SET_VALUE, &k);
+        if (r == ERROR_FILE_NOT_FOUND) return TRUE;
+        if (r != ERROR_SUCCESS) return FALSE;
+        r = RegDeleteValueW(k, name);
+        RegCloseKey(k);
+        return r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND;
     }
-    wchar_t self[1200] = L"";
+    wchar_t self[1200] = L"", cmd[1400] = L"";
     GetSelfPath(self, 1200);
-    if (!self[0]) return FALSE;
-    return ShortcutWrite(lnk, self, L"--tray");
+    if (!self[0] || !AutoStartBuildCommand(self, cmd, 1400)) return FALSE;
+    HKEY k = NULL;
+    LONG r = RegCreateKeyExW(HKEY_CURRENT_USER, runKey, 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL);
+    if (r != ERROR_SUCCESS) return FALSE;
+    r = RegSetValueExW(k, name, 0, REG_SZ, (const BYTE*)cmd,
+                       (DWORD)((wcslen(cmd) + 1) * sizeof(wchar_t)));
+    RegCloseKey(k);
+    return r == ERROR_SUCCESS;
 }
-// 启动时读一次开关状态；exe 被移动/改名后重建快捷方式，避免开机仍指向旧路径。
+// 启动时读一次开关状态；exe 被移动/改名后改写启动项，避免开机仍指向旧路径。
 static void AutoStartLoad(void) {
-    wchar_t lnk[MAX_PATH] = L"", self[1200] = L"", target[1200] = L"";
-    if (!AutoStartLnkPath(lnk, MAX_PATH)) return;
-    if (GetFileAttributesW(lnk) == INVALID_FILE_ATTRIBUTES) return;
+    wchar_t oldCmd[1400] = L"", self[1200] = L"", want[1400] = L"";
+    if (!AutoStartGet(AUTOSTART_RUN_KEY, AUTOSTART_VALUE_NAME, oldCmd, 1400)) return;
     g_autoStart = TRUE;
     GetSelfPath(self, 1200);
-    if (!self[0]) return;
-    if (ShortcutRead(lnk, target, 1200, NULL, 0) && _wcsicmp(target, self) != 0) {
-        if (AutoStartSet(TRUE)) PinLogW(L"autostart shortcut refreshed: %ls", lnk);
+    if (!self[0] || !AutoStartBuildCommand(self, want, 1400)) return;
+    if (_wcsicmp(oldCmd, want) != 0) {
+        if (AutoStartWrite(AUTOSTART_RUN_KEY, AUTOSTART_VALUE_NAME, TRUE))
+            PinLogW(L"autostart registry refreshed: %ls", want);
     }
     PinLog("autostart loaded on=1");
 }
 static void ToggleAutoStart(void) {
     BOOL on = g_autoStart ? FALSE : TRUE;
-    if (!AutoStartSet(on)) {
+    if (!AutoStartWrite(AUTOSTART_RUN_KEY, AUTOSTART_VALUE_NAME, on)) {
         PinLog("autostart set on=%d failed", (int)on);
         LogMsg(L"开机自启动设置失败");
         ShowToastId(TOAST_AUTOSTART_FAIL);
