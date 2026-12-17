@@ -45,14 +45,14 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.38.0"
-#define APP_AUTH L"Adavak"
+#define APP_VER  L"v1.39.0"
 
 #define IDC_START_BTN  1003
 #define IDC_STATUS_DOT 1004
 #define IDC_STATUS_LBL 1005
 #define IDC_HINT_LBL   1007
 #define IDC_TOP_LBL    1008
+#define IDC_LOG_COPY   1009
 
 #define WM_TRAYICON  (WM_APP + 1)
 #define WM_APP_LOG   (WM_APP + 3)
@@ -115,7 +115,9 @@ typedef struct {
     int vDefault;   // 0 pending, 1 pass, 2 wrong value, 3 unread, 4 skipped
     int vCvar;      // same
     int state;      // 0 pending, 1 applicable, 2 skipped
-    int code;       // skip reason when state=2: 2 saved, 4 unsupported, 5 window passed, 7 access denied
+    int code;       // skip reason when state=2: 2 saved, 4 unsupported, 5 window passed, 7 access denied;
+                    // failure detail when state=1: 9 object not found, 10 name mismatch, 11 bool pair mismatch,
+                    // 12 triple mismatch, 13 object read failed, 14 default byte mismatch, 15 cvar value mismatch
     BOOL probeDone; // out-of-window read-only state probe already ran
 } PinRec;
 static PinRec g_pinPids[MAX_PROC];
@@ -1458,16 +1460,43 @@ static BOOL ObjHasName(HANDLE h, const BYTE *buf, SIZE_T got) {
     }
     return FALSE;
 }
+// Failure detail codes (2..7 are skip reasons shown on the status line).
+#define ANTI_DETAIL_NO_OBJECT 9
+#define ANTI_DETAIL_NAME      10
+#define ANTI_DETAIL_BOOL_PAIR 11
+#define ANTI_DETAIL_TRIPLE    12
+#define ANTI_DETAIL_READ      13
+#define ANTI_DETAIL_DEFAULT   14
+#define ANTI_DETAIL_CVAR      15
+
 // Confirm a real service object via the "overrideArchive" name; the global
 // pointer can be transiently non-zero early in startup.
-static ULONGLONG RealSvcPtr(HANDLE h, BYTE *base, DWORD svcRva) {
-    ULONGLONG svc = 0;
+// why != NULL receives a failure detail code (missing / name mismatch / read).
+static ULONGLONG RealSvcPtrEx(HANDLE h, BYTE *base, DWORD svcRva, int *why) {
+    if (why) *why = ANTI_DETAIL_NO_OBJECT;
     if (!svcRva) return 0;
-    if (!ReadProcessMemory(h, base + svcRva, &svc, 8, NULL) || !svc) return 0;
+    ULONGLONG svc = 0;
+    if (!ReadProcessMemory(h, base + svcRva, &svc, 8, NULL)) {
+        if (why) *why = ANTI_DETAIL_READ;
+        return 0;
+    }
+    if (!svc) return 0;
     BYTE obj[0x400];
     SIZE_T got = ReadObjPrefix(h, svc, obj, sizeof(obj));
-    if (got < 0x18 || !ObjHasName(h, obj, got)) return 0;
+    if (got < 0x18) {
+        if (why) *why = ANTI_DETAIL_READ;
+        return 0;
+    }
+    if (!ObjHasName(h, obj, got)) {
+        if (why) *why = ANTI_DETAIL_NAME;
+        return 0;
+    }
+    if (why) *why = 0;
     return svc;
+}
+
+static ULONGLONG RealSvcPtr(HANDLE h, BYTE *base, DWORD svcRva) {
+    return RealSvcPtrEx(h, base, svcRva, NULL);
 }
 
 // Make the service object report 1 consistently across its string, float and
@@ -1477,29 +1506,28 @@ static ULONGLONG RealSvcPtr(HANDLE h, BYTE *base, DWORD svcRva) {
 //   (1.0f), +0x14/+0x18 are integers.
 //   Classic-family objects store pointers at +0x10/+0x18, so only the value
 //   triple at +voff (float/int/int) is written for them.
-static void SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLONG *oneStr, BOOL fullViews) {
-    ULONGLONG svcObj = RealSvcPtr(h, base, svcRva);
-    SIZE_T written = 0;
-    if (!svcObj) return;
+// Returns 0 on success; otherwise an ANTI_DETAIL_* code describing which
+// validation step stopped it, so the status line/log can say why.
+static int SvcNormalizeObject(HANDLE h, ULONGLONG svcObj, DWORD voff, ULONGLONG *oneStr,
+                              BOOL fullViews) {
+    SIZE_T written = 0, got = 0;
+    if (!svcObj) return ANTI_DETAIL_NO_OBJECT;
     // Pre-filled offsets can start the writer before the service object exists.
-    // Validate that svcObj is the overrideArchive CVar and that +voff holds a
-    // value triple (0.0/0/0 or 1.0/1/1) before writing; a wrong object can
-    // contain pointers there (5.5.4 crash at 1 s).
-    BYTE obj[0x400];
-    SIZE_T got = ReadObjPrefix(h, svcObj, obj, sizeof(obj));
-    if (got < 12 || !ObjHasName(h, obj, got)) return;
+    // Validate that +voff holds a value triple (0.0/0/0 or 1.0/1/1) before
+    // writing; a wrong object can contain pointers there (5.5.4 crash at 1 s).
     if (!voff) voff = DEFAULT_SVC_VALUE_OFF;
     DWORD cur[3] = {0};
     BYTE *curPtr = (BYTE*)(ULONG_PTR)svcObj + voff;
-    if (!ReadProcessMemory(h, curPtr, cur, sizeof(cur), &got) || got != sizeof(cur)) {
+    BOOL tripleRead = ReadProcessMemory(h, curPtr, cur, sizeof(cur), &got) && got == sizeof(cur);
+    if (!tripleRead) {
         BYTE tmp[12];
         SIZE_T g2 = ReadObjPrefix(h, (ULONGLONG)(ULONG_PTR)curPtr, tmp, sizeof(tmp));
-        if (g2 != sizeof(tmp)) return;
-        memcpy(cur, tmp, sizeof(cur));
+        if (g2 == sizeof(tmp)) { memcpy(cur, tmp, sizeof(cur)); tripleRead = TRUE; }
     }
+    if (!tripleRead) return ANTI_DETAIL_READ;
     BOOL atZero = (cur[0] == 0 && cur[1] == 0 && cur[2] == 0);
     BOOL atOne = (cur[0] == 0x3F800000 && cur[1] == 1 && cur[2] == 1);
-    if (!atZero && !atOne) return;
+    if (!atZero && !atOne) return ANTI_DETAIL_TRIPLE;
     DWORD oneInt = 1;
     DWORD oneFloat = 0x3F800000;  // 1.0f
     if (fullViews) {
@@ -1535,6 +1563,14 @@ static void SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLO
     WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff, &oneFloat, 4, &written);
     WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff + 4, &oneInt, 4, &written);
     WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff + 8, &oneInt, 4, &written);
+    return 0;
+}
+
+static int SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLONG *oneStr, BOOL fullViews) {
+    int why = 0;
+    ULONGLONG svcObj = RealSvcPtrEx(h, base, svcRva, &why);
+    if (!svcObj) return why;
+    return SvcNormalizeObject(h, svcObj, voff, oneStr, fullViews);
 }
 
 // Helper thread: joins the byte race as a second writer during the first
@@ -1791,11 +1827,20 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
     // slot must be in writable PE sections. Unknown headers fail open.
     int uW = RvaWritable(h, base, off->uncensor_rva, 1);
     int sW = off->svc_rva ? RvaWritable(h, base, off->svc_rva, (DWORD)sizeof(ULONGLONG)) : 1;
+    // The target byte itself must be the overrideArchive boolean default byte:
+    // its old value can only be 0 or 1. If the stored offsets are stale or point
+    // elsewhere, do not write; rescan below, and skip the client if it still
+    // fails after the rescan.
+    unsigned char oldDefaultByte = 0xFF;
+    BOOL oldDefaultOk = ReadProcessMemory(h, base + off->uncensor_rva,
+                                         &oldDefaultByte, 1, NULL) &&
+                        (oldDefaultByte == 0 || oldDefaultByte == 1);
     if (uW < 0 || sW < 0)
         PinLog("guard unknown pid=%lu u=%d svc=%d", (unsigned long)pid, uW, sW);
-    if (uW == 0 || sW == 0) {
-        PinLog("guard fail pid=%lu u=0x%lX svc=0x%lX", (unsigned long)pid,
-               (unsigned long)off->uncensor_rva, (unsigned long)off->svc_rva);
+    if (uW == 0 || sW == 0 || !oldDefaultOk) {
+        PinLog("guard fail pid=%lu u=0x%lX svc=0x%lX default=0x%02X ok=%d",
+               (unsigned long)pid, (unsigned long)off->uncensor_rva,
+               (unsigned long)off->svc_rva, (unsigned)oldDefaultByte, (int)oldDefaultOk);
         BOOL saved = FALSE;
         BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off, &saved);
         if (!scanOk) {
@@ -1816,6 +1861,18 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
         PinLog("guard rescan unsaved pid=%lu", (unsigned long)pid);
         LogMsg(L"Offset validation failed; offsets re-captured but the settings could not be written; using them for this session.");
         ShowIniSaveWarn();
+    }
+    // After a rescan (or if the first check was bypassed), the value must still
+    // be 0/1 before writing.
+    oldDefaultByte = 0xFF;
+    if (!ReadProcessMemory(h, base + rva, &oldDefaultByte, 1, NULL) ||
+        (oldDefaultByte != 0 && oldDefaultByte != 1)) {
+        PinLog("default guard fail pid=%lu rva=0x%lX value=0x%02X", (unsigned long)pid,
+               (unsigned long)rva, (unsigned)oldDefaultByte);
+        LogMsg(L"PID %lu: default-value offset validation failed; skipped this client", (unsigned long)pid);
+        VerifyUpdate(pid, (int)kind, 2, 4, 4, 4);
+        CloseHandle(h);
+        return 0;
     }
     VerifyUpdate(pid, (int)kind, 1, 0, 0, 0);
     for (int i = 1; i < PIN_WRITERS; i++) {
@@ -1859,7 +1916,7 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
             break;  // target exited or is inaccessible; stop spinning
         }
     }
-    SvcNormalize(h, base, off->svc_rva, off->svc_value_off, &oneStr, fullViews);
+    int antiDetail = SvcNormalize(h, base, off->svc_rva, off->svc_value_off, &oneStr, fullViews);
     // Read back: default byte and the service-object value triple.
     DWORD voff = off->svc_value_off ? off->svc_value_off : DEFAULT_SVC_VALUE_OFF;
     int vDefault = 3, vCvar = 3;
@@ -1873,9 +1930,14 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
         if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff, cur, sizeof(cur), &got) && got == sizeof(cur))
             vCvar = (cur[0] == 0x3F800000 && cur[1] == 1 && cur[2] == 1) ? 1 : 2;
     }
-    PinLog("verify pid=%lu default=%d cvar=%d val=%u/%u/%u",
-           (unsigned long)pid, vDefault, vCvar, cur[0], cur[1], cur[2]);
-    VerifyUpdate(pid, (int)kind, 1, 0, vDefault, vCvar);
+    int antiCode = 0;
+    if (vDefault == 2) antiCode = ANTI_DETAIL_DEFAULT;
+    else if (vCvar == 2) antiCode = antiDetail ? antiDetail : ANTI_DETAIL_CVAR;
+    else if (vCvar == 3) antiCode = antiDetail ? antiDetail : ANTI_DETAIL_READ;
+    else if (vDefault == 3) antiCode = ANTI_DETAIL_READ;
+    PinLog("verify pid=%lu default=%d cvar=%d val=%u/%u/%u detail=%d",
+           (unsigned long)pid, vDefault, vCvar, cur[0], cur[1], cur[2], antiCode);
+    VerifyUpdate(pid, (int)kind, 1, antiCode, vDefault, vCvar);
     if (writes > 0) {
         if (vDefault == 1 && vCvar == 1)
             LogMsg(L"Harmonized: overrideArchive verified (PID %lu, %ld writes, rva 0x%lX)", (unsigned long)pid, writes, (unsigned long)rva);
@@ -1976,7 +2038,8 @@ static BOOL PinOnce(DWORD pid) {
     return FALSE;
 }
 
-static DWORD WINAPI HarmonizeWatchThread(LPVOID) {
+static DWORD WINAPI HarmonizeWatchThread(LPVOID unused) {
+    (void)unused;
     // HIGHEST is enough; the watch thread must not use TIME_CRITICAL with the write thread or system threads starve.
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     while (g_thrRunning) {
@@ -2008,7 +2071,8 @@ static void TrayUpdateTip(const wchar_t *status) {
     if (g_inTray) Shell_NotifyIconW(NIM_MODIFY, &g_nid);
 }
 
-static LRESULT WINAPI OnCtlColor(HWND hwnd, HDC hdc, HWND child, int) {
+static LRESULT WINAPI OnCtlColor(HWND hwnd, HDC hdc, HWND child, int unused) {
+    (void)unused;
     int id = GetDlgCtrlID(child);
     SetBkMode(hdc, TRANSPARENT);
     if (id == IDC_STATUS_LBL || id == IDC_TOP_LBL) {
@@ -2056,6 +2120,14 @@ static const wchar_t *SkipText(int code) {
     if (code == 4) return L"unsupported client version";
     if (code == 5) return L"patch window already passed";
     if (code == 7) return L"access denied (run as administrator)";
+    if (code == 8) return L"unknown region";
+    if (code == 9) return L"object not found";
+    if (code == 10) return L"object name mismatch";
+    if (code == 11) return L"bool pair mismatch";
+    if (code == 12) return L"triple mismatch";
+    if (code == 13) return L"object read failed";
+    if (code == 14) return L"default byte mismatch";
+    if (code == 15) return L"cvar value mismatch";
     return L"offset scan failed";
 }
 // Show only the newest client, one line. No transient "processing" text.
@@ -2151,7 +2223,7 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor, B
     if (multi) swprintf(who, 96, L"%ls (PID %lu)", label, (unsigned long)r->pid);
     else { wcsncpy(who, label, 95); who[95] = 0; }
     if (r->state == 0) {
-        swprintf(out, cap, L"%ls · active", who);
+        swprintf(out, cap, L"%ls · …", who);
         *outColor = COL_GRAY;
         return;
     }
@@ -2162,29 +2234,14 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor, B
     }
     int a = r->vDefault, b = r->vCvar;
     if (a == 1 && b == 1) {
-        swprintf(out, cap, L"%ls · harmonized", who);
+        swprintf(out, cap, L"%ls · √", who);
         *outColor = COL_GREEN;
         *outSettled = TRUE;
-    } else if (a != 0 && b != 0) {
-        int ok = (a == 1) + (b == 1);
-        if (ok > 0) {
-            swprintf(out, cap, L"%ls · partial (%d/2)", who, ok);
-            *outColor = COL_ORANGE;
-        } else if (a == 2 || b == 2) {
-            swprintf(out, cap, L"%ls · value mismatch", who);
-            *outColor = COL_ORANGE;
-        } else {
-            swprintf(out, cap, L"%ls · unread", who);
-            *outColor = COL_GRAY;
-        }
-    } else if (a == 2 || b == 2) {
-        swprintf(out, cap, L"%ls · value mismatch", who);
-        *outColor = COL_ORANGE;
-    } else if (a == 3 || b == 3) {
-        swprintf(out, cap, L"%ls · unread", who);
-        *outColor = COL_GRAY;
+    } else if ((a && b) || a == 2 || b == 2 || a == 3 || b == 3) {
+        swprintf(out, cap, L"%ls · ×", who);
+        *outColor = (a == 1 || b == 1 || a == 2 || b == 2) ? COL_ORANGE : COL_GRAY;
     } else {
-        swprintf(out, cap, L"%ls · active", who);
+        swprintf(out, cap, L"%ls · …", who);
         *outColor = COL_GRAY;
     }
 }
@@ -2263,7 +2320,7 @@ static void HandleKey(const wchar_t *k) {
     }
 }
 
-static HWND g_logEdit;
+static HWND g_logEdit, g_logCopy;
 static wchar_t *BuildLogText(void) {
     wchar_t *all = malloc(ARRAYSIZE(g_logBuf) * (ARRAYSIZE(g_logBuf[0]) + 2) * sizeof(*all));
     EnterCriticalSection(&g_logCS);
@@ -2282,6 +2339,88 @@ static wchar_t *BuildLogText(void) {
     }
     LeaveCriticalSection(&g_logCS);
     return all;
+}
+static BOOL CopyTextToClipboard(const wchar_t *s) {
+    size_t n = (wcslen(s) + 1) * sizeof(wchar_t);
+    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, n);
+    if (!h) return FALSE;
+    void *p = GlobalLock(h);
+    if (!p) {
+        GlobalFree(h);
+        return FALSE;
+    }
+    memcpy(p, s, n);
+    GlobalUnlock(h);
+    BOOL copied = FALSE;
+    if (OpenClipboard(g_hwnd)) {
+        copied = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, h);
+        CloseClipboard();
+    }
+    if (!copied) GlobalFree(h);
+    return copied;
+}
+
+static void DiagAppend(wchar_t *buf, size_t cap, size_t *len, const wchar_t *fmt, ...) {
+    if (!buf || !len || *len >= cap) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = _vsnwprintf(buf + *len, cap - *len - 1, fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        buf[cap - 1] = 0;
+        *len = cap - 1;
+    } else {
+        *len += (size_t)n;
+        if (*len >= cap) *len = cap - 1;
+        buf[*len] = 0;
+    }
+}
+
+static wchar_t *BuildDiagnosticText(void) {
+    size_t cap = 32768, len = 0;
+    wchar_t *out = (wchar_t*)malloc(cap * sizeof(wchar_t));
+    if (!out) return NULL;
+    out[0] = 0;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    DiagAppend(out, cap, &len, L"WoW Harmonizer %ls diagnostic\r\n", APP_VER);
+    DiagAppend(out, cap, &len, L"time=%04u-%02u-%02u %02u:%02u:%02u patcher_pid=%lu\r\n",
+               (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay,
+               (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond,
+               (unsigned long)GetCurrentProcessId());
+    DiagAppend(out, cap, &len, L"game_running=%d\r\n", (int)g_gameRunning);
+
+    PinRec recs[MAX_PROC];
+    int nrec = 0;
+    EnterCriticalSection(&g_pinCS);
+    nrec = g_pinN;
+    if (nrec > MAX_PROC) nrec = MAX_PROC;
+    if (nrec > 0) memcpy(recs, g_pinPids, sizeof(PinRec) * (size_t)nrec);
+    LeaveCriticalSection(&g_pinCS);
+    DiagAppend(out, cap, &len, L"pins (%d):\r\n", nrec);
+    for (int i = 0; i < nrec; i++) {
+        PinRec *r = &recs[i];
+        DiagAppend(out, cap, &len,
+                   L"  pid=%lu start=%llu kind=%d active=%d state=%d code=%d vDefault=%d vCvar=%d\r\n",
+                   (unsigned long)r->pid, (unsigned long long)r->start, r->kind,
+                   (int)r->active, r->state, r->code, r->vDefault, r->vCvar);
+    }
+    DiagAppend(out, cap, &len, L"offsets:\r\n");
+    for (int i = 0; i < INI_SECTION_COUNT; i++) {
+        const ClientOffsets *o = g_iniSections[i].off;
+        DiagAppend(out, cap, &len,
+                   L"  [%ls] uncensor=0x%lX sig=0x%lX svc=0x%lX region=0x%lX svc_value_off=0x%lX\r\n",
+                   g_iniSections[i].sec, (unsigned long)o->uncensor_rva,
+                   (unsigned long)o->sig_rva, (unsigned long)o->svc_rva,
+                   (unsigned long)o->region_rva, (unsigned long)o->svc_value_off);
+    }
+    DiagAppend(out, cap, &len, L"--- recent log ---\r\n");
+    wchar_t *log = BuildLogText();
+    if (log) {
+        DiagAppend(out, cap, &len, L"%ls", log);
+        free(log);
+    }
+    return out;
 }
 // Dark title bar + rounded corners (Win10 1809+).
 static void EnableDarkMode(void) {
@@ -2305,6 +2444,20 @@ static void SetDarkTitle(HWND hwnd) {
     }
     FreeLibrary(dwm);
 }
+static void LayoutLogWindow(HWND hwnd) {
+    RECT cr;
+    GetClientRect(hwnd, &cr);
+    int margin = 8, bh = 32;
+    int editH = cr.bottom - bh - margin * 2;
+    if (editH < 40) editH = cr.bottom;  // very short window: do not squeeze the EDIT away
+    if (g_logEdit) MoveWindow(g_logEdit, 0, 0, cr.right, editH, TRUE);
+    if (g_logCopy) {
+        int bw = 158;
+        int bx = cr.right - bw - margin;
+        if (bx < 0) bx = 0;
+        MoveWindow(g_logCopy, bx, editH + margin, bw, bh, TRUE);
+    }
+}
 static void OpenLogWindow(void) {
     if (g_logOpen) return;
     g_hwndLog = CreateWindowExW(0, L"WoWHarmonizerLog", L"WoW Harmonizer · Log",
@@ -2321,6 +2474,10 @@ static void OpenLogWindow(void) {
         return;
     }
     SendMessageW(g_logEdit, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
+    g_logCopy = CreateWindowExW(0, L"BUTTON", L"Copy diagnostics",
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, g_hwndLog,
+        (HMENU)(INT_PTR)IDC_LOG_COPY, GetModuleHandleW(NULL), NULL);
+    if (g_logCopy) SendMessageW(g_logCopy, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
     {
         HMODULE ux = GetModuleHandleW(L"uxtheme.dll");
         if (ux) {
@@ -2332,6 +2489,7 @@ static void OpenLogWindow(void) {
             if (swt) swt(g_logEdit, L"DarkMode_Explorer", NULL);
         }
     }
+    LayoutLogWindow(g_hwndLog);
 
     RECT r; GetWindowRect(g_hwnd, &r);
     SetWindowPos(g_hwndLog, NULL, r.right + 8, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
@@ -2638,7 +2796,8 @@ static void ShowToastId(int id) {
     }
     // Follow the monitor hosting the main window instead of always the primary one.
     RECT wa = { 0, 0, 1024, 768 };
-    MONITORINFO mi = { sizeof(mi) };
+    MONITORINFO mi = { 0 };
+    mi.cbSize = sizeof(mi);
     if (GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST), &mi))
         wa = mi.rcWork;
     else
@@ -2781,7 +2940,8 @@ static void ShowHintTip(void) {
     // 提示中心对准图标中心（图标贴控件左缘，宽度 20）。
     int x = r.left + 10 - w / 2;
     int y = r.top - h - 6;
-    MONITORINFO mi = { sizeof(mi) };
+    MONITORINFO mi = { 0 };
+    mi.cbSize = sizeof(mi);
     if (GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
         if (x < mi.rcWork.left) x = mi.rcWork.left;
         if (x + w > mi.rcWork.right) x = mi.rcWork.right - w;
@@ -3271,23 +3431,33 @@ static LRESULT CALLBACK LogWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_LOG:
         RefreshLog();
         return 0;
-    case WM_SIZE:
-        if (g_logEdit) {
-            RECT cr; GetClientRect(hwnd, &cr);
-            MoveWindow(g_logEdit, 0, 0, cr.right, cr.bottom, TRUE);
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDC_LOG_COPY && HIWORD(wp) == BN_CLICKED) {
+            wchar_t *diag = BuildDiagnosticText();
+            BOOL copied = diag && CopyTextToClipboard(diag);
+            free(diag);
+            LogMsg(copied ? L"Diagnostics copied to clipboard"
+                          : L"Copy failed (clipboard unavailable)");
+            return 0;
         }
+        break;
+    case WM_SIZE:
+        LayoutLogWindow(hwnd);
         return 0;
     case WM_DESTROY:
         EnterCriticalSection(&g_logCS);
         g_logOpen = g_logPending = FALSE;
-        g_hwndLog = g_logEdit = NULL;
+        g_hwndLog = g_logEdit = g_logCopy = NULL;
         LeaveCriticalSection(&g_logCS);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPWSTR lpCmdLine, int nCmdShow) {
+    (void)hPrevInst;
+    (void)lpCmdLine;
+    (void)nCmdShow;
     // Single instance: a second launch just brings the existing window forward.
     HANDLE instMutex = CreateMutexW(NULL, TRUE, L"Local\\WoWHarmonizer_SingleInstance");
     if (instMutex && GetLastError() == ERROR_ALREADY_EXISTS) {

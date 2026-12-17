@@ -24,6 +24,7 @@ static void check(int cond, const char *name) {
 
 int main(void) {
     InitializeCriticalSection(&g_logCS);
+    InitializeCriticalSection(&g_pinCS);
     {
         wchar_t longLine[512];
         wmemset(longLine, L'x', 511);
@@ -198,6 +199,50 @@ int main(void) {
             CloseHandle(pi.hProcess);
         }
         if (copied) DeleteFileW(dst);
+    }
+    check(wcscmp(SkipText(8), L"unknown region") == 0, "skip text: unknown region");
+    check(wcscmp(SkipText(9), L"object not found") == 0, "skip text: object not found");
+    check(wcscmp(SkipText(10), L"object name mismatch") == 0, "skip text: object name mismatch");
+    check(wcscmp(SkipText(11), L"bool pair mismatch") == 0, "skip text: bool pair mismatch");
+    check(wcscmp(SkipText(12), L"triple mismatch") == 0, "skip text: triple mismatch");
+    check(wcscmp(SkipText(13), L"object read failed") == 0, "skip text: object read failed");
+    check(wcscmp(SkipText(14), L"default byte mismatch") == 0, "skip text: default byte mismatch");
+    check(wcscmp(SkipText(15), L"cvar value mismatch") == 0, "skip text: cvar value mismatch");
+    {
+        BYTE o[0x400];
+        ULONGLONG oneStr = 0;
+        memset(o, 0, sizeof(o));
+        memcpy(o + 0x20, "overrideArchive", 16);
+        check(SvcNormalizeObject(GetCurrentProcess(), 0, 0x120, &oneStr, FALSE) == ANTI_DETAIL_NO_OBJECT,
+              "SvcNormalizeObject reports missing object");
+        check(SvcNormalizeObject(GetCurrentProcess(), (ULONGLONG)(ULONG_PTR)o, 0x120, &oneStr, FALSE) == 0,
+              "SvcNormalizeObject accepts named object");
+        check(*(DWORD*)(o + 0x120) == 0x3F800000 && *(DWORD*)(o + 0x124) == 1 && *(DWORD*)(o + 0x128) == 1,
+              "SvcNormalizeObject writes value triple");
+        *(DWORD*)(o + 0x120) = 7;
+        check(SvcNormalizeObject(GetCurrentProcess(), (ULONGLONG)(ULONG_PTR)o, 0x120, &oneStr, FALSE) == ANTI_DETAIL_TRIPLE,
+              "SvcNormalizeObject reports bad triple");
+        // RealSvcPtrEx validates the object name and reports why a lookup failed.
+        struct { BYTE pad[8]; ULONGLONG ptr; BYTE obj[0x400]; } b;
+        int why = 0;
+        memset(&b, 0, sizeof(b));
+        b.ptr = (ULONGLONG)(ULONG_PTR)b.obj;
+        memcpy(b.obj + 0x20, "overrideArchive", 16);
+        check(RealSvcPtrEx(GetCurrentProcess(), (BYTE*)&b, 8, &why) == b.ptr && why == 0,
+              "RealSvcPtrEx accepts named object");
+        memcpy(b.obj + 0x20, "notTheName", 10);
+        check(RealSvcPtrEx(GetCurrentProcess(), (BYTE*)&b, 8, &why) == 0 && why == ANTI_DETAIL_NAME,
+              "RealSvcPtrEx reports name mismatch");
+        check(RealSvcPtrEx(GetCurrentProcess(), (BYTE*)0x10, 0x20, &why) == 0 && why == ANTI_DETAIL_READ,
+              "RealSvcPtrEx reports read failure");
+        check(RealSvcPtrEx(GetCurrentProcess(), (BYTE*)&b, 0, &why) == 0 && why == ANTI_DETAIL_NO_OBJECT,
+              "RealSvcPtrEx reports bad rva");
+    }
+    {
+        wchar_t *diag = BuildDiagnosticText();
+        check(diag && wcsstr(diag, L"WoW Harmonizer") && wcsstr(diag, L"offsets:"),
+              "diagnostic text includes header and offsets");
+        free(diag);
     }
 
     DeleteFileW(rootInfo);
