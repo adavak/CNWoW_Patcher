@@ -1,4 +1,23 @@
-
+/*
+ * CN-WoW Patcher - 单文件 Win32 客户端内存补丁
+ *
+ * 代码分区（按文件中的出现顺序）：
+ *   [01] 构建配置、常量与全局状态
+ *   [02] 基础工具
+ *   [03] 进程识别、状态与日志
+ *   [04] 载入界面 DB2/Locale 扫描（核心）
+ *   [05] 客户端偏移表、运行日志与反和谐基础
+ *   [06] INI 配置与持久化
+ *   [07] 首次运行时扫描偏移
+ *   [08] 载入界面 DB2Storage 锚点
+ *   [09] 反和谐运行时基础：写入、服务对象归一化与探测
+ *   [10] 进程内注入
+ *   [11] 主流程：PIN、写线程与进程监视（核心）
+ *   [12] 托盘、状态显示与窗口（GUI）
+ *   [13] 程序入口
+ *
+ * 说明：本文件保持单文件构建；tests/selftest.c 直接 include 本文件。
+ */
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -41,6 +60,9 @@
 #endif
 #include <wbemidl.h>
 
+// ============================================================================
+// [01] 构建配置、常量与全局状态
+// ============================================================================
 #define COL_BG       RGB(0x16,0x17,0x1D)
 #define COL_PANEL    RGB(0x1E,0x20,0x26)
 #define COL_TEXT     RGB(0xF8,0xF8,0xF8)
@@ -52,8 +74,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.38.0"
-#define APP_AUTH L"Adavak"
+#define APP_VER  L"v1.39.0"
 
 #define IDC_START_BTN  1003
 #define IDC_STATUS_DOT 1004
@@ -61,6 +82,7 @@
 #define IDC_CHAOS      1006
 #define IDC_HINT_LBL   1007
 #define IDC_TOP_LBL    1008
+#define IDC_LOG_COPY   1009
 #define IDM_CHAOS_RANDOM 2000
 #define IDM_FEEDBACK_GITHUB 2100
 #define IDM_FEEDBACK_QQ     2101
@@ -112,11 +134,19 @@ static int g_logHead = 0;
 static int g_logStart = 0;
 static volatile BOOL g_thrRunning = TRUE;
 static volatile BOOL g_chaosOn = FALSE;
-static volatile int g_chaosFixed = 0;       // 0 = 随机，1..12 = 固定版本
+static const wchar_t *kExpansionNames[] = {
+    L"经典旧世", L"燃烧的远征", L"巫妖王之怒", L"大地的裂变",
+    L"熊猫人之谜", L"德拉诺之王", L"军团再临", L"争霸艾泽拉斯",
+    L"暗影国度", L"巨龙时代", L"地心之战", L"至暗之夜"
+};
+#define EXPANSION_COUNT ((int)(sizeof(kExpansionNames) / sizeof(kExpansionNames[0])))
+#define CURRENT_EXPANSION (EXPANSION_COUNT - 1)
+static volatile int g_chaosFixed = 0;       // 0 = 随机，1..EXPANSION_COUNT = 固定版本
 static CRITICAL_SECTION g_patchCS;
 static CRITICAL_SECTION g_pinCS;
 static struct { ULONGLONG time; int fixed; BOOL chaos; } g_history[64];
 static int g_historyN = 0;
+static volatile LONG g_expansionRng = 0;
 
 static void RecordMode(void) {
     FILETIME ft;
@@ -137,22 +167,42 @@ static void RecordMode(void) {
 static BOOL ChaosChecked(void) {
     return g_chaosOn;
 }
-static int TargetForMode(void) {
-    if (!ChaosChecked()) return 11;
-    if (g_chaosFixed >= 1 && g_chaosFixed <= 12) return g_chaosFixed - 1;
-    return rand() % 12;
+static int RandomExpansion(void) {
+    // InterlockedIncrement 让并发的多开线程也拿到不同序列；xorshift 做分散。
+    unsigned int x = (unsigned int)InterlockedIncrement((volatile LONG*)&g_expansionRng);
+    x ^= (unsigned int)(GetTickCount64() >> 7);
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    return (int)(x % (unsigned int)EXPANSION_COUNT);
+}
+static int TargetFromMode(BOOL chaos, int fixed) {
+    if (!chaos) return CURRENT_EXPANSION;
+    if (fixed >= 1 && fixed <= EXPANSION_COUNT) return fixed - 1;
+    return RandomExpansion();
 }
 static int TargetForProcess(ULONGLONG startTime) {
+    // g_history/模式字段可能被 UI 线程写；在 patch 锁内快照，释放锁后再选值。
+    BOOL chaos = FALSE, found = FALSE;
+    int fixed = 0;
+    EnterCriticalSection(&g_patchCS);
     for (int i = g_historyN - 1; i >= 0; i--) {
         if (g_history[i].time <= startTime) {
-            if (!g_history[i].chaos) return 11;
-            if (g_history[i].fixed >= 1 && g_history[i].fixed <= 12) return g_history[i].fixed - 1;
-            return rand() % 12;
+            chaos = g_history[i].chaos;
+            fixed = g_history[i].fixed;
+            found = TRUE;
+            break;
         }
     }
-    return TargetForMode();
+    if (!found) {
+        chaos = ChaosChecked();
+        fixed = g_chaosFixed;
+    }
+    LeaveCriticalSection(&g_patchCS);
+    return TargetFromMode(chaos, fixed);
 }
 
+// ============================================================================
+// [02] 基础工具
+// ============================================================================
 // 12.1.7 Locale common_data 签名。
 static const unsigned char RAW_CDE[24] = {
     0x06,0,0,0, 0x06,0,0,0, 0x09,0,0,0, 0x01,0,0,0,
@@ -212,17 +262,19 @@ static int HasHashPairCluster(const unsigned char *buf, SIZE_T lo, SIZE_T hi,
 
 #define MAX_PROC 16
 // 补丁窗口：进程启动后的前 10 秒满速盲写抢注册（注册在 ~759 ms，载入界面的
-// 运行时表也在启动早期建立）；后 10 秒 50ms 低频补写，覆盖登录阶段可能的
-// 重新注册。窗口结束后完全放手，只保留新进程监视。
+// 运行时表也在启动早期建立）；后 10 秒 50ms 低频补写。窗口结束后完全放手，
+// 只保留新进程监视。若 SvcProbeThread 在窗口中回读确认 default 字节和
+// CVar 服务三元组都已归零，会置 antiSettled：主/辅写线程提前退出。该提前
+// 停止依赖“settled 后不会再回写”的实测假设，窗口剩余部分不再兜底。
 #define PATCH_ACTIVE_MS 20000
 #define PATCH_FULL_MS   10000
 #define PIN_RETRY_MS    1000  // pin 线程失败退出后的重试间隔
 // 单个客户端进程的硬上限：启动 2 分钟后不再读写它的内存。
 // 唯一例外：patcher 启动时已在运行的进程，允许做一次只读状态重探测。
 #define PROC_MAX_MS 120000
-// 暴力档位单独设置：固定地址的一个 DWORD，不套 2 分钟进程上限。
-// 初始写入后继续等进世界那次钳回；钳回后补写成功，30 秒后再确认，
-// 仍为 2 就收手；期间再被钳回就再补写、再等 30 秒。
+// ============================================================================
+// [03] 进程识别、状态与日志
+// ============================================================================
 static FILETIME g_appStartFt;
 static BOOL ProcExistedBeforeApp(ULONGLONG procStartFt) {
     ULONGLONG app = ((ULONGLONG)g_appStartFt.dwHighDateTime << 32) | g_appStartFt.dwLowDateTime;
@@ -231,7 +283,15 @@ static BOOL ProcExistedBeforeApp(ULONGLONG procStartFt) {
 // 服务对象里 overrideArchive 数值三元组的默认偏移（12.x 布局）。
 #define DEFAULT_SVC_VALUE_OFF 0x120
 static ULONGLONG LocaleScanWindowMs(void);
-static struct { DWORD pid; ULONGLONG startTime; int target; BOOL parsedDone; BOOL t2Scan; BOOL anchorRun; volatile LONG cancel; } g_targets[MAX_PROC];
+static struct {
+    DWORD pid;
+    ULONGLONG startTime;
+    int target;
+    BOOL parsedDone;
+    BOOL t2Scan;
+    BOOL anchorRun;
+    volatile LONG cancel;
+} g_targets[MAX_PROC];
 static int g_targetCount = 0;
 static DWORD g_done[MAX_PROC];
 typedef struct {
@@ -245,9 +305,11 @@ typedef struct {
     int vCvar;      // 同上
     int vViolence;     // 0 处理中，1 通过，2 值不对，3 未读回，4 不适用
     int antiState;  // 0 处理中，1 适用，2 非国服，3 跳过/失败
-    int antiCode;   // antiState=2/3 时的原因：2 已抓取，3 非国服，4 未适配，5 窗口已过，6 抓取失败，7 无法访问
+    int antiCode;   // 2已抓取 3非国服 4未适配 5窗口已过 6抓取失败 7无法访问 8区域未知；
+                    // antiState=1 失败时：9对象未出现 10名字不符 11bool对不符 12三元组不符 13读取失败 14默认字节未归零 15CVar值未归零
     BOOL probeDone; // 窗口外的只读状态探测已执行（避免每秒重复起线程）
     BOOL svcBirthBad; // 该进程的 StartupService 对象第一次可读时已非 0（没抢到出生窗口）
+    BOOL antiSettled; // 反和谐已回读确认成功；主/辅写线程可提前退出
 } PinRec;
 static PinRec g_pinPids[MAX_PROC];
 static int g_pinN = 0;
@@ -542,8 +604,29 @@ static BOOL PinGetSvcBirthBad(DWORD pid) {
     LeaveCriticalSection(&g_pinCS);
     return bad;
 }
+// SvcProbeThread 在对象出生并稳定 500ms 后回读确认 default/cvar 均已归零，
+// 之后才置位。写入线程只把这个标志当作“可以停”的依据，不能由写入成功直接置位。
+static BOOL PinGetAntiSettled(DWORD pid) {
+    BOOL settled = FALSE;
+    EnterCriticalSection(&g_pinCS);
+    for (int i = 0; i < g_pinN; i++) {
+        if (g_pinPids[i].pid == pid) { settled = g_pinPids[i].antiSettled; break; }
+    }
+    LeaveCriticalSection(&g_pinCS);
+    return settled;
+}
+static void PinSetAntiSettled(DWORD pid) {
+    EnterCriticalSection(&g_pinCS);
+    for (int i = 0; i < g_pinN; i++) {
+        if (g_pinPids[i].pid == pid) { g_pinPids[i].antiSettled = TRUE; break; }
+    }
+    LeaveCriticalSection(&g_pinCS);
+}
 // 写 4 字节 Locale 值并打日志；写后回读一致返回 2，回读不一致返回 1，
 // 写入但回读不可读返回 3，写入失败返回 0。
+// ============================================================================
+// [04] 载入界面扫描（DB2 Locale）
+// ============================================================================
 // verifyOnly 时只读不写，用于窗口已过时判断实际状态。
 static int WriteLocaleDword(HANDLE h, SIZE_T addr, unsigned cur, unsigned want, const char *tag, BOOL verifyOnly) {
     if (verifyOnly) {
@@ -929,7 +1012,8 @@ static int PatchPid(DWORD pid, int target, int *outParsedWritten, int *outParsed
     *outParsedUnread = 0;
     *outT2N = 0;
     if (endTick && GetTickCount64() >= endTick) return 0;
-    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | SYNCHRONIZE, FALSE, pid);
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE |
+                           PROCESS_VM_OPERATION | SYNCHRONIZE, FALSE, pid);
     if (!h) return 0;
     int cap = 256;
     ScanJob *jobs = malloc(sizeof(ScanJob) * cap);
@@ -1038,9 +1122,9 @@ static int ScanWindow(HANDLE h, unsigned char *buf, SIZE_T lo, SIZE_T hi, int ta
 }
 static DWORD WINAPI T2ScanThread(LPVOID p) {
     T2ScanJob *j = (T2ScanJob*)p;
-    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | SYNCHRONIZE, FALSE, j->pid);
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE |
+                           PROCESS_VM_OPERATION | SYNCHRONIZE, FALSE, j->pid);
     BOOL done = FALSE;
-    ULONGLONG verifyAt = 0;
     if (h) {
         unsigned char *buf = malloc(4 * 1024 * 1024 + 0x220);
         if (buf) {
@@ -1057,15 +1141,15 @@ static DWORD WINAPI T2ScanThread(LPVOID p) {
                     VerifySetLocale(j->pid, 1);
                     if (!done) {
                         done = TRUE;
-                        verifyAt = GetTickCount64();
                         EnterCriticalSection(&g_patchCS);
                         for (int i = 0; i < g_targetCount; i++)
                             if (g_targets[i].pid == j->pid && g_targets[i].target == j->target) {
                                 g_targets[i].parsedDone = TRUE;
                                 break;
-                            }
+                        }
                         LeaveCriticalSection(&g_patchCS);
                     }
+                    break;  // 回读成功即停：按“界面值写入一次后不会变”的假设，不再补扫后续副本
                 } else if (parsedWriteFailed > 0) {
                     VerifySetLocale(j->pid, 5);
                 } else if (parsedUnread > 0) {
@@ -1073,11 +1157,8 @@ static DWORD WINAPI T2ScanThread(LPVOID p) {
                 } else if (parsed > 0) {
                     VerifySetLocale(j->pid, 2);
                 }
-                // 首次命中后再扫一小会儿，确保之后出现的副本也被改到，
-                // 然后停止；与 1.5 秒稳定窗口的做法一致。
-                if (done && GetTickCount64() - verifyAt >= 1500) break;
                 if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
-                Sleep(done ? 50 : 20);
+                Sleep(20);
             }
             free(buf);
         }
@@ -1236,7 +1317,9 @@ static DWORD WINAPI FullScanThread(LPVOID p) {
     return 0;
 }
 
-// ---- 反和谐: overrideArchive 默认值锁定 ----
+// ============================================================================
+// [05] 客户端偏移表、运行日志与反和谐基础
+// ============================================================================
 // 12.1.7 的注册代码在启动 ~759ms 时按 region==5 把 CVar 默认值写成 1，
 // StartupService 初始化立即读走并存入服务对象，之后再改 CVar 无效。
 // 代码段受 Warden 保护不可写，只能在该窗口内盲写 .data 里的默认值字节。
@@ -1244,13 +1327,13 @@ static DWORD WINAPI FullScanThread(LPVOID p) {
 // 自动扫描结果写到 %LOCALAPPDATA%\CN-WoW Patcher\CN-WoW Patcher.ini；
 // exe 同目录同名 ini 作为手动覆盖，比缓存新时才生效。
 typedef struct { DWORD uncensor_rva, sig_rva, region_rva, svc_rva, svc_value_off, locale_db_rva, violence_rva; } ClientOffsets;
-static ClientOffsets g_offRetail  = { 0, 0, 0, 0, 0 };
-static ClientOffsets g_offForever = { 0, 0, 0, 0, 0 };
+static ClientOffsets g_offRetail  = { 0 };
+static ClientOffsets g_offForever = { 0 };
 // 其他国服客户端同样是空配置，扫描后写入缓存；全 0 表示未适配（跳过）
-static ClientOffsets g_offClassicEra   = { 0, 0, 0, 0, 0 };  // _classic_era_  永久 60
-static ClientOffsets g_offAnniversary  = { 0, 0, 0, 0, 0 };  // _anniversary_  周年服（TBC）
-static ClientOffsets g_offClassicTitan = { 0, 0, 0, 0, 0 };  // _classic_titan_ 时光服
-static ClientOffsets g_offClassic      = { 0, 0, 0, 0, 0 };  // _classic_      熊猫人怀旧
+static ClientOffsets g_offClassicEra   = { 0 };  // _classic_era_  永久 60
+static ClientOffsets g_offAnniversary  = { 0 };  // _anniversary_  周年服（TBC）
+static ClientOffsets g_offClassicTitan = { 0 };  // _classic_titan_ 时光服
+static ClientOffsets g_offClassic      = { 0 };  // _classic_      熊猫人怀旧
 static BOOL OffReady(const ClientOffsets *o) {
     // region_rva 只用于日志探测，不参与写入；svc_value_off 默认 0x120，缺失不阻止生效。
     return o && o->uncensor_rva && o->svc_rva && o->sig_rva;
@@ -1442,7 +1525,9 @@ static void PinLogW(const wchar_t *fmt, ...) {
     LeaveCriticalSection(&g_pinFileCS);
 }
 
-// ---- ini 配置（[settings] 共用设置 + 各客户端偏移） ----
+// ============================================================================
+// [06] INI 配置与持久化
+// ============================================================================
 // 三层来源：exe 同目录 CN-WoW Patcher.ini（手动覆盖，需比缓存新）>
 // %LOCALAPPDATA%\CN-WoW Patcher\CN-WoW Patcher.ini（自动扫描写回）>
 // exe 内置 RCDATA 默认值（发版时由仓库同名 ini 编译进来）。
@@ -1721,7 +1806,8 @@ static void LoadOffsets(void) {
     // 先铺内置默认，再用实际 ini 覆盖（只覆盖出现的键）。
     ApplyIniOffsetsRes();
     if (g_iniActivePath[0]) ApplyIniOffsetsFile(g_iniActivePath);
-    PinLog("ini loaded retail(u=0x%lX svc=0x%lX region=0x%lX sig=0x%lX loc=0x%lX viol=0x%lX) forever(u=0x%lX svc=0x%lX region=0x%lX sig=0x%lX viol=0x%lX)",
+    PinLog("ini loaded retail(u=0x%lX svc=0x%lX region=0x%lX sig=0x%lX loc=0x%lX viol=0x%lX) "
+           "forever(u=0x%lX svc=0x%lX region=0x%lX sig=0x%lX viol=0x%lX)",
            (unsigned long)g_offRetail.uncensor_rva, (unsigned long)g_offRetail.svc_rva,
            (unsigned long)g_offRetail.region_rva, (unsigned long)g_offRetail.sig_rva,
            (unsigned long)g_offRetail.locale_db_rva, (unsigned long)g_offRetail.violence_rva,
@@ -1734,7 +1820,9 @@ static void LoadOffsets(void) {
     // [settings] 里的 inject 只在与当前 patcher 版本匹配时生效（ApplyIniOffsets* 已过滤）。
 }
 
-// ---- 首次运行自动扫描偏移 ----
+// ============================================================================
+// [07] 首次运行时扫描偏移
+// ============================================================================
 // 从正在运行（登录界面 .text 已解密）的客户端里抓 RVA，写回 ini。
 // 检测模式与 tools/scan_offsets.py 一致：
 //   overrideArchive 字符串 -> LEA ref -> sete bl + store bl
@@ -2283,7 +2371,8 @@ static BOOL SaveOffsetsTo(const wchar_t *ini, const wchar_t *sec, const ClientMe
     wchar_t blockW[2048];
     _snwprintf(blockW, 2048,
         L"[%ls]\r\n; %ls %ls (%ls)\r\nversion = %ls\r\nsha256  = %ls\r\n%ls"
-        L"uncensor_rva = 0x%lX\r\nsig_rva      = 0x%lX\r\nregion_rva   = 0x%lX\r\nsvc_rva      = 0x%lX\r\n%lsviolence_rva = 0x%lX\r\n%ls\r\n",
+        L"uncensor_rva = 0x%lX\r\nsig_rva      = 0x%lX\r\nregion_rva   = 0x%lX\r\n"
+        L"svc_rva      = 0x%lX\r\n%lsviolence_rva = 0x%lX\r\n%ls\r\n",
         sec, meta->label, meta->dir, meta->product, ver, sha, expan,
         (unsigned long)o->uncensor_rva, (unsigned long)o->sig_rva,
         (unsigned long)o->region_rva, (unsigned long)o->svc_rva,
@@ -2416,7 +2505,9 @@ static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
     return TRUE;
 }
 
-// ---- 正式服载入界面：DB2Storage 对象锚点直达 ----
+// ============================================================================
+// [08] 载入界面 DB2Storage 锚点
+// ============================================================================
 // 运行时描述符在堆里，但它的节点指针保存在 .data 的 DB2Storage 对象里。
 // 锚点 = 该对象存 DB2Meta_Locale 指针的字段 RVA；运行时只需读 1KB、走一层
 // 指针、用 CheckRetailDescAt 校验，避免 4–8GB 的全堆扫描。
@@ -3156,6 +3247,9 @@ static BOOL ScanAndSaveOffsets(HANDLE h, BYTE *base, ClientKind kind, const wcha
     return scanOk;
 }
 
+// ============================================================================
+// [09] 反和谐运行时基础：写入、服务对象归一化与探测
+// ============================================================================
 // 正式服只做默认值字节锁定（v1.11 行为）：注册代码在 +759ms 把默认值写成 1，
 // StartupService 随即读走。反汇编证实存 1（0x3138C9）与读走（0x312F2C）之间
 // 只隔几条调用，且服务对象出生后客户端很快就把材质状态烘焙进去（事后改值
@@ -3327,28 +3421,52 @@ static BOOL ObjHasName(HANDLE h, const BYTE *buf, SIZE_T got) {
 //   字符串槽（+0x08/+0x50/+0x118/+0x160，实测都指向共享 "1" 字面量）改指 "0"；
 //   +0x10 浮点、+0x14/+0x18 整数、+voff 起默认值三处写 0。
 // 只改服务对象里的指针，绝不改共享字面量内容（会连累其他 CVar）。
+// 反和谐失败细分原因（2..8 已被窗口/区域等跳过原因占用）。
+#define ANTI_DETAIL_NO_OBJECT 9
+#define ANTI_DETAIL_NAME      10
+#define ANTI_DETAIL_BOOL_PAIR 11
+#define ANTI_DETAIL_TRIPLE    12
+#define ANTI_DETAIL_READ      13
+#define ANTI_DETAIL_DEFAULT   14
+#define ANTI_DETAIL_CVAR      15
+
 // 读服务对象指针，并在对象前 0x400 任意位置确认 overrideArchive 名称。
-static ULONGLONG RealSvcPtr(HANDLE h, BYTE *base, DWORD svcRva) {
-    ULONGLONG svc = 0;
+// why != NULL 时带回失败细分原因（未出现/名字不符/读取失败）。
+static ULONGLONG RealSvcPtrEx(HANDLE h, BYTE *base, DWORD svcRva, int *why) {
+    if (why) *why = ANTI_DETAIL_NO_OBJECT;
     if (!svcRva) return 0;
-    if (!ReadProcessMemory(h, base + svcRva, &svc, 8, NULL) || !svc) return 0;
+    ULONGLONG svc = 0;
+    if (!ReadProcessMemory(h, base + svcRva, &svc, 8, NULL)) {
+        if (why) *why = ANTI_DETAIL_READ;
+        return 0;
+    }
+    if (!svc) return 0;
     BYTE obj[0x400];
     SIZE_T got = ReadObjPrefix(h, svc, obj, sizeof(obj));
-    if (got < 0x18 || !ObjHasName(h, obj, got)) return 0;
+    if (got < 0x18) {
+        if (why) *why = ANTI_DETAIL_READ;
+        return 0;
+    }
+    if (!ObjHasName(h, obj, got)) {
+        if (why) *why = ANTI_DETAIL_NAME;
+        return 0;
+    }
+    if (why) *why = 0;
     return svc;
 }
 
-static void SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLONG *zeroStr, BOOL fullViews) {
-    ULONGLONG svcObj = RealSvcPtr(h, base, svcRva);
-    SIZE_T written = 0;
-    if (!svcObj) return;
+static ULONGLONG RealSvcPtr(HANDLE h, BYTE *base, DWORD svcRva) {
+    return RealSvcPtrEx(h, base, svcRva, NULL);
+}
+
+// svcObj 必须已经过 RealSvcPtr/RealSvcPtrEx 的名字与可读性验证；
+// SvcProbeThread 只缓存首次通过验证的地址，之后不再每轮扫描 0x400 前缀。
+// 返回 0 成功；否则返回 ANTI_DETAIL_*，供最终状态/日志说明失败在哪一步。
+static int SvcNormalizeObject(HANDLE h, ULONGLONG svcObj, DWORD voff, ULONGLONG *zeroStr,
+                              BOOL fullViews) {
+    SIZE_T written = 0, got = 0;
+    if (!svcObj) return ANTI_DETAIL_NO_OBJECT;
     // 偏移可能来自 ini（本次不扫描），写入线程会在服务对象就绪前启动。
-    // 写之前必须确认 svcObj 真的是 overrideArchive 的 CVar，并且 +voff 是
-    // 数值三元组（1.0/1/1 或 0/0/0）；对象不对时那里可能是指针，清零会崩
-    // （5.5.4 实测启动 1 秒闪退）。
-    BYTE obj[0x400];
-    SIZE_T got = ReadObjPrefix(h, svcObj, obj, sizeof(obj));
-    if (got < 12 || !ObjHasName(h, obj, got)) return;
     if (!voff) voff = DEFAULT_SVC_VALUE_OFF;
     // 12.x 的主判据是 +0x10/+0x14 的 bool 对（浮点视图/整数视图）；+voff
     // 三元组只在布局匹配时作为附加视图写入，布局不符也不会挡住 +0x14 的归零。
@@ -3372,10 +3490,16 @@ static void SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLO
         BOOL atZero = (cur[0] == 0 && cur[1] == 0 && cur[2] == 0);
         tripleOk = atOne || atZero;
     }
+    int detail = 0;
     if (fullViews) {
-        if (!boolPair) return;
+        if (!havePair) return ANTI_DETAIL_READ;
+        if (!boolPair) return ANTI_DETAIL_BOOL_PAIR;
+        // bool 对是 12.x 的主判据；三元组不匹配时仍归零主视图，只把细分原因带回。
+        if (!tripleRead) detail = ANTI_DETAIL_READ;
+        else if (!tripleOk) detail = ANTI_DETAIL_TRIPLE;
     } else {
-        if (!tripleOk) return;
+        if (!tripleRead) return ANTI_DETAIL_READ;
+        if (!tripleOk) return ANTI_DETAIL_TRIPLE;
     }
     ULONGLONG zero4 = 0;
     // 12.x 正式服/无限服的服务对象布局：0x08/0x50/0x118/0x160 是字符串视图，
@@ -3413,19 +3537,29 @@ static void SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLO
         WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff + 4, &zero4, 4, &written);
         WriteProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff + 8, &zero4, 4, &written);
     }
+    return detail;
+}
+
+static int SvcNormalize(HANDLE h, BYTE *base, DWORD svcRva, DWORD voff, ULONGLONG *zeroStr, BOOL fullViews) {
+    int why = 0;
+    ULONGLONG svcObj = RealSvcPtrEx(h, base, svcRva, &why);
+    if (!svcObj) return why;
+    return SvcNormalizeObject(h, svcObj, voff, zeroStr, fullViews);
 }
 
 // 服务对象出生竞速：注册代码在 ~759ms 让 StartupService“以 1 出生”，客户端
 // 随后很快烘焙模型/材质状态。主线程每 256 次默认值写入才归一化一次，慢机器
-// 上可能晚于烘焙（缺胳膊/坐骑不恢复）。独立线程在前 1.2 秒紧凑轮询，对象一
-// 出现立刻归零，命中后再保持 500ms；机器快慢都覆盖。
+// 上可能晚于烘焙（缺胳膊/坐骑不恢复）。独立线程在对象出现前低频查，临近
+// 命中窗口再紧凑轮询；对象一出现立刻归零，命中后再保持 500ms。
 // “出生时已非 0”只按进程记录；是否提示注入还要看该进程写线程的最终回读，
 // 单纯晚读但已归一化的快机器不再误报。
+#define SVC_PROBE_SLEEP_MS 400
 typedef struct { DWORD pid; BYTE *base; DWORD svcRva; DWORD svcValueOff; DWORD defaultRva; BOOL fullViews; } SvcProbeArg;
 
 static DWORD WINAPI SvcProbeThread(LPVOID param) {
     SvcProbeArg *a = (SvcProbeArg*)param;
-    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | SYNCHRONIZE, FALSE, a->pid);
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE |
+                           PROCESS_VM_OPERATION | SYNCHRONIZE, FALSE, a->pid);
     if (!h) {
         PinLog("svc probe open fail pid=%lu", (unsigned long)a->pid);
         free(a);
@@ -3433,22 +3567,29 @@ static DWORD WINAPI SvcProbeThread(LPVOID param) {
     }
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     ULONGLONG zeroStr = 0;
+    ULONGLONG svcObj = 0;
     ULONGLONG start = GetTickCount64();
     ULONGLONG spinEnd = start + 1200;
+    ULONGLONG quietUntil = start + SVC_PROBE_SLEEP_MS;
     ULONGLONG hitAt = 0;
     BOOL hit = FALSE;
     while (g_thrRunning && GetTickCount64() - start < 3000) {
-        ULONGLONG svcObj = RealSvcPtr(h, a->base, a->svcRva);
+        // 第一次 RealSvcPtr 已经验证过名称；缓存后不再每轮重读 0x400 前缀。
+        if (!svcObj) svcObj = RealSvcPtr(h, a->base, a->svcRva);
         if (svcObj) {
             // 诊断：对象首次可读时的旧值，以及当时默认值字节是多少。
             DWORD oldv[3] = { 0 };
             SIZE_T got = 0;
             DWORD voff = a->svcValueOff ? a->svcValueOff : DEFAULT_SVC_VALUE_OFF;
-            BOOL haveOld = ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff, oldv, sizeof(oldv), &got)
-                           && got == sizeof(oldv);
+            BOOL haveOld = FALSE;
             unsigned char db = 0;
-            BOOL haveDb = a->defaultRva && ReadProcessMemory(h, a->base + a->defaultRva, &db, 1, NULL);
-            SvcNormalize(h, a->base, a->svcRva, a->svcValueOff, &zeroStr, a->fullViews);
+            BOOL haveDb = FALSE;
+            if (!hit) {
+                haveOld = ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff, oldv, sizeof(oldv), &got)
+                          && got == sizeof(oldv);
+                haveDb = a->defaultRva && ReadProcessMemory(h, a->base + a->defaultRva, &db, 1, NULL);
+            }
+            SvcNormalizeObject(h, svcObj, a->svcValueOff, &zeroStr, a->fullViews);
             ULONGLONG now = GetTickCount64();
             if (!hit) {
                 hit = TRUE;
@@ -3469,8 +3610,38 @@ static DWORD WINAPI SvcProbeThread(LPVOID param) {
             }
             if (now - hitAt >= 500) break;
         }
-        if (GetTickCount64() < spinEnd) SwitchToThread();
+        ULONGLONG tick = GetTickCount64();
+        if (tick < quietUntil) Sleep(1);       // 实测命中约在 start+560~670ms，早段低频即可
+        else if (tick < spinEnd) SwitchToThread();
         else Sleep(1);
+    }
+    // 对象出生后再保持 500ms 的归一化，让游戏完成自己的默认值写回及随后那次读回；
+    // 此时再回读 default + 服务三元组，只有当两者都已归零才允许写线程早停。
+    // 不周期复核：反和谐值是启动期一次性决定，之后不会再变。
+    if (hit && GetTickCount64() - hitAt >= 500) {
+        int settledDefault = 3, settledCvar = 3;
+        unsigned char settledDb = 0;
+        DWORD settledVal[3] = { 0 };
+        DWORD voff = a->svcValueOff ? a->svcValueOff : DEFAULT_SVC_VALUE_OFF;
+        if (ReadProcessMemory(h, a->base + a->defaultRva, &settledDb, 1, NULL))
+            settledDefault = (settledDb == 0) ? 1 : 2;
+        ULONGLONG svcNow = RealSvcPtr(h, a->base, a->svcRva);
+        if (svcNow) {
+            SIZE_T got = 0;
+            if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcNow + voff, settledVal,
+                                  sizeof(settledVal), &got) && got == sizeof(settledVal))
+                settledCvar = (settledVal[0] == 0 && settledVal[1] == 0 &&
+                               settledVal[2] == 0) ? 1 : 2;
+        }
+        PinLog("svc settled probe pid=%lu default=%d cvar=%d val=%u/%u/%u",
+               (unsigned long)a->pid, settledDefault, settledCvar,
+               (unsigned long)settledVal[0], (unsigned long)settledVal[1],
+               (unsigned long)settledVal[2]);
+        if (settledDefault == 1 && settledCvar == 1) {
+            PinSetAntiSettled(a->pid);
+            PinLog("anti settled pid=%lu probe_ms=%lld",
+                   (unsigned long)a->pid, (long long)(GetTickCount64() - start));
+        }
     }
     if (!hit) PinLog("svc probe pid=%lu timeout", (unsigned long)a->pid);
     CloseHandle(h);
@@ -3478,7 +3649,169 @@ static DWORD WINAPI SvcProbeThread(LPVOID param) {
     return 0;
 }
 
-// 进程内注入：对象指针一出现就把服务对象各视图和默认值字节写 0，
+// ============================================================================
+// [10] 进程内注入
+// ============================================================================
+static int InjectEmitJcc(unsigned char *code, int *pn, unsigned char cc) {
+    code[(*pn)++] = 0x0F;
+    code[(*pn)++] = (unsigned char)(0x80 | cc);
+    int field = *pn;
+    code[(*pn)++] = 0; code[(*pn)++] = 0; code[(*pn)++] = 0; code[(*pn)++] = 0;
+    return field;
+}
+static int InjectEmitJmp(unsigned char *code, int *pn) {
+    code[(*pn)++] = 0xE9;
+    int field = *pn;
+    code[(*pn)++] = 0; code[(*pn)++] = 0; code[(*pn)++] = 0; code[(*pn)++] = 0;
+    return field;
+}
+static void InjectFixRel32(unsigned char *code, int field, int target) {
+    int rel = target - (field + 4);
+    memcpy(code + field, &rel, 4);
+}
+
+// 生成注入线程的 x64 stub。它只写两类数据：
+//   1) 已知的默认值字节（任何候选对象出现之前就开始抢写，这是注入的本职）；
+//   2) 仅当候选对象通过服务对象形态校验后才清零其视图。
+// 形态校验对齐 SvcNormalize：名称必须匹配 overrideArchive；
+// fullViews 以 bool 对（1.0f/1 或 0/0）为主判据，voff 三元组只是附加视图：
+// 三元组不合法时仍写字符串槽和 bool 主视图，只跳过三元组。
+static int BuildInjectStub(unsigned char *code, int cap,
+                           ULONGLONG objAddr, ULONGLONG defAddr, ULONGLONG stopAddr,
+                           ULONGLONG zeroStrAddr, DWORD voff, BOOL fullViews) {
+    if (!voff) voff = DEFAULT_SVC_VALUE_OFF;
+    int n = 0, fail[32], nfail = 0;
+#define EB(x) do { if (n >= cap) return 0; code[n++] = (unsigned char)(x); } while (0)
+#define EB32(v) do { unsigned int _v = (unsigned int)(v); \
+    EB(_v & 0xFF); EB((_v >> 8) & 0xFF); EB((_v >> 16) & 0xFF); EB((_v >> 24) & 0xFF); } while (0)
+#define EBQ(v) do { unsigned long long _v = (unsigned long long)(v); \
+    for (int _i = 0; _i < 8; _i++) EB((_v >> (8 * _i)) & 0xFF); } while (0)
+#define JCC_FAIL(cc) do { if (n + 6 > cap) return 0; \
+    fail[nfail++] = InjectEmitJcc(code, &n, (cc)); } while (0)
+
+    int loopStart = n;
+    // rax = *objAddr
+    EB(0x48); EB(0xB8); EBQ(objAddr);
+    EB(0x48); EB(0x8B); EB(0x00);
+    EB(0x48); EB(0x85); EB(0xC0);
+    JCC_FAIL(0x84);                         // jz afterWrites
+
+    if (fullViews) {
+        // boolPair: (float 1.0f, int 1) 或 (0, 0)
+        EB(0x81); EB(0xB8); EB32(0x10); EB32(0x3F800000);
+        if (n + 6 > cap) return 0;
+        int pairNotOne = InjectEmitJcc(code, &n, 0x85);
+        EB(0x81); EB(0xB8); EB32(0x14); EB32(1);
+        JCC_FAIL(0x85);
+        if (n + 5 > cap) return 0;
+        int pairDone = InjectEmitJmp(code, &n);
+        InjectFixRel32(code, pairNotOne, n);
+        EB(0x81); EB(0xB8); EB32(0x10); EB32(0);
+        JCC_FAIL(0x85);
+        EB(0x81); EB(0xB8); EB32(0x14); EB32(0);
+        JCC_FAIL(0x85);
+        InjectFixRel32(code, pairDone, n);
+    }
+
+    // 在对象前 0x400 查找内联的 "overrideArchive\0"（两个 qword 比较）。
+    EB(0x49); EB(0x89); EB(0xC0);           // mov r8, rax
+    EB(0xB9); EB32(0x3F1);                  // mov ecx, 0x3F1
+    int scanStart = n;
+    EB(0x48); EB(0xBA); EBQ(0x656469727265766FULL);
+    EB(0x49); EB(0x39); EB(0x10);           // cmp qword [r8], rdx
+    if (n + 6 > cap) return 0;
+    int notFirst = InjectEmitJcc(code, &n, 0x85);
+    EB(0x48); EB(0xBA); EBQ(0x0065766968637241ULL);
+    EB(0x49); EB(0x39); EB(0x50); EB(0x08); // cmp qword [r8+8], rdx
+    if (n + 6 > cap) return 0;
+    int matched = InjectEmitJcc(code, &n, 0x84);
+    InjectFixRel32(code, notFirst, n);
+    EB(0x49); EB(0xFF); EB(0xC0);           // inc r8
+    EB(0xFF); EB(0xC9);                     // dec ecx
+    if (n + 6 > cap) return 0;
+    int more = InjectEmitJcc(code, &n, 0x85);
+    InjectFixRel32(code, more, scanStart);
+    if (n + 5 > cap) return 0;
+    fail[nfail++] = InjectEmitJmp(code, &n); // no name: skip object writes
+    InjectFixRel32(code, matched, n);
+
+    // fullViews：先写入 bool 主视图和字符串槽；三元组非法也不影响它们。
+    if (fullViews) {
+        EB(0x49); EB(0xBA); EBQ(zeroStrAddr);       // mov r10, zeroStrAddr
+        const DWORD slots[4] = { 0x08, 0x50, 0x118, 0x160 };
+        for (int i = 0; i < 4; i++) {
+            EB(0x4C); EB(0x89); EB(0x90); EB32(slots[i]); // mov [rax+slot], r10
+        }
+        for (DWORD off = 0x10; off <= 0x18; off += 4) {
+            EB(0xC7); EB(0x80); EB32(off); EB32(0);   // mov dword [rax+off], 0
+        }
+
+        // voff 三元组: (1.0f,1,1) 或 (0,0,0)。非法时只跳过三元组，仍保留主视图写入。
+        EB(0x81); EB(0xB8); EB32(voff); EB32(0x3F800000);
+        if (n + 6 > cap) return 0;
+        int triNotOne = InjectEmitJcc(code, &n, 0x85);
+        EB(0x81); EB(0xB8); EB32(voff + 4); EB32(1);
+        JCC_FAIL(0x85);
+        EB(0x81); EB(0xB8); EB32(voff + 8); EB32(1);
+        JCC_FAIL(0x85);
+        if (n + 5 > cap) return 0;
+        int triDone = InjectEmitJmp(code, &n);
+        InjectFixRel32(code, triNotOne, n);
+        EB(0x81); EB(0xB8); EB32(voff); EB32(0);
+        JCC_FAIL(0x85);
+        EB(0x81); EB(0xB8); EB32(voff + 4); EB32(0);
+        JCC_FAIL(0x85);
+        EB(0x81); EB(0xB8); EB32(voff + 8); EB32(0);
+        JCC_FAIL(0x85);
+        InjectFixRel32(code, triDone, n);
+        for (DWORD off = voff; off <= voff + 8; off += 4) {
+            EB(0xC7); EB(0x80); EB32(off); EB32(0);   // mov dword [rax+off], 0
+        }
+    } else {
+        // 经典系只有一个经过扫描验证的 voff 三元组；不匹配就不能写。
+        EB(0x81); EB(0xB8); EB32(voff); EB32(0x3F800000);
+        if (n + 6 > cap) return 0;
+        int triNotOne = InjectEmitJcc(code, &n, 0x85);
+        EB(0x81); EB(0xB8); EB32(voff + 4); EB32(1);
+        JCC_FAIL(0x85);
+        EB(0x81); EB(0xB8); EB32(voff + 8); EB32(1);
+        JCC_FAIL(0x85);
+        if (n + 5 > cap) return 0;
+        int triDone = InjectEmitJmp(code, &n);
+        InjectFixRel32(code, triNotOne, n);
+        EB(0x81); EB(0xB8); EB32(voff); EB32(0);
+        JCC_FAIL(0x85);
+        EB(0x81); EB(0xB8); EB32(voff + 4); EB32(0);
+        JCC_FAIL(0x85);
+        EB(0x81); EB(0xB8); EB32(voff + 8); EB32(0);
+        JCC_FAIL(0x85);
+        InjectFixRel32(code, triDone, n);
+        for (DWORD off = voff; off <= voff + 8; off += 4) {
+            EB(0xC7); EB(0x80); EB32(off); EB32(0);   // mov dword [rax+off], 0
+        }
+    }
+
+    int afterWrites = n;
+    for (int i = 0; i < nfail; i++) InjectFixRel32(code, fail[i], afterWrites);
+
+    // 默认值字节: 对象未出生/校验失败时也照常写，循环直到 stop 标志。
+    EB(0x48); EB(0xB9); EBQ(defAddr);
+    EB(0xC6); EB(0x01); EB(0x00);           // mov byte [rcx], 0
+    EB(0x48); EB(0xBA); EBQ(stopAddr);
+    EB(0x80); EB(0x3A); EB(0x00);           // cmp byte [rdx], 0
+    EB(0x75); EB(0x07);                     // jne done (skip jmp+handle)
+    if (n + 5 > cap) return 0;
+    int back = InjectEmitJmp(code, &n);
+    InjectFixRel32(code, back, loopStart);
+    EB(0x31); EB(0xC0); EB(0xC3);           // xor eax,eax; ret
+    return n;
+#undef EB
+#undef EB32
+#undef EBQ
+#undef JCC_FAIL
+}
+
+// 进程内注入：对象指针出现且通过服务对象形态校验后，才把各视图和默认值字节写 0，
 // 保持 holdMs 后由 stop 标志退出。只在 sig 校验通过后对 12.x 客户端调用。
 static BOOL InjectSvcWriter(DWORD pid, BYTE *base, DWORD svcRva, DWORD defaultRva,
                             DWORD voff, BOOL fullViews, DWORD holdMs) {
@@ -3499,48 +3832,19 @@ static BOOL InjectSvcWriter(DWORD pid, BYTE *base, DWORD svcRva, DWORD defaultRv
     ULONGLONG objAddr = (ULONGLONG)(ULONG_PTR)(base + svcRva);
     ULONGLONG defAddr = (ULONGLONG)(ULONG_PTR)(base + defaultRva);
     ULONGLONG stopAddr = (ULONGLONG)(ULONG_PTR)(mem + 0x1000);
-    unsigned char code[0x80];
-    int n = 0;
-#define EB(x) (code[n++] = (unsigned char)(x))
-#define EBQ(v) do { int _i; for (_i = 0; _i < 8; _i++) EB(((v) >> (8 * _i)) & 0xFF); } while (0)
-    EB(0x48); EB(0xB8); EBQ(objAddr);
-    EB(0x48); EB(0x8B); EB(0x00);
-    EB(0x48); EB(0x85); EB(0xC0);
-    {
-        // 所有客户端都写扫描验证过的数值三元组；只有 12.x 布局再写浮点/整数视图。
-        DWORD offs[6];
-        int cnt = 0;
-        if (!voff) voff = DEFAULT_SVC_VALUE_OFF;
-        offs[cnt++] = voff; offs[cnt++] = voff + 4; offs[cnt++] = voff + 8;
-        if (fullViews) { offs[cnt++] = 0x10; offs[cnt++] = 0x14; offs[cnt++] = 0x18; }
-        EB(0x74); EB((unsigned char)(cnt * 10));   // jz 跳过整个写块
-        for (int i = 0; i < cnt; i++) {
-            EB(0xC7); EB(0x80);
-            for (int j = 0; j < 4; j++) EB((offs[i] >> (8 * j)) & 0xFF);
-            EB(0); EB(0); EB(0); EB(0);
-        }
-    }
-    EB(0x48); EB(0xB9); EBQ(defAddr);
-    EB(0xC6); EB(0x01); EB(0x00);
-    EB(0x48); EB(0xBA); EBQ(stopAddr);
-    EB(0x80); EB(0x3A); EB(0x00);
-    EB(0x75); EB(0x07);
-    {
-        int jp = n;
-        EB(0xE9);
-        int rel = -(jp + 5);
-        for (int j = 0; j < 4; j++) EB((rel >> (8 * j)) & 0xFF);
-    }
-    EB(0x31); EB(0xC0); EB(0xC3);
-#undef EB
-#undef EBQ
+    ULONGLONG zeroStrAddr = (ULONGLONG)(ULONG_PTR)(mem + 0x1100);
+    unsigned char code[0x400];
+    int n = BuildInjectStub(code, (int)sizeof(code), objAddr, defAddr, stopAddr,
+                            zeroStrAddr, voff, fullViews);
     BOOL ok = FALSE;
     BOOL freeMem = TRUE;
     SIZE_T wrote = 0;
     unsigned char zero = 0;
-    if (n < (int)sizeof(code) &&
+    const char zeroStr[2] = { '0', 0 };
+    if (n > 0 &&
         WriteProcessMemory(h, mem, code, (SIZE_T)n, &wrote) && wrote == (SIZE_T)n &&
-        WriteProcessMemory(h, mem + 0x1000, &zero, 1, &wrote)) {
+        WriteProcessMemory(h, mem + 0x1000, &zero, 1, &wrote) &&
+        WriteProcessMemory(h, mem + 0x1100, zeroStr, 2, &wrote)) {
         DWORD tid = 0;
         HANDLE th = CreateRemoteThread(h, NULL, 0, (LPTHREAD_START_ROUTINE)mem, NULL, 0, &tid);
         if (th) {
@@ -3557,7 +3861,7 @@ static BOOL InjectSvcWriter(DWORD pid, BYTE *base, DWORD svcRva, DWORD defaultRv
                        (unsigned long)pid, (int)stopped, (unsigned long)wr);
             }
             ok = TRUE;
-            PinLog("inject pid=%lu hold=%lums code=%d",
+            PinLog("inject pid=%lu hold=%lums code=%d validated=1",
                    (unsigned long)pid, (unsigned long)holdMs, n);
         } else {
             PinLog("inject thread fail pid=%lu err=%lu",
@@ -3581,17 +3885,22 @@ static DWORD WINAPI InjectThread(LPVOID param) {
     return 0;
 }
 
+// ============================================================================
+// [11] 主流程：PIN、写线程与进程监视（核心）
+// ============================================================================
 // 辅助写线程：启动 10 秒内满速写默认值字节（多线程提高抢中概率）。
 // ABOVE_NORMAL：略高于游戏，但不抢系统线程。
 static DWORD WINAPI UncensorWriter(LPVOID param) {
     PinArg *a = (PinArg*)param;
-    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | SYNCHRONIZE, FALSE, a->pid);
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE |
+                           PROCESS_VM_OPERATION | SYNCHRONIZE, FALSE, a->pid);
     if (h) {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         unsigned char zero = 0;
         LONG fails = 0;
         LONG iters = 0;
         while (g_thrRunning && GetTickCount64() < a->endTick) {
+            if ((iters & 0x3F) == 0 && PinGetAntiSettled(a->pid)) break;
             if (WriteFast(h, a->base + a->rva, &zero, 1)) {
                 fails = 0;
                 ULONGLONG now = GetTickCount64();
@@ -3694,7 +4003,8 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
         PinMarkAccessFail(pid, "base", GetLastError());
         return 0;
     }
-    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | SYNCHRONIZE, FALSE, pid);
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE |
+                           PROCESS_VM_OPERATION | SYNCHRONIZE, FALSE, pid);
     if (!h) {
         PinMarkAccessFail(pid, "open", GetLastError());
         return 0;
@@ -3763,10 +4073,20 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
         ShowIniSaveWarn();
     }
     DWORD rva = off->uncensor_rva;
-    // 区域判断：读客户端 WTF 的 portal，非 CN 区域（美服等）天然不和谐，直接跳过
+    // 区域判断：读客户端 WTF 的 portal。只有明确 CN 才处理；非 CN 跳过；
+    // 读不到/路径未知时 fail-closed，不写内存（之后窗口内还可重试读取）。
     {
         wchar_t portal[32] = L"";
-        if (havePath && ReadWtfPortal(path, portal, 32) && _wcsicmp(portal, L"CN") != 0) {
+        BOOL portalOk = havePath && ReadWtfPortal(path, portal, 32);
+        if (!portalOk) {
+            PinLog("skip region unknown pid=%lu havePath=%d", (unsigned long)pid, (int)havePath);
+            LogMsg(L"PID %lu: 无法读取客户端区域（WTF portal），已跳过反和谐", (unsigned long)pid);
+            VerifyUpdate(pid, (int)kind, 3, 8, 4, 4);
+            VerifyMarkLocale(pid, kind, path, havePath, FALSE);
+            CloseHandle(h);
+            return 0;
+        }
+        if (_wcsicmp(portal, L"CN") != 0) {
             PinLogW(L"skip portal=%ls pid=%lu", portal, (unsigned long)pid);
             LogMsg(L"PID %lu: 客户端区域为 %ls（非国服），反和谐无需处理", (unsigned long)pid, portal);
             VerifyUpdate(pid, (int)kind, 2, 3, 4, 4);
@@ -3909,11 +4229,18 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
     // PE 头读不到（-1）时放行，避免启动早期误判触发重扫。
     int uW = RvaWritable(h, base, off->uncensor_rva, 1);
     int sW = off->svc_rva ? RvaWritable(h, base, off->svc_rva, (DWORD)sizeof(ULONGLONG)) : 1;
+    // 目标偏移本身还必须是 overrideArchive 的布尔默认值字节：旧值只可能是 0/1。
+    // 若 ini 过期/指到了别处，先不要写；走下面的重扫，重扫后仍不对就放弃本进程。
+    unsigned char oldDefaultByte = 0xFF;
+    BOOL oldDefaultOk = ReadProcessMemory(h, base + off->uncensor_rva,
+                                         &oldDefaultByte, 1, NULL) &&
+                        (oldDefaultByte == 0 || oldDefaultByte == 1);
     if (uW < 0 || sW < 0)
         PinLog("guard unknown pid=%lu u=%d svc=%d", (unsigned long)pid, uW, sW);
-    if (uW == 0 || sW == 0) {
-        PinLog("guard fail pid=%lu u=0x%lX svc=0x%lX", (unsigned long)pid,
-               (unsigned long)off->uncensor_rva, (unsigned long)off->svc_rva);
+    if (uW == 0 || sW == 0 || !oldDefaultOk) {
+        PinLog("guard fail pid=%lu u=0x%lX svc=0x%lX default=0x%02X ok=%d",
+               (unsigned long)pid, (unsigned long)off->uncensor_rva,
+               (unsigned long)off->svc_rva, (unsigned)oldDefaultByte, (int)oldDefaultOk);
         BOOL saved = FALSE;
         BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off, &saved);
         if (!scanOk) {
@@ -3936,6 +4263,18 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
         PinLog("guard rescan unsaved pid=%lu", (unsigned long)pid);
         LogMsg(L"偏移校验失败，已抓取新偏移但无法写入配置；本次直接使用新偏移");
         ShowIniSaveWarn();
+    }
+    // 若上面刚重扫过（或第一次写前被绕过），重扫结果也必须是 0/1 才写。
+    oldDefaultByte = 0xFF;
+    if (!ReadProcessMemory(h, base + rva, &oldDefaultByte, 1, NULL) ||
+        (oldDefaultByte != 0 && oldDefaultByte != 1)) {
+        PinLog("default guard fail pid=%lu rva=0x%lX value=0x%02X", (unsigned long)pid,
+               (unsigned long)rva, (unsigned)oldDefaultByte);
+        LogMsg(L"PID %lu: 反和谐默认值偏移校验失败，已跳过本进程", (unsigned long)pid);
+        VerifyUpdate(pid, (int)kind, 3, 4, 4, 4);
+        VerifyMarkLocale(pid, kind, path, havePath, FALSE);
+        CloseHandle(h);
+        return 0;
     }
     VerifyUpdate(pid, (int)kind, 1, 0, 0, 0);
     // 载入界面只在正式服 + textLocale=zhCN 时适用；其余客户端标记为不适用。
@@ -4033,10 +4372,12 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
     // 数值三元组，避免把不同布局里的指针写坏（5.5.4 实测崩溃）。
     BOOL fullViews = (kind == CK_RETAIL || kind == CK_FOREVER);
     // 主线程：前 10 秒满速盲写默认值字节（ntdll 直写，另一个写线程同时
-    // 参与）；后 10 秒降到 50ms 低频补写，覆盖登录阶段可能的重新注册。
+    // 参与）；后 10 秒降到 50ms 低频补写。若 antiSettled 已置位则提前退出，
+    // 不再兜底窗口剩余时间（依赖“settled 后不会再回写”的实测假设）。
     // 不压 region，游戏正常上报 CN。观察式实测抢不进 1~2µs 的存-读窗口，
     // 只能写覆盖。
     while (g_thrRunning && GetTickCount64() < pinEnd) {
+        if ((writes & 0x3F) == 0 && PinGetAntiSettled(pid)) break;
         if (WriteFast(h, base + rva, &zero, 1)) {
             fails = 0;
             writes++;
@@ -4067,7 +4408,9 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
             break;  // 目标已退出或不可访问，线程不再空转
         }
     }
-    SvcNormalize(h, base, off->svc_rva, off->svc_value_off, &zeroStr, fullViews);
+    if (PinGetAntiSettled(pid))
+        PinLog("anti early stop pid=%lu writes=%ld", (unsigned long)pid, (long)writes);
+    int antiDetail = SvcNormalize(h, base, off->svc_rva, off->svc_value_off, &zeroStr, fullViews);
     // 写后回读：默认值字节 + 服务对象三元组，区分“没写进去/被改回来/读不到”。
     DWORD voff = off->svc_value_off ? off->svc_value_off : DEFAULT_SVC_VALUE_OFF;
     int vDefault = 3, vCvar = 3;
@@ -4081,8 +4424,13 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
         if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff, cur, sizeof(cur), &got) && got == sizeof(cur))
             vCvar = (cur[0] == 0 && cur[1] == 0 && cur[2] == 0) ? 1 : 2;
     }
-    PinLog("verify pid=%lu default=%d cvar=%d val=%u/%u/%u",
-           (unsigned long)pid, vDefault, vCvar, cur[0], cur[1], cur[2]);
+    int antiCode = 0;
+    if (vDefault == 2) antiCode = ANTI_DETAIL_DEFAULT;
+    else if (vCvar == 2) antiCode = antiDetail ? antiDetail : ANTI_DETAIL_CVAR;
+    else if (vCvar == 3) antiCode = antiDetail ? antiDetail : ANTI_DETAIL_READ;
+    else if (vDefault == 3) antiCode = ANTI_DETAIL_READ;
+    PinLog("verify pid=%lu default=%d cvar=%d val=%u/%u/%u detail=%d",
+           (unsigned long)pid, vDefault, vCvar, cur[0], cur[1], cur[2], antiCode);
     // 只有“该进程对象出生时已非 0”且最终回读没通过（默认值字节/服务对象视图），
     // 才提示注入；只置推荐标志，不自动改设置，选择权留给用户。
     if (!g_injectAllowed && !g_injectManualOff && (vDefault != 1 || vCvar != 1) &&
@@ -4091,7 +4439,7 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
         LogMsg(L"默认值未抢到启动窗口，建议到设置开启「注入模式」（下次启动游戏生效）");
         PostToast(TOAST_INJECT_HINT);
     }
-    VerifyUpdate(pid, (int)kind, 1, 0, vDefault, vCvar);
+    VerifyUpdate(pid, (int)kind, 1, antiCode, vDefault, vCvar);
     if (writes > 0) {
         if (vDefault == 1 && vCvar == 1)
             LogMsg(L"反和谐: overrideArchive 已验证 (PID %lu, %ld 次, rva 0x%lX)", (unsigned long)pid, writes, (unsigned long)rva);
@@ -4138,14 +4486,13 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
             LogMsg(L"暴力: 运行时档位回读未通过 (PID %lu)", (unsigned long)pid);
             VerifySetViolence(pid, vRead ? 2 : 3);
         }
+        // 暴力档位单独设置：固定地址的一个 DWORD，不套 2 分钟进程上限。
         // 进世界时客户端会重新加载账户 CVar，把档位钳回 1（实测约启动后
-        // 2 分钟）。每 5 秒看一眼，复查 2 分钟；进世界后档位就稳定了。
+        // 10–40 秒）。每 5 秒看一眼等那次钳回；补写成功并回读为 2 后
+        // 直接停止监视，不再固定等 30 秒。
         LONG vMiss = 0;
-        // 初始值 2 不算“固定”：继续每 5 秒看到进世界那次钳回；
-        // 补写成功后等 30 秒再确认，仍为 2 就停止暴力操作。
-        BOOL vFixed = FALSE;
         while (g_thrRunning) {
-            DWORD w = WaitForSingleObject(h, vFixed ? 30000 : 5000);
+            DWORD w = WaitForSingleObject(h, 5000);
             if (w == WAIT_OBJECT_0) break;
             if (w == WAIT_FAILED && ++vMiss > 5) break;
             if (!g_thrRunning) break;
@@ -4155,10 +4502,7 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
                 continue;
             }
             vMiss = 0;
-            if (vNow == 2) {
-                if (vFixed) break;  // 补写后 30 秒不变：不再操作
-                continue;           // 还没出现过钳回：继续等
-            }
+            if (vNow == 2) continue;           // 还没出现过钳回：继续等
             DWORD vOld = vNow;
             if (!WriteFast(h, base + vRva, &vVal, sizeof(vVal))) {
                 VerifySetViolence(pid, 3);
@@ -4169,7 +4513,7 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
             VerifySetViolence(pid, vOk ? (vNow == 2 ? 1 : 2) : 3);
             PinLog("violence relock pid=%lu old=%lu now=%lu writes=%ld",
                    (unsigned long)pid, (unsigned long)vOld, (unsigned long)vNow, (long)vWrites);
-            if (vOk && vNow == 2) vFixed = TRUE;  // 30 秒后再确认
+            if (vOk && vNow == 2) break;      // 补写回读成功即收手，不设 30 秒等待
         }
         PinLog("violence pid=%lu final writes=%ld", (unsigned long)pid, (long)vWrites);
     } else {
@@ -4224,6 +4568,12 @@ static BOOL PinOnce(DWORD pid) {
         if (g_pinPids[i].pid == pid && g_pinPids[i].start == st) { idx = i; break; }
     }
     if (idx >= 0) {
+        // 反和谐已确认成功：本窗口内不再重起 pin 线程（尤其是没有暴力监视、
+        // 写线程提前退出后窗口尚未结束的客户端）。
+        if (g_pinPids[idx].antiSettled) {
+            LeaveCriticalSection(&g_pinCS);
+            return FALSE;
+        }
         // 线程在跑、或失败退出后还没到重试间隔：不重起。
         if (g_pinPids[idx].active || now - g_pinPids[idx].lastTry < PIN_RETRY_MS) {
             LeaveCriticalSection(&g_pinCS);
@@ -4258,6 +4608,7 @@ static BOOL PinOnce(DWORD pid) {
         g_pinPids[idx].antiCode = 0;
         g_pinPids[idx].probeDone = FALSE;
         g_pinPids[idx].svcBirthBad = FALSE;
+        g_pinPids[idx].antiSettled = FALSE;
     }
     g_pinPids[idx].active = TRUE;
     g_pinPids[idx].lastTry = now;
@@ -4273,7 +4624,8 @@ static BOOL PinOnce(DWORD pid) {
     return FALSE;
 }
 
-static DWORD WINAPI UncensorWatchThread(LPVOID) {
+static DWORD WINAPI UncensorWatchThread(LPVOID unused) {
+    (void)unused;
     // HIGHEST 足够；监视线程不能和写线程一起用 TIME_CRITICAL，否则系统线程被饿死
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     while (g_thrRunning) {
@@ -4469,6 +4821,10 @@ static void PatchAll(void) {
     }
     LeaveCriticalSection(&g_patchCS);
 }
+
+// ============================================================================
+// [12] 托盘、状态显示与窗口（GUI）
+// ============================================================================
 static BOOL g_inTray = FALSE;
 static void TrayShow(void) { if (Shell_NotifyIconW(NIM_ADD, &g_nid)) g_inTray = TRUE; }
 static void TrayHide(void) { if (Shell_NotifyIconW(NIM_DELETE, &g_nid)) g_inTray = FALSE; }
@@ -4482,7 +4838,8 @@ static void TrayUpdateTip(const wchar_t *status) {
     if (g_inTray) Shell_NotifyIconW(NIM_MODIFY, &g_nid);
 }
 
-static LRESULT WINAPI OnCtlColor(HWND hwnd, HDC hdc, HWND child, int) {
+static LRESULT WINAPI OnCtlColor(HWND hwnd, HDC hdc, HWND child, int unused) {
+    (void)unused;
     int id = GetDlgCtrlID(child);
     SetBkMode(hdc, TRANSPARENT);
     if (id == IDC_STATUS_LBL || id == IDC_TOP_LBL) {
@@ -4529,7 +4886,8 @@ static void SetTextIfChanged(HWND h, const wchar_t *s) {
 }
 // 不做运行期校验：补丁只在进程启动后的 20 秒窗口内有效，
 // 窗口外的进程完全放手，只保留新进程监视。
-static DWORD WINAPI PollThread(LPVOID) {
+static DWORD WINAPI PollThread(LPVOID unused) {
+    (void)unused;
     while (g_thrRunning) {
         PatchAll();
         Sleep(500);
@@ -4543,6 +4901,14 @@ static const wchar_t *VerifySkipText(int code) {
     if (code == 5) return L"窗口已过";
     if (code == 6) return L"抓取失败";
     if (code == 7) return L"无法访问（需管理员）";
+    if (code == 8) return L"区域未知";
+    if (code == 9) return L"对象未出现";
+    if (code == 10) return L"对象名不符";
+    if (code == 11) return L" bool 对不符";
+    if (code == 12) return L"三元组不符";
+    if (code == 13) return L"对象读取失败";
+    if (code == 14) return L"默认字节未归零";
+    if (code == 15) return L" CVar 值未归零";
     return L"未配置";
 }
 // 单开时显示那一行；多开时按启动时间轮播，每个客户端显示 5 秒并带 pid。
@@ -4659,17 +5025,17 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor, B
             for (int k = 0; k < ntgt; k++) if (tPid[k] == r->pid) { tv = tVal[k]; break; }
             if (tv >= 0) swprintf(loc, 40, L"界面√ %d.0", tv + 1);
             else wcscpy(loc, L"界面√");
-        } else if (r->vLocale == 2) { bad++; wcscpy(loc, L"界面值不对"); }
-        else if (r->vLocale == 3) { unread++; wcscpy(loc, L"界面未读回"); }
-        else if (r->vLocale == 5) { bad++; wcscpy(loc, L"界面写入失败"); }
-        else { pending++; wcscpy(loc, L"界面检测中…"); }
+        } else if (r->vLocale == 2) { bad++; wcscpy(loc, L"界面×"); }
+        else if (r->vLocale == 3) { unread++; wcscpy(loc, L"界面×"); }
+        else if (r->vLocale == 5) { bad++; wcscpy(loc, L"界面×"); }
+        else { pending++; wcscpy(loc, L"界面…"); }
     }
 
     wchar_t anti[64] = L"";
     if (r->antiState == 0) {
         applicable += 2;
         pending += 2;
-        wcscpy(anti, L"反和谐检测中…");
+        wcscpy(anti, L"反和谐…");
     } else if (r->antiState == 2) {
         wcscpy(anti, L"非国服");
     } else if (r->antiState == 3) {
@@ -4689,25 +5055,21 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor, B
         int a = v[0], b = v[1];
         if (a && b) {
             if (a == 1 && b == 1) wcscpy(anti, L"反和谐√");
-            else {
-                int aok = (a == 1) + (b == 1);
-                if (aok == 0) wcscpy(anti, (a == 2 || b == 2) ? L"反和谐值不对" : L"反和谐未读回");
-                else swprintf(anti, 64, L"反和谐部分（%d/2）", aok);
-            }
+            else wcscpy(anti, L"反和谐×");
         } else if (a == 2 || b == 2) {
-            wcscpy(anti, L"反和谐值不对");
+            wcscpy(anti, L"反和谐×");
         } else if (a == 3 || b == 3) {
-            wcscpy(anti, L"反和谐未读回");
+            wcscpy(anti, L"反和谐×");
         }
-        if (!anti[0]) wcscpy(anti, L"反和谐检测中…");
+        if (!anti[0]) wcscpy(anti, L"反和谐…");
     }
 
     wchar_t violence[40] = L"";
     if (r->antiState == 1) {
         if (r->vViolence == 1) { applicable++; ok++; wcscpy(violence, L"暴力√"); }
-        else if (r->vViolence == 2) { applicable++; bad++; wcscpy(violence, L"暴力值不对"); }
-        else if (r->vViolence == 3) { applicable++; unread++; wcscpy(violence, L"暴力未读回"); }
-        else if (r->vViolence == 0) { applicable++; pending++; wcscpy(violence, L"暴力检测中…"); }
+        else if (r->vViolence == 2) { applicable++; bad++; wcscpy(violence, L"暴力×"); }
+        else if (r->vViolence == 3) { applicable++; unread++; wcscpy(violence, L"暴力×"); }
+        else if (r->vViolence == 0) { applicable++; pending++; wcscpy(violence, L"暴力…"); }
     }
 
     wchar_t line[256];
@@ -4804,7 +5166,7 @@ static void HandleKey(const wchar_t *k) {
     }
 }
 
-static HWND g_logEdit;
+static HWND g_logEdit, g_logCopy;
 static wchar_t *BuildLogText(void) {
     wchar_t *all = malloc(ARRAYSIZE(g_logBuf) * (ARRAYSIZE(g_logBuf[0]) + 2) * sizeof(*all));
     EnterCriticalSection(&g_logCS);
@@ -4846,6 +5208,20 @@ static void SetDarkTitle(HWND hwnd) {
     }
     FreeLibrary(dwm);
 }
+static void LayoutLogWindow(HWND hwnd) {
+    RECT cr;
+    GetClientRect(hwnd, &cr);
+    int margin = Dpi(8), bh = Dpi(32);
+    int editH = cr.bottom - bh - margin * 2;
+    if (editH < Dpi(40)) editH = cr.bottom;  // 极矮窗口别把 EDIT 挤没
+    if (g_logEdit) MoveWindow(g_logEdit, 0, 0, cr.right, editH, TRUE);
+    if (g_logCopy) {
+        int bw = Dpi(158);
+        int bx = cr.right - bw - margin;
+        if (bx < 0) bx = 0;
+        MoveWindow(g_logCopy, bx, editH + margin, bw, bh, TRUE);
+    }
+}
 static void OpenLogWindow(void) {
     if (g_logOpen) return;
     g_hwndLog = CreateWindowExW(0, L"CNWoWPatcherLog", L"CN-WoW Patcher · Log",
@@ -4862,6 +5238,10 @@ static void OpenLogWindow(void) {
         return;
     }
     SendMessageW(g_logEdit, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
+    g_logCopy = CreateWindowExW(0, L"BUTTON", L"复制诊断信息",
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, g_hwndLog,
+        (HMENU)(INT_PTR)IDC_LOG_COPY, GetModuleHandleW(NULL), NULL);
+    if (g_logCopy) SendMessageW(g_logCopy, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
     {
         HMODULE ux = GetModuleHandleW(L"uxtheme.dll");
         if (ux) {
@@ -4873,6 +5253,7 @@ static void OpenLogWindow(void) {
             if (swt) swt(g_logEdit, L"DarkMode_Explorer", NULL);
         }
     }
+    LayoutLogWindow(g_hwndLog);
 
     RECT r; GetWindowRect(g_hwnd, &r);
     SetWindowPos(g_hwndLog, NULL, r.right + 8, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
@@ -5053,11 +5434,6 @@ static const wchar_t kChaosTipOn[] = L"仅正式服";
 static const wchar_t kChaosTipOff[] = L"已关闭 · 仅正式服";
 static const wchar_t kChaosTipMenu[] = L"右键选版本";
 static const wchar_t kHintTip[] = L"设置/反馈";
-static const wchar_t *kExpansionNames[] = {
-    L"经典旧世", L"燃烧的远征", L"巫妖王之怒", L"大地的裂变",
-    L"熊猫人之谜", L"德拉诺之王", L"军团再临", L"争霸艾泽拉斯",
-    L"暗影国度", L"巨龙时代", L"地心之战", L"至暗之夜"
-};
 static const wchar_t kWotlkWarn[] = L"3.0 界面存在已知问题";
 
 static BOOL ChaosWarn(void) {
@@ -5066,7 +5442,7 @@ static BOOL ChaosWarn(void) {
 
 // 关闭状态下按初始状态显示「混乱模式」，不把上次固定选择的资料片带出来。
 static void ChaosName(wchar_t *out, int cap) {
-    if (ChaosChecked() && g_chaosFixed >= 1 && g_chaosFixed <= 12)
+    if (ChaosChecked() && g_chaosFixed >= 1 && g_chaosFixed <= EXPANSION_COUNT)
         swprintf(out, cap, L"%ls（%d.0）", kExpansionNames[g_chaosFixed - 1], g_chaosFixed);
     else
         wcscpy(out, kChaosText);
@@ -5150,7 +5526,8 @@ static void ShowChaosTip(void) {
     int h = tr.bottom - tr.top;
     int x = (r.left + r.right - w) / 2;
     int y = r.top - h - Dpi(6);
-    MONITORINFO mi = { sizeof(mi) };
+    MONITORINFO mi = { 0 };
+    mi.cbSize = sizeof(mi);
     if (GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
         if (x < mi.rcWork.left) x = mi.rcWork.left;
         if (x + w > mi.rcWork.right) x = mi.rcWork.right - w;
@@ -5213,7 +5590,8 @@ static void ShowHintTip(void) {
     // 提示中心对准图标中心（图标贴控件左缘，宽度为 Dpi(20)）。
     int x = r.left + Dpi(10) - w / 2;
     int y = r.top - h - Dpi(6);
-    MONITORINFO mi = { sizeof(mi) };
+    MONITORINFO mi = { 0 };
+    mi.cbSize = sizeof(mi);
     if (GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
         if (x < mi.rcWork.left) x = mi.rcWork.left;
         if (x + w > mi.rcWork.right) x = mi.rcWork.right - w;
@@ -5237,7 +5615,7 @@ static void UpdateChaosLabel(void) {
 static void ApplyChaosSelection(int id) {
     if (id == IDM_CHAOS_RANDOM) {
         g_chaosFixed = 0;
-    } else if (id > IDM_CHAOS_RANDOM && id <= IDM_CHAOS_RANDOM + 12) {
+    } else if (id > IDM_CHAOS_RANDOM && id <= IDM_CHAOS_RANDOM + EXPANSION_COUNT) {
         g_chaosFixed = id - IDM_CHAOS_RANDOM;
     } else {
         return;
@@ -5253,7 +5631,7 @@ static void ShowChaosMenu(HWND h) {
     UINT flags = MF_STRING | (g_chaosFixed == 0 ? MF_CHECKED : 0);
     AppendMenuW(menu, flags, IDM_CHAOS_RANDOM, L"混乱模式（随机）");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    for (int n = 1; n <= 12; n++) {
+    for (int n = 1; n <= EXPANSION_COUNT; n++) {
         wchar_t label[64];
         swprintf(label, 64, L"%ls（%d.0）", kExpansionNames[n - 1], n);
         UINT f = MF_STRING | (g_chaosFixed == n ? MF_CHECKED : 0);
@@ -5447,7 +5825,8 @@ static void ShowToastId(int id) {
     }
     // 跟随主窗口所在显示器，而不是固定主屏。
     RECT wa = { 0, 0, 1024, 768 };
-    MONITORINFO mi = { sizeof(mi) };
+    MONITORINFO mi = { 0 };
+    mi.cbSize = sizeof(mi);
     if (GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST), &mi))
         wa = mi.rcWork;
     else
@@ -5484,6 +5863,75 @@ static BOOL CopyTextToClipboard(const wchar_t *s) {
     }
     if (!copied) GlobalFree(h);
     return copied;
+}
+
+static void DiagAppend(wchar_t *buf, size_t cap, size_t *len, const wchar_t *fmt, ...) {
+    if (!buf || !len || *len >= cap) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = _vsnwprintf(buf + *len, cap - *len - 1, fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        buf[cap - 1] = 0;
+        *len = cap - 1;
+    } else {
+        *len += (size_t)n;
+        if (*len >= cap) *len = cap - 1;
+        buf[*len] = 0;
+    }
+}
+
+static wchar_t *BuildDiagnosticText(void) {
+    size_t cap = 32768, len = 0;
+    wchar_t *out = (wchar_t*)malloc(cap * sizeof(wchar_t));
+    if (!out) return NULL;
+    out[0] = 0;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    DiagAppend(out, cap, &len, L"CN-WoW Patcher %ls diagnostic\r\n", APP_VER);
+    DiagAppend(out, cap, &len, L"time=%04u-%02u-%02u %02u:%02u:%02u patcher_pid=%lu\r\n",
+               (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay,
+               (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond,
+               (unsigned long)GetCurrentProcessId());
+    DiagAppend(out, cap, &len,
+               L"settings: inject=%d exit_after_game=%d chaos=%d fixed=%d game_running=%d\r\n",
+               (int)g_injectAllowed, (int)g_exitAfterGame, (int)g_chaosOn,
+               (int)g_chaosFixed, (int)g_gameRunning);
+
+    PinRec recs[MAX_PROC];
+    int nrec = 0;
+    EnterCriticalSection(&g_pinCS);
+    nrec = g_pinN;
+    if (nrec > MAX_PROC) nrec = MAX_PROC;
+    if (nrec > 0) memcpy(recs, g_pinPids, sizeof(PinRec) * (size_t)nrec);
+    LeaveCriticalSection(&g_pinCS);
+    DiagAppend(out, cap, &len, L"pins (%d):\r\n", nrec);
+    for (int i = 0; i < nrec; i++) {
+        PinRec *r = &recs[i];
+        DiagAppend(out, cap, &len,
+                   L"  pid=%lu start=%llu kind=%d active=%d vLocale=%d antiState=%d antiCode=%d "
+                   L"vDefault=%d vCvar=%d vViolence=%d svcBirthBad=%d\r\n",
+                   (unsigned long)r->pid, (unsigned long long)r->start, r->kind,
+                   (int)r->active, r->vLocale, r->antiState, r->antiCode,
+                   r->vDefault, r->vCvar, r->vViolence, (int)r->svcBirthBad);
+    }
+    DiagAppend(out, cap, &len, L"offsets:\r\n");
+    for (int i = 0; i < INI_SECTION_COUNT; i++) {
+        const ClientOffsets *o = g_iniSections[i].off;
+        DiagAppend(out, cap, &len,
+                   L"  [%ls] uncensor=0x%lX sig=0x%lX svc=0x%lX region=0x%lX locale_db=0x%lX violence=0x%lX svc_value_off=0x%lX\r\n",
+                   g_iniSections[i].sec, (unsigned long)o->uncensor_rva,
+                   (unsigned long)o->sig_rva, (unsigned long)o->svc_rva,
+                   (unsigned long)o->region_rva, (unsigned long)o->locale_db_rva,
+                   (unsigned long)o->violence_rva, (unsigned long)o->svc_value_off);
+    }
+    DiagAppend(out, cap, &len, L"--- recent log ---\r\n");
+    wchar_t *log = BuildLogText();
+    if (log) {
+        DiagAppend(out, cap, &len, L"%ls", log);
+        free(log);
+    }
+    return out;
 }
 
 static void ToggleInjectMode(void) {
@@ -5662,7 +6110,7 @@ static void DrawChaosSwitch(HDC hdc, const RECT *r, BOOL icon) {
         int is = Dpi(20);
         int ix = tx + tw + Dpi(10);
         int iy = r->top + (r->bottom - r->top - is) / 2;
-        COLORREF ic = (ChaosChecked() && g_chaosFixed >= 1 && g_chaosFixed <= 12) ? COL_GOLD : COL_TEXT;
+        COLORREF ic = (ChaosChecked() && g_chaosFixed >= 1 && g_chaosFixed <= EXPANSION_COUNT) ? COL_GOLD : COL_TEXT;
         DrawChaosIcon(hdc, ix, iy, is, ic);
     }
 }
@@ -6133,13 +6581,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             RecordMode();
             return 0;
         }
-        if (LOWORD(wp) >= IDM_CHAOS_RANDOM && LOWORD(wp) <= IDM_CHAOS_RANDOM + 12) {
+        if (LOWORD(wp) >= IDM_CHAOS_RANDOM && LOWORD(wp) <= IDM_CHAOS_RANDOM + EXPANSION_COUNT) {
             ApplyChaosSelection(LOWORD(wp));
             return 0;
         }
         return 0;
     case WM_KEYDOWN: {
-
         const wchar_t *k = NULL;
         switch (wp) {
             case VK_UP: k = L"up"; break;
@@ -6159,11 +6606,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_ACTIVATE:
-
         if (LOWORD(wp) != WA_INACTIVE) SetFocus(hwnd);
         return 0;
     case WM_LBUTTONDOWN:
-
         SetFocus(hwnd);
         break;
     case WM_GETMINMAXINFO: {
@@ -6197,7 +6642,6 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ShowToastId((int)wp);
         return 0;
     case WM_CLOSE:
-
         ShowWindow(hwnd, SW_HIDE);
         TrayShow();
         return 0;
@@ -6229,23 +6673,36 @@ static LRESULT CALLBACK LogWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_LOG:
         RefreshLog();
         return 0;
-    case WM_SIZE:
-        if (g_logEdit) {
-            RECT cr; GetClientRect(hwnd, &cr);
-            MoveWindow(g_logEdit, 0, 0, cr.right, cr.bottom, TRUE);
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDC_LOG_COPY && HIWORD(wp) == BN_CLICKED) {
+            wchar_t *diag = BuildDiagnosticText();
+            BOOL copied = diag && CopyTextToClipboard(diag);
+            free(diag);
+            LogMsg(copied ? L"诊断信息已复制到剪贴板"
+                          : L"诊断信息复制失败（剪贴板不可用）");
+            return 0;
         }
+        break;
+    case WM_SIZE:
+        LayoutLogWindow(hwnd);
         return 0;
     case WM_DESTROY:
         EnterCriticalSection(&g_logCS);
         g_logOpen = g_logPending = FALSE;
-        g_hwndLog = g_logEdit = NULL;
+        g_hwndLog = g_logEdit = g_logCopy = NULL;
         LeaveCriticalSection(&g_logCS);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
+// ============================================================================
+// [13] 程序入口
+// ============================================================================
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPWSTR lpCmdLine, int nCmdShow) {
+    (void)hPrevInst;
+    (void)lpCmdLine;
+    (void)nCmdShow;
     GetSystemTimeAsFileTime(&g_appStartFt);
     // 单实例：第二次启动只把已有窗口叫出来，避免多个实例同时写游戏内存。
     HANDLE instMutex = CreateMutexW(NULL, TRUE, L"Local\\CNWoWPatcher_SingleInstance");
@@ -6279,7 +6736,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     // 进程仍是 per-monitor DPI aware，文字不会被系统位图拉伸。
     g_dpi = 96;
     EnableDarkMode();
-    srand((unsigned)time(NULL) ^ GetCurrentProcessId());
+    InterlockedExchange(&g_expansionRng, (LONG)((GetTickCount64() ^ GetCurrentProcessId()) & 0xFFFFFFFF));
     LoadOffsets();
     LoadExpanPairs();
 

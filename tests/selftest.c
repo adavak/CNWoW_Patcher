@@ -26,6 +26,119 @@ static void check(int cond, const char *name) {
 
 int main(void) {
     InitializeCriticalSection(&g_logCS);
+    InitializeCriticalSection(&g_patchCS);
+    InitializeCriticalSection(&g_pinCS);
+    {
+        ZeroMemory(g_pinPids, sizeof(g_pinPids));
+        g_pinN = 0;
+        g_pinPids[0].pid = 0x5E7E1001u;
+        g_pinPids[0].antiSettled = FALSE;
+        g_pinN = 1;
+        check(!PinGetAntiSettled(g_pinPids[0].pid), "antiSettled defaults false");
+        check(!PinGetAntiSettled(0x5E7E1002u), "antiSettled unknown pid false");
+        PinSetAntiSettled(g_pinPids[0].pid);
+        check(PinGetAntiSettled(g_pinPids[0].pid), "antiSettled set/get");
+        ZeroMemory(g_pinPids, sizeof(g_pinPids));
+        g_pinN = 0;
+    }
+    {
+        // 注入 stub：合法形态才清零各视图和字符串槽；错误形态绝不碰对象。
+        unsigned char *page = (unsigned char *)VirtualAlloc(
+            NULL, 0x4000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        check(page != NULL, "inject stub test alloc");
+        if (page) {
+            memset(page, 0, 0x4000);
+            unsigned char *obj = page + 0x2000;
+            void *slot = obj;
+            unsigned char defVal = 1;
+            unsigned char *stop = page + 0x1000;
+            unsigned char *zeroStr = page + 0x1100;
+            stop[0] = 1;
+            zeroStr[0] = '0'; zeroStr[1] = 0;
+            memcpy(obj + 0x88, "overrideArchive", 16);
+            *(unsigned int *)(obj + 0x10) = 0x3F800000;
+            *(unsigned int *)(obj + 0x14) = 1;
+            *(unsigned int *)(obj + 0x18) = 1;
+            *(unsigned int *)(obj + 0x120) = 0x3F800000;
+            *(unsigned int *)(obj + 0x124) = 1;
+            *(unsigned int *)(obj + 0x128) = 1;
+            int n = BuildInjectStub(page, 0x1000, (ULONGLONG)(ULONG_PTR)&slot,
+                                    (ULONGLONG)(ULONG_PTR)&defVal,
+                                    (ULONGLONG)(ULONG_PTR)stop,
+                                    (ULONGLONG)(ULONG_PTR)zeroStr, 0x120, TRUE);
+            check(n > 0, "inject stub builds");
+            if (n > 0) {
+                ((void (*)(void))(void *)page)();
+                check(defVal == 0 &&
+                      *(unsigned int *)(obj + 0x10) == 0 &&
+                      *(unsigned int *)(obj + 0x14) == 0 &&
+                      *(unsigned int *)(obj + 0x18) == 0 &&
+                      *(unsigned int *)(obj + 0x120) == 0 &&
+                      *(unsigned int *)(obj + 0x124) == 0 &&
+                      *(unsigned int *)(obj + 0x128) == 0,
+                      "inject stub zeroes validated numeric views");
+                check(*(ULONGLONG *)(obj + 0x08) == (ULONGLONG)(ULONG_PTR)zeroStr &&
+                      *(ULONGLONG *)(obj + 0x50) == (ULONGLONG)(ULONG_PTR)zeroStr &&
+                      *(ULONGLONG *)(obj + 0x118) == (ULONGLONG)(ULONG_PTR)zeroStr &&
+                      *(ULONGLONG *)(obj + 0x160) == (ULONGLONG)(ULONG_PTR)zeroStr,
+                      "inject stub zeroes validated string views");
+
+                // fullViews 以 bool 对为主判据；三元组不合法时仍清主视图，只跳过三元组。
+                memset(obj, 0, 0x400);
+                memcpy(obj + 0x88, "overrideArchive", 16);
+                *(unsigned int *)(obj + 0x10) = 0x3F800000;
+                *(unsigned int *)(obj + 0x14) = 1;
+                *(unsigned int *)(obj + 0x18) = 1;
+                *(unsigned int *)(obj + 0x120) = 0x12345678;
+                *(unsigned int *)(obj + 0x124) = 5;
+                *(unsigned int *)(obj + 0x128) = 6;
+                defVal = 1;
+                ((void (*)(void))(void *)page)();
+                check(defVal == 0 &&
+                      *(unsigned int *)(obj + 0x10) == 0 &&
+                      *(unsigned int *)(obj + 0x14) == 0 &&
+                      *(unsigned int *)(obj + 0x18) == 0 &&
+                      *(unsigned int *)(obj + 0x120) == 0x12345678 &&
+                      *(unsigned int *)(obj + 0x124) == 5 &&
+                      *(unsigned int *)(obj + 0x128) == 6 &&
+                      *(ULONGLONG *)(obj + 0x08) == (ULONGLONG)(ULONG_PTR)zeroStr,
+                      "inject stub mismatched triple keeps main views");
+
+                memset(obj, 0, 0x400);
+                memcpy(obj + 0x88, "overrideArchive", 16);
+                *(unsigned int *)(obj + 0x10) = 2;
+                *(unsigned int *)(obj + 0x150) = 0x12345678;
+                defVal = 1;
+                ((void (*)(void))(void *)page)();
+                check(defVal == 0 &&
+                      *(unsigned int *)(obj + 0x10) == 2 &&
+                      *(unsigned int *)(obj + 0x150) == 0x12345678,
+                      "inject stub rejects invalid object shape");
+            }
+            VirtualFree(page, 0, MEM_RELEASE);
+        }
+    }
+    {
+        g_chaosOn = FALSE;
+        g_chaosFixed = 0;
+        check(TargetForProcess(0) == CURRENT_EXPANSION, "expansion default is current expansion");
+        g_chaosOn = TRUE;
+        g_chaosFixed = 1;
+        check(TargetForProcess(0) == 0, "expansion fixed lower bound");
+        g_chaosFixed = EXPANSION_COUNT;
+        check(TargetForProcess(0) == EXPANSION_COUNT - 1, "expansion fixed upper bound");
+        g_chaosFixed = 0;
+        int rr = TargetForProcess(0);
+        check(rr >= 0 && rr < EXPANSION_COUNT, "expansion random in range");
+        g_chaosOn = FALSE;
+        g_chaosFixed = 0;
+    }
+    {
+        wchar_t *diag = BuildDiagnosticText();
+        check(diag && wcsstr(diag, L"CN-WoW Patcher") && wcsstr(diag, L"offsets:"),
+              "diagnostic text includes header and offsets");
+        free(diag);
+    }
     {
         wchar_t longLine[512];
         wmemset(longLine, L'x', 511);
@@ -75,7 +188,9 @@ int main(void) {
         g_resIniSize = 0;
     }
     {
-        ClientOffsets so = { .uncensor_rva = 0x123456, .svc_rva = 0x123460, .region_rva = 0x123470, .sig_rva = 0x123480, .svc_value_off = 0x120 };
+        ClientOffsets so = { .uncensor_rva = 0x123456, .svc_rva = 0x123460,
+                             .region_rva = 0x123470, .sig_rva = 0x123480,
+                             .svc_value_off = 0x120 };
         const ClientMeta *meta = MetaForKind(CK_RETAIL);
         wchar_t tmpIni[512] = L"";
         DWORD tn = GetTempPathW(512, tmpIni);
@@ -492,6 +607,13 @@ int main(void) {
           "expan_pairs loaded from ini");
     check(wcscmp(VerifySkipText(2), L"已抓取，重启游戏") == 0, "skip text: saved");
     check(wcscmp(VerifySkipText(6), L"抓取失败") == 0, "skip text: scan failed");
+    check(wcscmp(VerifySkipText(8), L"区域未知") == 0, "skip text: unknown region");
+    check(wcscmp(VerifySkipText(10), L"对象名不符") == 0, "skip text: object name mismatch");
+    check(wcscmp(VerifySkipText(11), L" bool 对不符") == 0, "skip text: bool pair mismatch");
+    check(wcscmp(VerifySkipText(12), L"三元组不符") == 0, "skip text: triple mismatch");
+    check(wcscmp(VerifySkipText(13), L"对象读取失败") == 0, "skip text: object read failed");
+    check(wcscmp(VerifySkipText(14), L"默认字节未归零") == 0, "skip text: default not zero");
+    check(wcscmp(VerifySkipText(15), L" CVar 值未归零") == 0, "skip text: cvar not zero");
 
     unsigned char table[64];
     for (int i = 0; i < 8; i++) memcpy(table + i * 8, EMPTY8, 8);
