@@ -25,6 +25,21 @@ static void check(int cond, const char *name) {
 }
 
 int main(void) {
+    {
+        InitializeCriticalSection(&g_pinCS);
+        ZeroMemory(g_pinPids, sizeof(g_pinPids));
+        g_pinN = 0;
+        g_pinPids[0].pid = 0x5E7E1001u;
+        g_pinPids[0].antiSettled = FALSE;
+        g_pinN = 1;
+        check(!PinGetAntiSettled(g_pinPids[0].pid), "antiSettled defaults false");
+        check(!PinGetAntiSettled(0x5E7E1002u), "antiSettled unknown pid false");
+        PinSetAntiSettled(g_pinPids[0].pid);
+        check(PinGetAntiSettled(g_pinPids[0].pid), "antiSettled set/get");
+        ZeroMemory(g_pinPids, sizeof(g_pinPids));
+        g_pinN = 0;
+        DeleteCriticalSection(&g_pinCS);
+    }
     unsigned char hay[] = { 1, 2, 3, 4, 5 };
     unsigned char needle[] = { 3, 4 };
     check(ContainsBytes(hay, 5, needle, 2) == 1, "ContainsBytes hit");
