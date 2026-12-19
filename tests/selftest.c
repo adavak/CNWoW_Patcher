@@ -58,12 +58,17 @@ int main(void) {
         check(!LiveRecMatches(&r, pids, 1), "live rec rejects reused pid");
     }
     {
-        ULONGLONG u = 100, e = 200, c = 50;
-        check(!IniUseUserFile(u, e, c), "ini: older than exe is ignored");
-        check(IniUseUserFile(u + 200, e, c), "ini: newer than exe and cache wins");
-        check(!IniUseUserFile(u + 200, e, u + 300), "ini: older than cache is ignored");
-        check(IniUseUserFile(u + 200, 0, 0), "ini: unknown exe time still usable");
-        check(!IniUseUserFile(0, e, 0), "ini: missing user file is ignored");
+        ZeroMemory(g_pinPids, sizeof(g_pinPids));
+        g_pinN = 0;
+        g_pinPids[0].pid = 0x5E7E1003u;
+        g_pinN = 1;
+        check(!g_pinPids[0].needRestart, "needRestart defaults false");
+        PinMarkRestart(0x5E7E1004u);
+        check(!g_pinPids[0].needRestart, "needRestart ignores unknown pid");
+        PinMarkRestart(g_pinPids[0].pid);
+        check(g_pinPids[0].needRestart, "needRestart set/get");
+        ZeroMemory(g_pinPids, sizeof(g_pinPids));
+        g_pinN = 0;
     }
     {
         static const char fakeIni[] = "[retail]\r\nuncensor_rva = 0x123456\r\n";
@@ -97,15 +102,42 @@ int main(void) {
         check(ReadRecordedBuild(CK_FOREVER, actual, 64, hash, 80) && !wcscmp(actual, expected),
               "read newly saved version without restart");
         check(!g_iniActivePath[0] && !g_savedIniPath[CK_RETAIL], "other sections retain startup source");
-        wcscpy(g_iniUserPath, tmpIni);
         g_iniCachePath[0] = 0;
-        check(SaveOffsets(CK_FOREVER, &so, exe) &&
-              ReadRecordedBuild(CK_FOREVER, actual, 64, hash, 80) && !wcscmp(actual, expected),
-              "read user file when cache unavailable");
+        check(!SaveOffsets(CK_FOREVER, &so, exe), "save fails when cache path unavailable");
         g_savedIniPath[CK_FOREVER] = NULL;
-        g_iniUserPath[0] = 0;
         g_iniResolved = FALSE;
         DeleteFileW(tmpIni);
+    }
+    {
+        // The AppData config folder must be creatable and writable: run a probe
+        // file through the same SaveOffsetsTo path without touching the real ini.
+        wchar_t dir[MAX_PATH] = L"";
+        check(AppDataDir(dir, MAX_PATH), "appdata dir resolves");
+        wchar_t probe[1200] = L"";
+        if (dir[0]) _snwprintf(probe, 1200, L"%ls\\selftest_probe.ini", dir);
+        DeleteFileW(probe);
+        ClientOffsets po = { 0x123456, 0x123460, 0x123470, 0x123480, 0x120 };
+        const ClientMeta *m = MetaForKind(CK_RETAIL);
+        check(m && probe[0] && SaveOffsetsTo(probe, L"retail", m, &po, NULL),
+              "appdata ini writable");
+        DWORD pv = 0;
+        check(IniTryFile(probe, L"retail", L"uncensor_rva", FALSE, &pv) && pv == 0x123456,
+              "appdata ini reads back");
+        check(DeleteFileW(probe), "appdata probe cleaned up");
+        // Startup writability probe: passes for a new or existing ini, fails on
+        // a missing directory.
+        wcscpy(g_iniCachePath, probe);
+        check(IniWriteProbe(), "write probe passes for new file");
+        FILE *pf = _wfopen(probe, L"wb");
+        if (pf) { fputs("[retail]\r\n", pf); fclose(pf); }
+        check(IniWriteProbe(), "write probe passes for existing ini");
+        DeleteFileW(probe);
+        wchar_t bad[1200] = L"";
+        DWORD tn2 = GetTempPathW(1200, bad);
+        if (tn2 && tn2 < 1100) wcscat(bad, L"wowharmonizer_no_such_dir_xyz\\x.ini");
+        wcscpy(g_iniCachePath, bad);
+        check(!IniWriteProbe(), "write probe fails on missing dir");
+        g_iniCachePath[0] = 0;
     }
 
     wchar_t dir[MAX_PATH], sub[MAX_PATH], exe[MAX_PATH], ver[64];

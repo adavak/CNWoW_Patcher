@@ -45,7 +45,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.39.0"
+#define APP_VER  L"v1.40.0"
 
 #define IDC_START_BTN  1003
 #define IDC_STATUS_DOT 1004
@@ -61,7 +61,7 @@
 #define IDM_FEEDBACK_GITHUB 2100
 #define IDM_FEEDBACK_LOG    2102
 enum { TOAST_INI_WARN, TOAST_OFFSETS_CAPTURED, TOAST_CLIENT_UPDATED,
-       TOAST_ADMIN_REQUIRED };
+       TOAST_ADMIN_REQUIRED, TOAST_INI_UNWRITABLE };
 #define TIMER_TOAST_SLIDE 1
 #define TIMER_TOAST_HIDE  2
 #define TOAST_W 580
@@ -119,6 +119,7 @@ typedef struct {
                     // failure detail when state=1: 9 object not found, 10 name mismatch, 11 bool pair mismatch,
                     // 12 triple mismatch, 13 object read failed, 14 default byte mismatch, 15 cvar value mismatch
     BOOL probeDone; // out-of-window read-only state probe already ran
+    BOOL needRestart; // offsets saved / client updated: restart the game; do not retry this process
 } PinRec;
 static PinRec g_pinPids[MAX_PROC];
 static int g_pinN = 0;
@@ -366,14 +367,26 @@ static void VerifyUpdate(DWORD pid, int kind, int state, int code, int vDefault,
     LeaveCriticalSection(&g_pinCS);
 }
 
+// Offsets saved / client updated: tell the user to restart the game and make
+// sure the watchdog does not retry this same process. Otherwise the retry
+// thread writes well past the registration window (~0.76 s) and the read-back
+// passes, falsely reporting the client as harmonized.
+static void PinMarkRestart(DWORD pid) {
+    EnterCriticalSection(&g_pinCS);
+    for (int i = 0; i < g_pinN; i++) {
+        if (g_pinPids[i].pid == pid) { g_pinPids[i].needRestart = TRUE; break; }
+    }
+    LeaveCriticalSection(&g_pinCS);
+}
+
 // ---- Harmonize: lock the overrideArchive default byte ----
 // Around 759 ms after start the client writes the CVar default according to
 // the region (1 on CN, 0 elsewhere). StartupService reads it immediately and
 // stores it into the service object; changing the CVar later has no effect.
 // The code section is Warden-protected, so we can only blind-write the .data
-// default byte during that window. The ini next to the exe overrides the
-// offsets, so a client update only needs an ini edit; all offsets start at
-// zero and are auto-scanned from a running client on first use.
+// default byte during that window. All offsets start at zero: the first run
+// auto-scans them from a running client and writes them back to the AppData
+// ini (the exe-adjacent ini is neither read nor written).
 typedef struct { DWORD uncensor_rva, svc_rva, region_rva, sig_rva, svc_value_off; } ClientOffsets;
 static ClientOffsets g_offRetail  = { 0, 0, 0, 0, 0 };
 static ClientOffsets g_offForever = { 0, 0, 0, 0, 0 };
@@ -575,9 +588,10 @@ static void PinLogW(const wchar_t *fmt, ...) {
 }
 
 // ---- Offset config ----
-// Three sources: WoW Harmonizer.ini next to the exe (manual override, must be
-// newer than the cache) > %LOCALAPPDATA%\WoW Harmonizer\WoW Harmonizer.ini
-// (auto-scan write-back) > the RCDATA default built into the exe at release time.
+// Two sources: %LOCALAPPDATA%\WoW Harmonizer\WoW Harmonizer.ini (auto-scan
+// write-back, the only config file; the exe-adjacent ini is not read or
+// written) > the RCDATA default built into the exe (key template only, no
+// client offsets; all zeros mean "not captured yet").
 // 0 = explicitly unconfigured (placeholder); RVA 1..0xFFFF is treated as a typo.
 #define INI_FILE_NAME L"WoW Harmonizer.ini"
 
@@ -591,13 +605,11 @@ static const IniSection g_iniSections[] = {
 };
 #define INI_SECTION_COUNT ((int)(sizeof(g_iniSections) / sizeof(g_iniSections[0])))
 
-static wchar_t g_iniUserPath[1200];
 static wchar_t g_iniCachePath[1200];
-static wchar_t g_iniActivePath[1200];
+static wchar_t g_iniActivePath[1200];  // == g_iniCachePath when the cache ini exists, else empty (embedded)
 // Remember the last successful save for each client without switching other sections.
 static PVOID volatile g_savedIniPath[CK_NONE];
 static BOOL g_iniResolved = FALSE;
-static BOOL g_iniActiveIsCache = FALSE;
 
 static const BYTE *g_resIni = NULL;
 static DWORD g_resIniSize = 0;
@@ -710,52 +722,51 @@ static BOOL IniTryRes(const wchar_t *section, const wchar_t *key, BOOL small, DW
     return TRUE;
 }
 
-static void GetIniPath(wchar_t *path, DWORD cap);
 static ULONGLONG IniFileTime(const wchar_t *path) {
     WIN32_FILE_ATTRIBUTE_DATA fd;
     if (!path || !path[0] || !GetFileAttributesExW(path, GetFileExInfoStandard, &fd)) return 0;
     return ((ULONGLONG)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime;
 }
-// The exe-adjacent ini counts as a manual override only when it is newer than
-// the current exe (otherwise it is a leftover from a previous install) and
-// newer than the cache.
-static BOOL IniUseUserFile(ULONGLONG userT, ULONGLONG exeT, ULONGLONG cacheT) {
-    if (!userT) return FALSE;
-    if (exeT && userT <= exeT) return FALSE;
-    return !cacheT || userT > cacheT;
-}
+// Only the %LOCALAPPDATA% cache ini is used; an exe-adjacent ini is neither
+// read nor written.
 static void ResolveIniSources(void) {
     if (g_iniResolved) return;
     g_iniResolved = TRUE;
-    g_iniUserPath[0] = 0;
     g_iniCachePath[0] = 0;
     g_iniActivePath[0] = 0;
-    GetIniPath(g_iniUserPath, 1200);
     wchar_t dir[MAX_PATH] = L"";
     if (AppDataDir(dir, MAX_PATH))
         _snwprintf(g_iniCachePath, 1200, L"%ls\\%ls", dir, INI_FILE_NAME);
-    ULONGLONG userT = IniFileTime(g_iniUserPath);
     ULONGLONG cacheT = IniFileTime(g_iniCachePath);
-    ULONGLONG exeT = 0;
-    {
-        wchar_t self[1200];
-        if (GetModuleFileNameW(NULL, self, 1200)) exeT = IniFileTime(self);
-    }
-    if (userT && exeT && userT <= exeT)
-        PinLogW(L"ini stale user=%ls (older than exe)", g_iniUserPath);
-    // The ini next to the exe is a manual override: it must be newer than the
-    // current exe and the cache; a leftover from the previous install is ignored.
-    if (IniUseUserFile(userT, exeT, cacheT)) {
-        wcscpy(g_iniActivePath, g_iniUserPath);
-        g_iniActiveIsCache = FALSE;
-    } else if (cacheT) {
-        wcscpy(g_iniActivePath, g_iniCachePath);
-        g_iniActiveIsCache = TRUE;
-    }
-    PinLogW(L"ini user=%ls", g_iniUserPath[0] ? g_iniUserPath : L"?");
+    if (cacheT) wcscpy(g_iniActivePath, g_iniCachePath);
     PinLogW(L"ini cache=%ls", g_iniCachePath[0] ? g_iniCachePath : L"?");
-    const wchar_t *src = g_iniActivePath[0] ? (g_iniActiveIsCache ? L"cache" : L"file") : L"embedded";
-    PinLogW(L"ini source=%ls", src);
+    PinLogW(L"ini source=%ls", g_iniActivePath[0] ? L"cache" : L"embedded");
+}
+// Startup writability probe: detect an unwritable %LOCALAPPDATA% config folder /
+// ini early (permissions, read-only, antivirus blocking) instead of only failing
+// on the first save. Only creates/deletes a probe temp file and opens an
+// existing ini for write without truncating it; the config is not modified.
+static BOOL IniWriteProbe(void) {
+    if (!g_iniCachePath[0]) return FALSE;
+    wchar_t probe[1280];
+    _snwprintf(probe, 1280, L"%ls.probe.tmp", g_iniCachePath);
+    DeleteFileW(probe);
+    FILE *f = _wfopen(probe, L"wb");
+    BOOL w = FALSE;
+    if (f) {
+        w = fwrite("x", 1, 1, f) == 1;
+        if (fclose(f) != 0) w = FALSE;
+        DeleteFileW(probe);
+    }
+    if (!w) return FALSE;
+    if (GetFileAttributesW(g_iniCachePath) != INVALID_FILE_ATTRIBUTES) {
+        HANDLE h = CreateFileW(g_iniCachePath, GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE) return FALSE;
+        CloseHandle(h);
+    }
+    return TRUE;
 }
 
 static void ApplyIniOffsetsRes(void) {
@@ -1033,14 +1044,6 @@ static BOOL ScanWowOffsets(HANDLE h, BYTE *base, ClientOffsets *out) {
            (unsigned long)out->region_rva, (unsigned long)out->sig_rva,
            (unsigned long)out->svc_value_off);
     return out->uncensor_rva && out->sig_rva && out->svc_value_off;
-}
-
-static void GetIniPath(wchar_t *path, DWORD cap) {
-    DWORD n = GetModuleFileNameW(NULL, path, cap);
-    if (!n || n >= cap) { path[0] = 0; return; }
-    wchar_t *slash = wcsrchr(path, L'\\');
-    if (!slash) { path[0] = 0; return; }
-    wcscpy(slash + 1, INI_FILE_NAME);
 }
 
 static const wchar_t *SectionForKind(ClientKind k) {
@@ -1323,18 +1326,9 @@ static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
     const ClientMeta *meta = MetaForKind(k);
     if (!sec || !meta) return FALSE;
     ResolveIniSources();
-    wchar_t *savedPath = NULL;
-    if (g_iniCachePath[0] && SaveOffsetsTo(g_iniCachePath, sec, meta, o, exePath))
-        savedPath = g_iniCachePath;
-    // Keep a manual override active if both writes succeed. Otherwise prefer the cache.
-    if (g_iniUserPath[0] && GetFileAttributesW(g_iniUserPath) != INVALID_FILE_ATTRIBUTES &&
-        SaveOffsetsTo(g_iniUserPath, sec, meta, o, exePath)) {
-        if (!savedPath || (g_iniActivePath[0] && !g_iniActiveIsCache))
-            savedPath = g_iniUserPath;
-    }
-    if (!savedPath) return FALSE;
-    InterlockedExchangePointer(&g_savedIniPath[k], savedPath);
-    PinLogW(L"ini saved source=%ls section=%ls", savedPath == g_iniCachePath ? L"cache" : L"file", sec);
+    if (!g_iniCachePath[0] || !SaveOffsetsTo(g_iniCachePath, sec, meta, o, exePath)) return FALSE;
+    InterlockedExchangePointer(&g_savedIniPath[k], g_iniCachePath);
+    PinLogW(L"ini saved source=cache section=%ls", sec);
     return TRUE;
 }
 
@@ -1716,6 +1710,7 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
             LogMsg(L"Client offsets captured. Please exit the game normally and start it again.");
             PostToast(TOAST_OFFSETS_CAPTURED);
             VerifyUpdate(pid, (int)kind, 2, 2, 4, 4);
+            PinMarkRestart(pid);
             CloseHandle(h);
             return 0;
         }
@@ -1760,6 +1755,7 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
                 LogMsg(L"Client updated; offsets re-captured. Please exit the game normally and start it again.");
                 PostToast(TOAST_CLIENT_UPDATED);
                 VerifyUpdate(pid, (int)kind, 2, 2, 4, 4);
+                PinMarkRestart(pid);
                 CloseHandle(h);
                 return 0;
             }
@@ -1854,6 +1850,7 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
             LogMsg(L"Client offsets captured. Please exit the game normally and start it again.");
             PostToast(TOAST_OFFSETS_CAPTURED);
             VerifyUpdate(pid, (int)kind, 2, 2, 4, 4);
+            PinMarkRestart(pid);
             CloseHandle(h);
             return 0;
         }
@@ -1991,6 +1988,12 @@ static BOOL PinOnce(DWORD pid) {
         if (g_pinPids[i].pid == pid && g_pinPids[i].start == st) { idx = i; break; }
     }
     if (idx >= 0) {
+        // Offsets saved / client updated: the user must restart the game; do not
+        // retry this process (a late retry would write past the registration window).
+        if (g_pinPids[idx].needRestart) {
+            LeaveCriticalSection(&g_pinCS);
+            return FALSE;
+        }
         // A running thread or an unexpired retry throttle: do not start another.
         if (g_pinPids[idx].active || now - g_pinPids[idx].lastTry < PIN_RETRY_MS) {
             LeaveCriticalSection(&g_pinCS);
@@ -2023,6 +2026,7 @@ static BOOL PinOnce(DWORD pid) {
         g_pinPids[idx].state = 0;
         g_pinPids[idx].code = 0;
         g_pinPids[idx].probeDone = FALSE;
+        g_pinPids[idx].needRestart = FALSE;
     }
     g_pinPids[idx].active = TRUE;
     g_pinPids[idx].lastTry = now;
@@ -2785,6 +2789,10 @@ static void ShowToastId(int id) {
         g_toastTitle = L"Administrator access required";
         g_toastBody = L"Close the game and this tool, then right-click this tool and choose Run as administrator. If the game and Battle.net are elevated, this tool must be too.";
         break;
+    case TOAST_INI_UNWRITABLE:
+        g_toastTitle = L"Config not writable";
+        g_toastBody = L"Cannot create or write %LOCALAPPDATA%\\WoW Harmonizer. Check permissions or antivirus blocking; captured offsets cannot be saved otherwise.";
+        break;
     }
     if (!g_toast) {
         g_toast = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
@@ -3489,6 +3497,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPWSTR lpCmdLine, int 
     EnableDarkMode();
     srand((unsigned)time(NULL) ^ GetCurrentProcessId());
     LoadOffsets();
+    BOOL iniWritable = IniWriteProbe();
+    PinLogW(L"ini write probe ok=%d path=%ls", (int)iniWritable,
+            g_iniCachePath[0] ? g_iniCachePath : L"?");
 
     WNDCLASSW wc = {0};
     wc.lpfnWndProc = MainWndProc;
@@ -3526,6 +3537,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPWSTR lpCmdLine, int 
     if (!hwnd) return 0;
     SetDarkTitle(hwnd);
     ShowWindow(hwnd, SW_SHOW);
+    if (!iniWritable) {
+        LogMsg(L"Config not writable: cannot create or write %ls",
+               g_iniCachePath[0] ? g_iniCachePath : L"%LOCALAPPDATA%\\WoW Harmonizer");
+        PostToast(TOAST_INI_UNWRITABLE);
+    }
 
     {
         int sw = GetSystemMetrics(SM_CXSCREEN);
