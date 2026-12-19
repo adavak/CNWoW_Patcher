@@ -133,6 +133,51 @@ int main(void) {
         }
     }
     {
+        // 注入整条路径回归：stub 写入游戏对象的字符串槽不能指向随后被释放的代码页。
+        // 构造假服务对象，注入返回并等待片刻后槽指针仍须可读且内容为 "0"。
+        unsigned char *arena = (unsigned char *)VirtualAlloc(
+            NULL, 0x4000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        check(arena != NULL, "inject writer test alloc");
+        if (arena) {
+            memset(arena, 0, 0x4000);
+            unsigned char *obj = arena + 0x1000;
+            DWORD svcRva = 0x100, defRva = 0x200, voff = 0x120;
+            *(ULONGLONG *)(arena + svcRva) = (ULONGLONG)(ULONG_PTR)obj;
+            arena[defRva] = 1;
+            memcpy(obj + 0x88, "overrideArchive", 16);
+            *(unsigned int *)(obj + 0x10) = 0x3F800000;
+            *(unsigned int *)(obj + 0x14) = 1;
+            *(unsigned int *)(obj + 0x18) = 1;
+            *(unsigned int *)(obj + voff) = 0x3F800000;
+            *(unsigned int *)(obj + voff + 4) = 1;
+            *(unsigned int *)(obj + voff + 8) = 1;
+            FILE *oldLog = g_pinLog;
+            g_pinLog = _wfopen(L"NUL", L"w");
+            BOOL ok = InjectSvcWriter(GetCurrentProcessId(), arena, svcRva, defRva,
+                                      voff, TRUE, 200);
+            if (g_pinLog) fclose(g_pinLog);
+            g_pinLog = oldLog;
+            Sleep(30);
+            ULONGLONG p0 = *(volatile ULONGLONG *)(obj + 0x08);
+            char z[2] = { '?', '?' };
+            SIZE_T zg = 0;
+            BOOL readable = p0 && ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(ULONG_PTR)p0,
+                                                    z, 2, &zg) && zg == 2;
+            check(ok && arena[defRva] == 0 &&
+                  *(unsigned int *)(obj + 0x10) == 0 &&
+                  *(unsigned int *)(obj + 0x14) == 0 &&
+                  *(unsigned int *)(obj + 0x18) == 0,
+                  "inject writer zeroes views and default byte");
+            check(*(ULONGLONG *)(obj + 0x08) == p0 &&
+                  *(ULONGLONG *)(obj + 0x50) == p0 &&
+                  *(ULONGLONG *)(obj + 0x118) == p0 &&
+                  *(ULONGLONG *)(obj + 0x160) == p0 &&
+                  readable && z[0] == '0' && z[1] == 0,
+                  "inject writer string slots stay readable");
+            VirtualFree(arena, 0, MEM_RELEASE);
+        }
+    }
+    {
         g_chaosOn = FALSE;
         g_chaosFixed = 0;
         check(TargetForProcess(0) == CURRENT_EXPANSION, "expansion default is current expansion");

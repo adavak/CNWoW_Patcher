@@ -74,7 +74,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.40.0"
+#define APP_VER  L"v1.40.1"
 
 #define IDC_START_BTN  1003
 #define IDC_STATUS_DOT 1004
@@ -3858,22 +3858,40 @@ static BOOL InjectSvcWriter(DWORD pid, BYTE *base, DWORD svcRva, DWORD defaultRv
     ULONGLONG objAddr = (ULONGLONG)(ULONG_PTR)(base + svcRva);
     ULONGLONG defAddr = (ULONGLONG)(ULONG_PTR)(base + defaultRva);
     ULONGLONG stopAddr = (ULONGLONG)(ULONG_PTR)(mem + 0x1000);
-    ULONGLONG zeroStrAddr = (ULONGLONG)(ULONG_PTR)(mem + 0x1100);
-    unsigned char code[0x400];
-    int n = BuildInjectStub(code, (int)sizeof(code), objAddr, defAddr, stopAddr,
-                            zeroStrAddr, voff, fullViews);
-    BOOL ok = FALSE;
-    BOOL freeMem = TRUE;
+    // stub 会把服务对象的字符串槽指向这里的 "0"；这页必须保留到游戏进程退出，
+    // 不能和临时代码页一起释放，否则槽里的指针悬空，进世界读 CVar 时崩溃。
+    BYTE *zeroPage = NULL;
+    ULONGLONG zeroStrAddr = 0;
     SIZE_T wrote = 0;
     unsigned char zero = 0;
     const char zeroStr[2] = { '0', 0 };
+    if (fullViews) {
+        zeroPage = (BYTE*)VirtualAllocEx(h, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE,
+                                         PAGE_READWRITE);
+        if (zeroPage &&
+            WriteProcessMemory(h, zeroPage, zeroStr, sizeof(zeroStr), &wrote) &&
+            wrote == sizeof(zeroStr)) {
+            zeroStrAddr = (ULONGLONG)(ULONG_PTR)zeroPage;
+        } else {
+            if (zeroPage) VirtualFreeEx(h, zeroPage, 0, MEM_RELEASE);
+            zeroPage = NULL;
+        }
+    }
+    unsigned char code[0x400];
+    int n = (!fullViews || zeroPage)
+                ? BuildInjectStub(code, (int)sizeof(code), objAddr, defAddr, stopAddr,
+                                  zeroStrAddr, voff, fullViews)
+                : 0;
+    BOOL ok = FALSE;
+    BOOL freeMem = TRUE;
+    BOOL threadStarted = FALSE;
     if (n > 0 &&
         WriteProcessMemory(h, mem, code, (SIZE_T)n, &wrote) && wrote == (SIZE_T)n &&
-        WriteProcessMemory(h, mem + 0x1000, &zero, 1, &wrote) &&
-        WriteProcessMemory(h, mem + 0x1100, zeroStr, 2, &wrote)) {
+        WriteProcessMemory(h, mem + 0x1000, &zero, 1, &wrote)) {
         DWORD tid = 0;
         HANDLE th = CreateRemoteThread(h, NULL, 0, (LPTHREAD_START_ROUTINE)mem, NULL, 0, &tid);
         if (th) {
+            threadStarted = TRUE;
             SetThreadPriority(th, THREAD_PRIORITY_HIGHEST);
             Sleep(holdMs);
             unsigned char one = 1;
@@ -3897,6 +3915,9 @@ static BOOL InjectSvcWriter(DWORD pid, BYTE *base, DWORD svcRva, DWORD defaultRv
         PinLog("inject write fail pid=%lu err=%lu",
                (unsigned long)pid, (unsigned long)GetLastError());
     }
+    // 远程线程没启动时游戏对象从未拿到 zeroPage 指针，可安全释放；
+    // 一旦线程跑过，zeroPage 必须保留到进程退出（由系统回收）。
+    if (!threadStarted && zeroPage) VirtualFreeEx(h, zeroPage, 0, MEM_RELEASE);
     if (freeMem) VirtualFreeEx(h, mem, 0, MEM_RELEASE);
     CloseHandle(h);
     return ok;
