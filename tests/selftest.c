@@ -38,6 +38,15 @@ int main(void) {
         check(PinGetAntiSettled(g_pinPids[0].pid), "antiSettled set/get");
         ZeroMemory(g_pinPids, sizeof(g_pinPids));
         g_pinN = 0;
+        g_pinPids[0].pid = 0x5E7E1003u;
+        g_pinN = 1;
+        check(!g_pinPids[0].needRestart, "needRestart defaults false");
+        PinMarkRestart(0x5E7E1004u);
+        check(!g_pinPids[0].needRestart, "needRestart ignores unknown pid");
+        PinMarkRestart(g_pinPids[0].pid);
+        check(g_pinPids[0].needRestart, "needRestart set/get");
+        ZeroMemory(g_pinPids, sizeof(g_pinPids));
+        g_pinN = 0;
         DeleteCriticalSection(&g_pinCS);
     }
     unsigned char hay[] = { 1, 2, 3, 4, 5 };
@@ -79,16 +88,31 @@ int main(void) {
         DbLoadRecords();
         check(g_dbCount && expected.version[0] != '?' && !memcmp(&expected, &g_dbRecs[0], sizeof(expected)),
               "reload saved db without restart");
-        wcscpy(g_dbUserPath, tmpDb);
         g_dbCachePath[0] = 0;
-        check(SaveOffsets(CK_RETAIL, &saved, NULL), "save db without cache");
-        DbLoadRecords();
-        check(g_dbCount && !strcmp(g_dbRecs[0].version, "?"), "reload user db");
+        check(!SaveOffsets(CK_RETAIL, &saved, NULL), "save fails when cache path unavailable");
         g_savedDbPath = NULL;
-        g_dbUserPath[0] = 0;
         g_dbResolved = FALSE;
         g_dbCount = 0;
         DeleteFileW(tmpDb);
+    }
+    {
+        // AppData 配置目录真实可建、可写：用独立探针 db 走同一套 DbWrite/DbRead 落盘路径，
+        // 不碰真实缓存 db。
+        wchar_t dir[MAX_PATH] = L"";
+        check(CliDataDir(dir, MAX_PATH), "appdata dir resolves");
+        wchar_t probe[1200] = L"";
+        if (dir[0]) _snwprintf(probe, 1200, L"%ls\\selftest_probe.db", dir);
+        DeleteFileW(probe);
+        DbRecord pr;
+        memset(&pr, 0, sizeof(pr));
+        strcpy(pr.name, "retail");
+        pr.uncensor_rva = 0x123456;
+        check(probe[0] && DbWrite(probe, &pr, 1), "appdata db writable");
+        DbRecord back[DB_MAX_REC];
+        int bn = 0;
+        check(DbRead(probe, back, &bn) && bn == 1 && strcmp(back[0].name, "retail") == 0 &&
+              back[0].uncensor_rva == 0x123456, "appdata db reads back");
+        check(DeleteFileW(probe), "appdata probe cleaned up");
     }
 
     ClientOffsets off = { 1, 2, 0, 3, 4 };

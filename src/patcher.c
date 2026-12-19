@@ -28,7 +28,7 @@
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #endif
 
-#define APP_VER  L"v1.39.0"
+#define APP_VER  L"v1.40.0"
 #define CFG_NAME L"数据库"
 #define LogMsg(...) ((void)0)
 #define PinLog(...) ((void)0)
@@ -137,6 +137,7 @@ typedef struct {
     int antiCode;   // 2已抓取 3非国服 4未适配 5窗口已过 6抓取失败 7无法访问 8区域未知；
                     // antiState=1 失败时：9对象未出现 10名字不符 11bool对不符 12三元组不符 13读取失败 14默认字节未归零 15CVar值未归零
     BOOL antiSettled; // 反和谐已回读确认成功；主/辅写线程可提前退出
+    BOOL needRestart; // 已抓取偏移/客户端更新，提示重启游戏：看门狗不再重试本进程
 } PinRec;
 static PinRec g_pinPids[MAX_PROC];
 static int g_pinN = 0;
@@ -367,6 +368,16 @@ static void PinSetAntiSettled(DWORD pid) {
     EnterCriticalSection(&g_pinCS);
     for (int i = 0; i < g_pinN; i++) {
         if (g_pinPids[i].pid == pid) { g_pinPids[i].antiSettled = TRUE; break; }
+    }
+    LeaveCriticalSection(&g_pinCS);
+}
+// 已抓取偏移、提示本进程重启游戏生效：看门狗不再重试同一进程。
+// 否则重试线程会在注册窗口（~0.76s）早已过去后写入，回读虽然能过，
+// 但 StartupService 已按 1 出生、材质状态已烘焙，会产生缺件。
+static void PinMarkRestart(DWORD pid) {
+    EnterCriticalSection(&g_pinCS);
+    for (int i = 0; i < g_pinN; i++) {
+        if (g_pinPids[i].pid == pid) { g_pinPids[i].needRestart = TRUE; break; }
     }
     LeaveCriticalSection(&g_pinCS);
 }
@@ -999,10 +1010,13 @@ static DWORD WINAPI FullScanThread(LPVOID p) {
 // 12.1.7 的注册代码在启动 ~759ms 时按 region==5 把 CVar 默认值写成 1，
 // StartupService 初始化立即读走并存入服务对象，之后再改 CVar 无效。
 // 代码段受 Warden 保护不可写，只能在该窗口内盲写 .data 里的默认值字节。
-// 版本相关偏移。默认值对应当前适配的客户端；exe 同目录的
-// "CN-WoW Patcher.ini" 可以覆盖，客户端更新后只改 ini 即可，不必重新编译。
-// 偏移全部留空，第一次运行时从正在运行的客户端里自动扫描并写入 ini。
-typedef struct { DWORD uncensor_rva, svc_rva, region_rva, sig_rva, svc_value_off, locale_db_rva, violence_rva; } ClientOffsets;
+// 版本相关偏移。内置数据库不包含任何客户端偏移（仅客户端名占位）：
+// 第一次运行或客户端更新后，从正在运行的客户端里自动扫描并写回
+// %LOCALAPPDATA%\CN-WoW Patcher\CN-WoW Patcher CLI.db（唯一配置文件；
+// exe 同目录的 db 不读取也不写入）。
+typedef struct {
+    DWORD uncensor_rva, svc_rva, region_rva, sig_rva, svc_value_off, locale_db_rva, violence_rva;
+} ClientOffsets;
 static ClientOffsets g_offRetail  = { 0 };
 static ClientOffsets g_offForever = { 0 };
 // 其他国服客户端同样是空配置，扫描后写入 ini；全 0 表示未适配（跳过）
@@ -1137,14 +1151,6 @@ static DWORD DbCrc32(const void *data, size_t len) {
     }
     return ~c;
 }
-static void DbPath(wchar_t *path, DWORD cap) {
-    if (!cap) return;
-    DWORD n = GetModuleFileNameW(NULL, path, cap);
-    if (!n || n >= cap) { path[0] = 0; return; }
-    wchar_t *slash = wcsrchr(path, L'\\');
-    if (!slash) { path[0] = 0; return; }
-    wcscpy(slash + 1, L"CN-WoW Patcher CLI.db");
-}
 static BOOL DbParse(const BYTE *data, SIZE_T size, DbRecord *recs, int *count) {
     *count = 0;
     if (!data || size < sizeof(DbHeader)) return FALSE;
@@ -1162,6 +1168,21 @@ static BOOL DbParse(const BYTE *data, SIZE_T size, DbRecord *recs, int *count) {
     *count = (int)h.recCount;
     return TRUE;
 }
+// db 写入锁：pin 线程的首次/更新扫描与界面锚点校准线程会同时写缓存 db，
+// 同进程内两条线程共用同一个 .PID.tmp 临时文件，必须串行化（临界区可重入）。
+static CRITICAL_SECTION g_dbSaveCS;
+static INIT_ONCE g_dbSaveOnce = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK DbSaveCsInit(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_dbSaveCS);
+    return TRUE;
+}
+static void DbSaveLock(void) {
+    InitOnceExecuteOnce(&g_dbSaveOnce, DbSaveCsInit, NULL, NULL);
+    EnterCriticalSection(&g_dbSaveCS);
+}
+static void DbSaveUnlock(void) { LeaveCriticalSection(&g_dbSaveCS); }
+
 static BOOL DbRead(const wchar_t *path, DbRecord *recs, int *count) {
     *count = 0;
     FILE *f = _wfopen(path, L"rb");
@@ -1234,13 +1255,11 @@ static BOOL DbReadRes(DbRecord *recs, int *count) {
     return LoadResDb() && DbParse(g_resDb, g_resDbSize, recs, count);
 }
 
-static wchar_t g_dbUserPath[1200];
 static wchar_t g_dbCachePath[1200];
-static wchar_t g_dbActivePath[1200];
+static wchar_t g_dbActivePath[1200];  // 缓存 db 存在时 == g_dbCachePath；不存在时为空（用内置资源）
 // db 每次整库写回，重新加载时优先读最近保存成功的那一份。
 static PVOID volatile g_savedDbPath;
 static BOOL g_dbResolved = FALSE;
-static BOOL g_dbActiveIsCache = FALSE;
 static DbRecord g_dbRecs[DB_MAX_REC];
 static int g_dbCount = 0;
 
@@ -1257,25 +1276,17 @@ static ULONGLONG DbFileTime(const wchar_t *path) {
     if (!path || !path[0] || !GetFileAttributesExW(path, GetFileExInfoStandard, &fd)) return 0;
     return ((ULONGLONG)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime;
 }
+// 只关联 %LOCALAPPDATA% 下的缓存 db；exe 同目录的 db 不读取也不写入。
 static void ResolveDbSources(void) {
     if (g_dbResolved) return;
     g_dbResolved = TRUE;
-    g_dbUserPath[0] = 0;
     g_dbCachePath[0] = 0;
     g_dbActivePath[0] = 0;
-    DbPath(g_dbUserPath, 1200);
     wchar_t dir[MAX_PATH] = L"";
     if (CliDataDir(dir, MAX_PATH))
         _snwprintf(g_dbCachePath, 1200, L"%ls\\CN-WoW Patcher CLI.db", dir);
-    ULONGLONG userT = DbFileTime(g_dbUserPath);
     ULONGLONG cacheT = DbFileTime(g_dbCachePath);
-    if (userT && (!cacheT || userT > cacheT)) {
-        wcscpy(g_dbActivePath, g_dbUserPath);
-        g_dbActiveIsCache = FALSE;
-    } else if (cacheT) {
-        wcscpy(g_dbActivePath, g_dbCachePath);
-        g_dbActiveIsCache = TRUE;
-    }
+    if (cacheT) wcscpy(g_dbActivePath, g_dbCachePath);
 }
 static void DbMerge(const DbRecord *src, int n) {
     for (int i = 0; i < n; i++) {
@@ -1786,10 +1797,11 @@ done:
     fclose(f);
 }
 
-// 写回数据库：只更新目标客户端记录，保留其余记录；缓存和 exe 同目录 db 各写一份。
+// 写回数据库：只更新目标客户端记录，保留其余记录；只写 AppData 缓存一份。
 static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exePath) {
     const char *name = DbNameForKind(k);
     if (!name) return FALSE;
+    DbSaveLock();
     if (g_dbCount <= 0) DbLoadRecords();
     else ResolveDbSources();
     int idx = -1;
@@ -1797,7 +1809,7 @@ static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
         if (strncmp(g_dbRecs[i].name, name, sizeof(g_dbRecs[i].name)) == 0) { idx = i; break; }
     }
     if (idx < 0) {
-        if (g_dbCount >= DB_MAX_REC) return FALSE;
+        if (g_dbCount >= DB_MAX_REC) { DbSaveUnlock(); return FALSE; }
         idx = g_dbCount++;
         memset(&g_dbRecs[idx], 0, sizeof(g_dbRecs[idx]));
         strncpy(g_dbRecs[idx].name, name, sizeof(g_dbRecs[idx].name) - 1);
@@ -1831,16 +1843,12 @@ static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
     size_t sl = strlen(sha);
     if (sl > sizeof(r->sha256)) sl = sizeof(r->sha256);
     memcpy(r->sha256, sha, sl);
-    wchar_t *savedPath = NULL;
-    if (g_dbCachePath[0] && DbWrite(g_dbCachePath, g_dbRecs, g_dbCount))
-        savedPath = g_dbCachePath;
-    if (g_dbUserPath[0] && GetFileAttributesW(g_dbUserPath) != INVALID_FILE_ATTRIBUTES &&
-        DbWrite(g_dbUserPath, g_dbRecs, g_dbCount)) {
-        if (!savedPath || (g_dbActivePath[0] && !g_dbActiveIsCache))
-            savedPath = g_dbUserPath;
+    if (!g_dbCachePath[0] || !DbWrite(g_dbCachePath, g_dbRecs, g_dbCount)) {
+        DbSaveUnlock();
+        return FALSE;
     }
-    if (!savedPath) return FALSE;
-    InterlockedExchangePointer(&g_savedDbPath, savedPath);
+    InterlockedExchangePointer(&g_savedDbPath, g_dbCachePath);
+    DbSaveUnlock();
     return TRUE;
 }
 
@@ -2038,10 +2046,12 @@ static BOOL AnchorLocaleCalibrate(DWORD pid, ULONGLONG startFt, int target) {
         if (okBfs && (w || v)) { anchor = cands[i]; break; }
     }
     if (anchor) {
+        DbSaveLock();
         g_offRetail.locale_db_rva = anchor;
         wchar_t path[1024];
         BOOL have = GetProcessPath(pid, path, 1024);
         BOOL saved = SaveOffsets(CK_RETAIL, &g_offRetail, have ? path : NULL);
+        DbSaveUnlock();
         PinLog("anchor calib pid=%lu meta=0x%lX anchor=0x%lX saved=%d",
                (unsigned long)pid, (unsigned long)metaRva, (unsigned long)anchor, (int)saved);
     } else {
@@ -2148,11 +2158,12 @@ static void StartAnchorProbe(DWORD pid, int target, ULONGLONG startFt) {
     LeaveCriticalSection(&g_patchCS);
 }
 
-// 重扫并写回 ini；成功返回 TRUE。
+// 重扫并写回 db；成功返回 TRUE。
 static BOOL ScanAndSaveOffsets(HANDLE h, BYTE *base, ClientKind kind, const wchar_t *path, BOOL havePath, ClientOffsets *off, BOOL *saved) {
     ClientOffsets sc;
     BOOL scanOk = FALSE;
     if (saved) *saved = FALSE;
+    DWORD prevLoc = off->locale_db_rva;
     ULONGLONG scanEnd = GetTickCount64() + 5000;
     while (!scanOk && GetTickCount64() < scanEnd) {
         scanOk = ScanWowOffsets(h, base, &sc);
@@ -2162,8 +2173,13 @@ static BOOL ScanAndSaveOffsets(HANDLE h, BYTE *base, ClientKind kind, const wcha
         }
     }
     if (scanOk) {
+        // 扫描期间界面锚点校准线程可能已为当前进程找到新的 locale_db_rva：保留它；
+        // 否则扫描结果会把它清零（旧版本的锚点则照常清零，等待重新校准）。
+        DbSaveLock();
+        if (off->locale_db_rva != prevLoc) sc.locale_db_rva = off->locale_db_rva;
         *off = sc;
         BOOL sv = SaveOffsets(kind, &sc, havePath ? path : NULL);
+        DbSaveUnlock();
         if (saved) *saved = sv;
         PinLog("scan result kind=%d saved=%d", (int)kind, (int)sv);
     }
@@ -2708,6 +2724,7 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
             PinLog("scan saved kind=%d", (int)kind);
             LogMsg(L"已抓取客户端偏移，请正常退出游戏，再次进入即可生效");
             VerifyUpdate(pid, (int)kind, 3, 2, 4, 4);
+            PinMarkRestart(pid);
             VerifyMarkLocale(pid, kind, path, havePath, FALSE);
             CloseHandle(h);
             return 0;
@@ -2773,6 +2790,7 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
                 PinLog("rescan saved kind=%d (build changed)", (int)kind);
                 LogMsg(L"客户端版本已更新，已重新抓取偏移：请正常退出游戏，再次进入即可生效");
                 VerifyUpdate(pid, (int)kind, 3, 2, 4, 4);
+                PinMarkRestart(pid);
                 VerifyMarkLocale(pid, kind, path, havePath, FALSE);
                 CloseHandle(h);
                 return 0;
@@ -2865,6 +2883,7 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
         if (saved) {
             LogMsg(L"已抓取客户端偏移，请正常退出游戏，再次进入即可生效");
             VerifyUpdate(pid, (int)kind, 3, 2, 4, 4);
+            PinMarkRestart(pid);
             VerifyMarkLocale(pid, kind, path, havePath, FALSE);
             CloseHandle(h);
             return 0;
@@ -2931,8 +2950,10 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
     if (vScanned) {
         DWORD vOld = off->violence_rva;
         if (vOld != vScanned) {
+            DbSaveLock();
             ((ClientOffsets*)off)->violence_rva = vScanned;
             BOOL vsaved = SaveOffsets(kind, off, havePath ? path : NULL);
+            DbSaveUnlock();
             PinLog("violence scan pid=%lu rva=0x%lX (db was 0x%lX) saved=%d",
                    (unsigned long)pid, (unsigned long)vScanned, (unsigned long)vOld, (int)vsaved);
         } else {
@@ -3040,8 +3061,10 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
             DWORD vFound = 0;
             if (TryScanViolenceRva(h, base, &vFound)) {
                 vRva = vFound;
+                DbSaveLock();
                 ((ClientOffsets*)off)->violence_rva = vRva;
                 BOOL vsaved = SaveOffsets(kind, off, havePath ? path : NULL);
+                DbSaveUnlock();
                 PinLog("violence scan pid=%lu rva=0x%lX saved=%d",
                        (unsigned long)pid, (unsigned long)vRva, (int)vsaved);
             } else {
@@ -3148,6 +3171,11 @@ static BOOL PinOnce(DWORD pid) {
             LeaveCriticalSection(&g_pinCS);
             return FALSE;
         }
+        // 已提示“已抓取/版本变化，重启游戏生效”：不重试本进程，等新进程。
+        if (g_pinPids[idx].needRestart) {
+            LeaveCriticalSection(&g_pinCS);
+            return FALSE;
+        }
         // 线程在跑、或失败退出后还没到重试间隔、或进程已过窗口：都不重起。
         if (g_pinPids[idx].active || now - g_pinPids[idx].lastTry < PIN_RETRY_MS || !inWindow) {
             LeaveCriticalSection(&g_pinCS);
@@ -3174,6 +3202,7 @@ static BOOL PinOnce(DWORD pid) {
         g_pinPids[idx].antiState = 0;
         g_pinPids[idx].antiCode = 0;
         g_pinPids[idx].antiSettled = FALSE;
+        g_pinPids[idx].needRestart = FALSE;
     }
     g_pinPids[idx].active = TRUE;
     g_pinPids[idx].lastTry = now;
