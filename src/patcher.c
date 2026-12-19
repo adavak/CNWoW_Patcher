@@ -74,7 +74,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.39.0"
+#define APP_VER  L"v1.40.0"
 
 #define IDC_START_BTN  1003
 #define IDC_STATUS_DOT 1004
@@ -101,7 +101,8 @@
 #define TOAST_H 104
 enum { TOAST_INI_WARN, TOAST_OFFSETS_CAPTURED, TOAST_CLIENT_UPDATED,
        TOAST_QQ_COPIED, TOAST_QQ_FAILED, TOAST_ADMIN_REQUIRED, TOAST_INJECT_HINT,
-       TOAST_INJECT_ON, TOAST_INJECT_OFF, TOAST_EXIT_ON, TOAST_EXIT_OFF, TOAST_SETTINGS_WARN };
+       TOAST_INJECT_ON, TOAST_INJECT_OFF, TOAST_EXIT_ON, TOAST_EXIT_OFF, TOAST_SETTINGS_WARN,
+       TOAST_INI_UNWRITABLE };
 #define TIMER_SLIDE  2
 #define TIMER_CLOSE  3
 #define TIMER_BREATH 4
@@ -310,6 +311,7 @@ typedef struct {
     BOOL probeDone; // 窗口外的只读状态探测已执行（避免每秒重复起线程）
     BOOL svcBirthBad; // 该进程的 StartupService 对象第一次可读时已非 0（没抢到出生窗口）
     BOOL antiSettled; // 反和谐已回读确认成功；主/辅写线程可提前退出
+    BOOL needRestart; // 已抓取偏移/客户端更新，提示重启游戏：看门狗不再重试本进程
 } PinRec;
 static PinRec g_pinPids[MAX_PROC];
 static int g_pinN = 0;
@@ -619,6 +621,16 @@ static void PinSetAntiSettled(DWORD pid) {
     EnterCriticalSection(&g_pinCS);
     for (int i = 0; i < g_pinN; i++) {
         if (g_pinPids[i].pid == pid) { g_pinPids[i].antiSettled = TRUE; break; }
+    }
+    LeaveCriticalSection(&g_pinCS);
+}
+// 已抓取偏移、提示本进程重启游戏生效：看门狗不再重试同一进程。
+// 否则重试线程会在注册窗口（~0.76s）早已过去后写入，回读虽然能过，
+// 但 StartupService 已按 1 出生、材质状态已烘焙，状态会误报成全绿。
+static void PinMarkRestart(DWORD pid) {
+    EnterCriticalSection(&g_pinCS);
+    for (int i = 0; i < g_pinN; i++) {
+        if (g_pinPids[i].pid == pid) { g_pinPids[i].needRestart = TRUE; break; }
     }
     LeaveCriticalSection(&g_pinCS);
 }
@@ -1323,10 +1335,12 @@ static DWORD WINAPI FullScanThread(LPVOID p) {
 // 12.1.7 的注册代码在启动 ~759ms 时按 region==5 把 CVar 默认值写成 1，
 // StartupService 初始化立即读走并存入服务对象，之后再改 CVar 无效。
 // 代码段受 Warden 保护不可写，只能在该窗口内盲写 .data 里的默认值字节。
-// 版本相关偏移。运行时默认值来自 exe 内置的 "CN-WoW Patcher.ini"（发版时编译进来），
-// 自动扫描结果写到 %LOCALAPPDATA%\CN-WoW Patcher\CN-WoW Patcher.ini；
-// exe 同目录同名 ini 作为手动覆盖，比缓存新时才生效。
-typedef struct { DWORD uncensor_rva, sig_rva, region_rva, svc_rva, svc_value_off, locale_db_rva, violence_rva; } ClientOffsets;
+// 版本相关偏移。exe 内置 "CN-WoW Patcher.ini" 只放通用设置，不含客户端偏移；
+// 偏移由首次运行/客户端更新后的自动扫描写入
+// %LOCALAPPDATA%\CN-WoW Patcher\CN-WoW Patcher.ini（唯一配置文件）。
+typedef struct {
+    DWORD uncensor_rva, sig_rva, region_rva, svc_rva, svc_value_off, locale_db_rva, violence_rva;
+} ClientOffsets;
 static ClientOffsets g_offRetail  = { 0 };
 static ClientOffsets g_offForever = { 0 };
 // 其他国服客户端同样是空配置，扫描后写入缓存；全 0 表示未适配（跳过）
@@ -1528,9 +1542,9 @@ static void PinLogW(const wchar_t *fmt, ...) {
 // ============================================================================
 // [06] INI 配置与持久化
 // ============================================================================
-// 三层来源：exe 同目录 CN-WoW Patcher.ini（手动覆盖，需比缓存新）>
-// %LOCALAPPDATA%\CN-WoW Patcher\CN-WoW Patcher.ini（自动扫描写回）>
-// exe 内置 RCDATA 默认值（发版时由仓库同名 ini 编译进来）。
+// 两层来源：%LOCALAPPDATA%\CN-WoW Patcher\CN-WoW Patcher.ini（自动扫描写回，
+// 唯一配置文件；exe 同目录的 ini 不读取也不写入）>
+// exe 内置 RCDATA 默认值（发版时由仓库同名 ini 编译进来，仅含 [settings]）。
 // 0 = 明确未配置（placeholder）；RVA 的 1..0xFFFF 视为写错，忽略该键。
 #define INI_FILE_NAME L"CN-WoW Patcher.ini"
 
@@ -1545,9 +1559,8 @@ static const IniSection g_iniSections[] = {
 };
 #define INI_SECTION_COUNT ((int)(sizeof(g_iniSections) / sizeof(g_iniSections[0])))
 
-static wchar_t g_iniUserPath[1200];
 static wchar_t g_iniCachePath[1200];
-static wchar_t g_iniActivePath[1200];
+static wchar_t g_iniActivePath[1200];  // 缓存 ini 存在时 == g_iniCachePath；不存在时为空（用内置资源）
 // 按客户端类型记录最近写入成功的 ini，不改其它段的读取来源。
 static PVOID volatile g_savedIniPath[CK_NONE];
 static volatile BOOL g_injectAllowed = FALSE;
@@ -1563,7 +1576,6 @@ static ULONGLONG LocaleScanWindowMs(void) {
 static volatile LONG g_injectHintShown = 0;
 static volatile LONG g_injectRecommended = 0;  // 检测到真实失败：菜单里提示“建议开启”
 static BOOL g_iniResolved = FALSE;
-static BOOL g_iniActiveIsCache = FALSE;
 
 static const BYTE *g_resIni = NULL;
 static DWORD g_resIniSize = 0;
@@ -1695,50 +1707,49 @@ static BOOL IniTryRes(const wchar_t *section, const wchar_t *key, BOOL small, DW
     return TRUE;
 }
 
-static void GetIniPath(wchar_t *path, DWORD cap);
 static ULONGLONG IniFileTime(const wchar_t *path) {
     WIN32_FILE_ATTRIBUTE_DATA fd;
     if (!path || !path[0] || !GetFileAttributesExW(path, GetFileExInfoStandard, &fd)) return 0;
     return ((ULONGLONG)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime;
 }
-// 同目录 ini 的采用条件：比当前 exe 新（否则是上一版安装残留），且比缓存新。
-static BOOL IniUseUserFile(ULONGLONG userT, ULONGLONG exeT, ULONGLONG cacheT) {
-    if (!userT) return FALSE;
-    if (exeT && userT <= exeT) return FALSE;
-    return !cacheT || userT > cacheT;
-}
+// 只关联 %LOCALAPPDATA% 下的缓存 ini；exe 同目录的 ini 不读取也不写入。
 static void ResolveIniSources(void) {
     if (g_iniResolved) return;
     g_iniResolved = TRUE;
-    g_iniUserPath[0] = 0;
     g_iniCachePath[0] = 0;
     g_iniActivePath[0] = 0;
-    GetIniPath(g_iniUserPath, 1200);
     wchar_t dir[MAX_PATH] = L"";
     if (AppDataDir(dir, MAX_PATH))
         _snwprintf(g_iniCachePath, 1200, L"%ls\\%ls", dir, INI_FILE_NAME);
-    ULONGLONG userT = IniFileTime(g_iniUserPath);
     ULONGLONG cacheT = IniFileTime(g_iniCachePath);
-    ULONGLONG exeT = 0;
-    {
-        wchar_t self[1200];
-        if (GetModuleFileNameW(NULL, self, 1200)) exeT = IniFileTime(self);
-    }
-    if (userT && exeT && userT <= exeT)
-        PinLogW(L"ini stale user=%ls (older than exe)", g_iniUserPath);
-    // 同目录 ini 视为手动覆盖：必须比当前 exe 和缓存都新；
-    // 升级后忘删的旧 ini 不能压过内置默认/缓存。
-    if (IniUseUserFile(userT, exeT, cacheT)) {
-        wcscpy(g_iniActivePath, g_iniUserPath);
-        g_iniActiveIsCache = FALSE;
-    } else if (cacheT) {
-        wcscpy(g_iniActivePath, g_iniCachePath);
-        g_iniActiveIsCache = TRUE;
-    }
-    PinLogW(L"ini user=%ls", g_iniUserPath[0] ? g_iniUserPath : L"?");
+    if (cacheT) wcscpy(g_iniActivePath, g_iniCachePath);
     PinLogW(L"ini cache=%ls", g_iniCachePath[0] ? g_iniCachePath : L"?");
-    const wchar_t *src = g_iniActivePath[0] ? (g_iniActiveIsCache ? L"cache" : L"file") : L"embedded";
-    PinLogW(L"ini source=%ls", src);
+    PinLogW(L"ini source=%ls", g_iniActivePath[0] ? L"cache" : L"embedded");
+}
+// 启动时可写性探测：提前发现 %LOCALAPPDATA% 配置目录/ini 不可写（权限、只读、
+// 杀软拦截），不必等首次扫描保存时才失败。只建/删探针临时文件、以写权限打开
+// 已有 ini 但不截断，不改动配置内容。
+static BOOL IniWriteProbe(void) {
+    if (!g_iniCachePath[0]) return FALSE;
+    wchar_t probe[1280];
+    _snwprintf(probe, 1280, L"%ls.probe.tmp", g_iniCachePath);
+    DeleteFileW(probe);
+    FILE *f = _wfopen(probe, L"wb");
+    BOOL w = FALSE;
+    if (f) {
+        w = fwrite("x", 1, 1, f) == 1;
+        if (fclose(f) != 0) w = FALSE;
+        DeleteFileW(probe);
+    }
+    if (!w) return FALSE;
+    if (GetFileAttributesW(g_iniCachePath) != INVALID_FILE_ATTRIBUTES) {
+        HANDLE h = CreateFileW(g_iniCachePath, GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE) return FALSE;
+        CloseHandle(h);
+    }
+    return TRUE;
 }
 
 static BOOL ParseAppVersion(const wchar_t *s, int out[3]);
@@ -2122,14 +2133,6 @@ static BOOL ScanWowOffsets(HANDLE h, BYTE *base, ClientOffsets *out) {
     return out->uncensor_rva && out->svc_rva && out->sig_rva && out->svc_value_off;
 }
 
-static void GetIniPath(wchar_t *path, DWORD cap) {
-    DWORD n = GetModuleFileNameW(NULL, path, cap);
-    if (!n || n >= cap) { path[0] = 0; return; }
-    wchar_t *slash = wcsrchr(path, L'\\');
-    if (!slash) { path[0] = 0; return; }
-    wcscpy(slash + 1, INI_FILE_NAME);
-}
-
 static BOOL ScanHex(wchar_t c, int *v) {
     if (c >= L'0' && c <= L'9') { *v = c - L'0'; return TRUE; }
     if (c >= L'a' && c <= L'f') { *v = c - L'a' + 10; return TRUE; }
@@ -2145,8 +2148,8 @@ static void LoadExpanPairs(void) {
         GetPrivateProfileStringW(L"retail", L"expan_pairs", L"", buf, 128, g_iniActivePath);
         got = buf[0] != 0;
     }
-    // 缓存只写偏移段；没有时用内置发布时的值，
-    // 不能读旧版 exe 同目录 ini 里的过期扫描前缀。
+    // 缓存没有时回退内置资源；当前内置不提供 expan_pairs，
+    // 缺失时退回单字节扫描。
     if (!got) ResIniWide(L"retail", L"expan_pairs", buf, 128);
     unsigned vals[4];
     int n = 0;
@@ -2344,6 +2347,21 @@ done:
     fclose(f);
 }
 
+// ini 写入锁：pin 线程的首次/更新扫描与界面锚点校准线程会同时写缓存 ini，
+// 同进程内两条线程共用同一个 .PID.tmp 临时文件，必须串行化（临界区可重入）。
+static CRITICAL_SECTION g_iniSaveCS;
+static INIT_ONCE g_iniSaveOnce = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK IniSaveCsInit(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_iniSaveCS);
+    return TRUE;
+}
+static void IniSaveLock(void) {
+    InitOnceExecuteOnce(&g_iniSaveOnce, IniSaveCsInit, NULL, NULL);
+    EnterCriticalSection(&g_iniSaveCS);
+}
+static void IniSaveUnlock(void) { LeaveCriticalSection(&g_iniSaveCS); }
+
 static BOOL SaveOffsetsTo(const wchar_t *ini, const wchar_t *sec, const ClientMeta *meta,
                           const ClientOffsets *o, const wchar_t *exePath) {
     if (!ini || !ini[0] || !sec || !meta) return FALSE;
@@ -2355,7 +2373,7 @@ static BOOL SaveOffsetsTo(const wchar_t *ini, const wchar_t *sec, const ClientMe
         GetExeSha256(exePath, sha, 80);
     }
     wchar_t expan[64] = L"";
-    if (wcscmp(sec, L"retail") == 0)
+    if (wcscmp(sec, L"retail") == 0 && g_expanPairsValid)
         _snwprintf(expan, 64, L"expan_pairs = 0x%02X%02X, 0x%02X%02X\r\n",
                    g_expanPairs[0][0], g_expanPairs[0][1],
                    g_expanPairs[1][0], g_expanPairs[1][1]);
@@ -2480,28 +2498,21 @@ static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
     const ClientMeta *meta = MetaForKind(k);
     if (!sec || !meta) return FALSE;
     ResolveIniSources();
-    wchar_t *savedPath = NULL;
+    IniSaveLock();
+    BOOL saved = FALSE;
     BOOL explicitChoice = g_injectAllowed || g_injectManualOff;
-    if (g_iniCachePath[0]) {
-        if (SaveOffsetsTo(g_iniCachePath, sec, meta, o, exePath)) {
-            savedPath = g_iniCachePath;
-            // 共用设置/版本标记固定在文件最上端 [settings]。
-            IniWriteSettingsEx(g_iniCachePath, g_injectAllowed, g_exitAfterGame, explicitChoice);
-        }
+    if (g_iniCachePath[0] && SaveOffsetsTo(g_iniCachePath, sec, meta, o, exePath)) {
+        saved = TRUE;
+        // 共用设置/版本标记固定在文件最上端 [settings]。
+        IniWriteSettingsEx(g_iniCachePath, g_injectAllowed, g_exitAfterGame, explicitChoice);
     }
-    // 同目录 ini 存在时同步写回（旧版发布包/手动覆盖都靠它自愈）。
-    if (g_iniUserPath[0] && GetFileAttributesW(g_iniUserPath) != INVALID_FILE_ATTRIBUTES) {
-        if (SaveOffsetsTo(g_iniUserPath, sec, meta, o, exePath)) {
-            // 两份都写成时沿用启动时选中的外部 ini；从内置配置启动则优先用缓存。
-            // 缓存没写成时，改读刚写好的同目录 ini。
-            if (!savedPath || (g_iniActivePath[0] && !g_iniActiveIsCache))
-                savedPath = g_iniUserPath;
-            IniWriteSettingsEx(g_iniUserPath, g_injectAllowed, g_exitAfterGame, explicitChoice);
-        }
+    if (!saved) {
+        IniSaveUnlock();
+        return FALSE;
     }
-    if (!savedPath) return FALSE;
-    InterlockedExchangePointer(&g_savedIniPath[k], savedPath);
-    PinLogW(L"ini saved source=%ls section=%ls", savedPath == g_iniCachePath ? L"cache" : L"file", sec);
+    InterlockedExchangePointer(&g_savedIniPath[k], g_iniCachePath);
+    PinLogW(L"ini saved source=cache section=%ls", sec);
+    IniSaveUnlock();
     return TRUE;
 }
 
@@ -2701,10 +2712,12 @@ static BOOL AnchorLocaleCalibrate(DWORD pid, ULONGLONG startFt, int target) {
         if (okBfs && (w || v)) { anchor = cands[i]; break; }
     }
     if (anchor) {
+        IniSaveLock();
         g_offRetail.locale_db_rva = anchor;
         wchar_t path[1024];
         BOOL have = GetProcessPath(pid, path, 1024);
         BOOL saved = SaveOffsets(CK_RETAIL, &g_offRetail, have ? path : NULL);
+        IniSaveUnlock();
         PinLog("anchor calib pid=%lu meta=0x%lX anchor=0x%lX saved=%d",
                (unsigned long)pid, (unsigned long)metaRva, (unsigned long)anchor, (int)saved);
     } else {
@@ -2805,7 +2818,7 @@ static DWORD WINAPI AnchorProbeThread(LPVOID p) {
 
 // 共用设置统一写在文件最上端的 [settings] 段；保存时顺带清掉旧格式散落在
 // 各客户端段里的 inject / inject_ver / exit_after_game。
-static BOOL IniWriteSettingsEx(const wchar_t *path, BOOL injectOn, BOOL exitOn, BOOL writeVer) {
+static BOOL IniWriteSettingsExImpl(const wchar_t *path, BOOL injectOn, BOOL exitOn, BOOL writeVer) {
     if (!path || !path[0]) return FALSE;
     char *data = NULL;
     long len = 0;
@@ -2908,6 +2921,13 @@ static BOOL IniWriteSettingsEx(const wchar_t *path, BOOL injectOn, BOOL exitOn, 
     }
     free(data);
     free(out);
+    return ok;
+}
+
+static BOOL IniWriteSettingsEx(const wchar_t *path, BOOL injectOn, BOOL exitOn, BOOL writeVer) {
+    IniSaveLock();
+    BOOL ok = IniWriteSettingsExImpl(path, injectOn, exitOn, writeVer);
+    IniSaveUnlock();
     return ok;
 }
 
@@ -3230,6 +3250,7 @@ static BOOL ScanAndSaveOffsets(HANDLE h, BYTE *base, ClientKind kind, const wcha
     ClientOffsets sc;
     BOOL scanOk = FALSE;
     if (saved) *saved = FALSE;
+    DWORD prevLoc = off->locale_db_rva;
     ULONGLONG scanEnd = GetTickCount64() + 5000;
     while (!scanOk && GetTickCount64() < scanEnd) {
         scanOk = ScanWowOffsets(h, base, &sc);
@@ -3239,8 +3260,13 @@ static BOOL ScanAndSaveOffsets(HANDLE h, BYTE *base, ClientKind kind, const wcha
         }
     }
     if (scanOk) {
+        // 扫描期间界面锚点校准线程可能已为当前进程找到新的 locale_db_rva：保留它；
+        // 否则扫描结果会把它清零（旧版本的锚点则照常清零，等待重新校准）。
+        IniSaveLock();
+        if (off->locale_db_rva != prevLoc) sc.locale_db_rva = off->locale_db_rva;
         *off = sc;
         BOOL sv = SaveOffsets(kind, &sc, havePath ? path : NULL);
+        IniSaveUnlock();
         if (saved) *saved = sv;
         PinLog("scan result kind=%d saved=%d", (int)kind, (int)sv);
     }
@@ -4063,6 +4089,7 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
             LogMsg(L"已抓取客户端偏移，请正常退出游戏，再次进入即可生效");
             PostToast(TOAST_OFFSETS_CAPTURED);
             VerifyUpdate(pid, (int)kind, 3, 2, 4, 4);
+            PinMarkRestart(pid);
             VerifyMarkLocale(pid, kind, path, havePath, FALSE);
             CloseHandle(h);
             return 0;
@@ -4135,6 +4162,7 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
                 LogMsg(L"客户端版本已变化，已重新抓取偏移：请正常退出游戏，再次进入即可生效");
                 PostToast(TOAST_CLIENT_UPDATED);
                 VerifyUpdate(pid, (int)kind, 3, 2, 4, 4);
+                PinMarkRestart(pid);
                 VerifyMarkLocale(pid, kind, path, havePath, FALSE);
                 CloseHandle(h);
                 return 0;
@@ -4255,6 +4283,7 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
             LogMsg(L"已抓取客户端偏移，请正常退出游戏，再次进入即可生效");
             PostToast(TOAST_OFFSETS_CAPTURED);
             VerifyUpdate(pid, (int)kind, 3, 2, 4, 4);
+            PinMarkRestart(pid);
             VerifyMarkLocale(pid, kind, path, havePath, FALSE);
             CloseHandle(h);
             return 0;
@@ -4336,8 +4365,10 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
     if (vScanned) {
         DWORD vOld = off->violence_rva;
         if (vOld != vScanned) {
+            IniSaveLock();
             ((ClientOffsets*)off)->violence_rva = vScanned;
             BOOL vsaved = SaveOffsets(kind, off, havePath ? path : NULL);
+            IniSaveUnlock();
             PinLog("violence scan pid=%lu rva=0x%lX (ini was 0x%lX) saved=%d",
                    (unsigned long)pid, (unsigned long)vScanned, (unsigned long)vOld, (int)vsaved);
         } else {
@@ -4453,8 +4484,10 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
             DWORD vFound = 0;
             if (TryScanViolenceRva(h, base, &vFound)) {
                 vRva = vFound;
+                IniSaveLock();
                 ((ClientOffsets*)off)->violence_rva = vRva;
                 BOOL vsaved = SaveOffsets(kind, off, havePath ? path : NULL);
+                IniSaveUnlock();
                 PinLog("violence scan pid=%lu rva=0x%lX saved=%d",
                        (unsigned long)pid, (unsigned long)vRva, (int)vsaved);
             } else {
@@ -4574,6 +4607,11 @@ static BOOL PinOnce(DWORD pid) {
             LeaveCriticalSection(&g_pinCS);
             return FALSE;
         }
+        // 已提示“已抓取/版本变化，重启游戏生效”：不重试本进程，等新进程。
+        if (g_pinPids[idx].needRestart) {
+            LeaveCriticalSection(&g_pinCS);
+            return FALSE;
+        }
         // 线程在跑、或失败退出后还没到重试间隔：不重起。
         if (g_pinPids[idx].active || now - g_pinPids[idx].lastTry < PIN_RETRY_MS) {
             LeaveCriticalSection(&g_pinCS);
@@ -4609,6 +4647,7 @@ static BOOL PinOnce(DWORD pid) {
         g_pinPids[idx].probeDone = FALSE;
         g_pinPids[idx].svcBirthBad = FALSE;
         g_pinPids[idx].antiSettled = FALSE;
+        g_pinPids[idx].needRestart = FALSE;
     }
     g_pinPids[idx].active = TRUE;
     g_pinPids[idx].lastTry = now;
@@ -5814,6 +5853,10 @@ static void ShowToastId(int id) {
         g_toastTitle = L"无法保存设置";
         g_toastBody = L"无法写入配置（%LOCALAPPDATA%\\CN-WoW Patcher）。本次仍会生效，下次启动不会保留。";
         break;
+    case TOAST_INI_UNWRITABLE:
+        g_toastTitle = L"配置文件不可写";
+        g_toastBody = L"无法创建或写入配置（%LOCALAPPDATA%\\CN-WoW Patcher）。请检查权限或杀软拦截，否则抓到的偏移无法保存。";
+        break;
     }
     if (!g_toast) {
         g_toast = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
@@ -5939,7 +5982,7 @@ static void ToggleInjectMode(void) {
     g_injectAllowed = on;
     g_injectManualOff = on ? FALSE : TRUE;
     InterlockedExchange(&g_injectRecommended, 0);  // 用户已手动选择，清掉推荐标记
-    const wchar_t *ini = g_iniActivePath[0] ? g_iniActivePath : g_iniCachePath;
+    const wchar_t *ini = g_iniCachePath;
     BOOL saved = IniWriteSettings(ini, on, g_exitAfterGame);
     PinLog("inject manual on=%d saved=%d ini=%ls", (int)on, (int)saved,
            (ini && ini[0]) ? ini : L"?");
@@ -5955,7 +5998,7 @@ static void ToggleExitAfterGame(void) {
         g_exitAt = 0;
         KillTimer(g_hwnd, TIMER_EXIT);
     }
-    const wchar_t *ini = g_iniActivePath[0] ? g_iniActivePath : g_iniCachePath;
+    const wchar_t *ini = g_iniCachePath;
     BOOL saved = IniWriteSettings(ini, g_injectAllowed, on);
     PinLog("exit_after_game manual on=%d saved=%d ini=%ls", (int)on, (int)saved,
            (ini && ini[0]) ? ini : L"?");
@@ -6739,6 +6782,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPWSTR lpCmdLine, int 
     InterlockedExchange(&g_expansionRng, (LONG)((GetTickCount64() ^ GetCurrentProcessId()) & 0xFFFFFFFF));
     LoadOffsets();
     LoadExpanPairs();
+    BOOL iniWritable = IniWriteProbe();
+    PinLog("ini write probe ok=%d path=%ls", (int)iniWritable,
+           g_iniCachePath[0] ? g_iniCachePath : L"?");
 
     WNDCLASSW wc = {0};
     wc.lpfnWndProc = MainWndProc;
@@ -6784,6 +6830,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPWSTR lpCmdLine, int 
     if (!hwnd) return 0;
     SetDarkTitle(hwnd);
     ShowWindow(hwnd, SW_SHOW);
+    if (!iniWritable) {
+        LogMsg(L"配置不可写：无法创建或写入 %ls",
+               g_iniCachePath[0] ? g_iniCachePath : L"%LOCALAPPDATA%\\CN-WoW Patcher");
+        PostToast(TOAST_INI_UNWRITABLE);
+    }
 
     {
         int sw = GetSystemMetrics(SM_CXSCREEN);
