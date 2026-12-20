@@ -1272,7 +1272,9 @@ static DWORD WINAPI FullScanThread(LPVOID p) {
             return 0;
         }
         // 两字节前缀一个候选都没有：可能是客户端格式变了，用单字节预筛重扫一次。
-        if (parsedWritten == 0 && parsedVerified == 0 && parsedWriteFailed == 0 &&
+        // 前缀配置缺失时 ScanRegion 本身已经走单字节路径，不要再重复扫一遍。
+        if (g_expanPairsValid &&
+            parsedWritten == 0 && parsedVerified == 0 && parsedWriteFailed == 0 &&
             parsedUnread == 0 && t2n == 0) {
             PinLog("scan pair miss pid=%lu, byte fallback", (unsigned long)j->pid);
             c = PatchPid(j->pid, j->target, &parsedWritten, &parsedVerified, &parsedWriteFailed,
@@ -4835,19 +4837,12 @@ static void PatchAll(void) {
     ULONGLONG scanWin = LocaleScanWindowMs();
     for (int i = 0; i < g_targetCount; i++) {
         ULONGLONG ageMs = g_targets[i].startTime ? (nowFile - g_targets[i].startTime) / 10000 : 0;
-        // 窗口结束仍未改到运行时表：记为“界面未读回”。g_done 可能已经先被
-        // 第一个循环标记，所以不能只在 !done 分支里设置。
-        if (ageMs >= scanWin && !g_targets[i].parsedDone)
-            VerifySetLocale(g_targets[i].pid, 3);
+        // 窗口到点不再仅凭时间判“界面未读回”：交给上面的 verifyOnly 只读探测
+        // 判定（槽位忙则 probe defer，下一轮再试）；探测完成前保持“检测中”。
         BOOL done = FALSE;
         for (int d = 0; d < g_doneN; d++) if (g_done[d] == g_targets[i].pid) { done = TRUE; break; }
-        if (!done) {
-            if (ageMs >= scanWin) {
-                if (g_doneN < MAX_PROC) g_done[g_doneN++] = g_targets[i].pid;
-                done = TRUE;
-            } else if (!g_targets[i].parsedDone) {
-                canScan[i] = TRUE;  // 还没写进运行时解析表：参与全量扫描轮转
-            }
+        if (!done && ageMs < scanWin && !g_targets[i].parsedDone) {
+            canScan[i] = TRUE;  // 还没写进运行时解析表：参与全量扫描轮转
         }
     }
     // 全量扫描慢（实测可达 25 秒），同一时间只跑一个；按 g_scanTurn 轮转，
