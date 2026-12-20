@@ -270,7 +270,7 @@ static int HasHashPairCluster(const unsigned char *buf, SIZE_T lo, SIZE_T hi,
 #define PATCH_ACTIVE_MS 20000
 #define PATCH_FULL_MS   10000
 #define PIN_RETRY_MS    1000  // pin 线程失败退出后的重试间隔
-// 单个客户端进程的硬上限：启动 2 分钟后不再读写它的内存。
+// 单个客户端进程的硬上限：启动 2 分钟后不再读写它的内存（暴力/审查持续监视除外）。
 // 唯一例外：patcher 启动时已在运行的进程，允许做一次只读状态重探测。
 #define PROC_MAX_MS 120000
 // ============================================================================
@@ -4026,6 +4026,298 @@ static void PinMarkAccessFail(DWORD pid, const char *stage, DWORD err) {
     VerifyMarkLocale(pid, kind, path, havePath, FALSE);
 }
 
+// 在 .text 里找一段现成的 mov al,1; ret（CVar 回调用）。
+static DWORD FindReturnTrueGadgetRva(HANDLE h, BYTE *base) {
+    PeSection text;
+    if (!GetPeSection(h, base, ".text", &text)) return 0;
+    BYTE *tx = ReadSection(h, base, &text);
+    if (!tx) return 0;
+    DWORD rva = 0;
+    for (DWORD i = 0; i + 3 <= text.size; i++) {
+        if (tx[i] == 0xB0 && tx[i + 1] == 0x01 && tx[i + 2] == 0xC3) {
+            rva = text.va + i;
+            break;
+        }
+    }
+    free(tx);
+    return rva;
+}
+
+// violenceLevel 的 CVar 对象在堆上，名字哈希是 FNV-1a64(小写)。进世界时注册的
+// 回调会在 zhCN/koKR 把运行时档位全局钳回 1。这里定位对象，把回调列表里每一项
+// 的 invoker（element+0x08）换成 .text 里现成的 mov al,1; ret：回调恒真返回、
+// 不再钳回；manager/闭包原样保留，退出清理路径不受影响。
+#define VIOLENCE_CVAR_HASH 0xb48b9da317a246f6ULL
+#define VIOLENCE_CVAR_NAME "violenceLevel"
+#define VIOLENCE_CVAR_NAME_LEN 13
+#define VIOLENCE_CVAR_ELEM_SIZE 0x28
+#define VIOLENCE_CVAR_MAX_ELEMS 1024
+
+static BOOL ViolenceCvarRead(HANDLE h, ULONGLONG obj, DWORD *outSize, ULONGLONG *outVec,
+                             ULONGLONG *outName) {
+    if (obj < 0x10000) return FALSE;
+    BYTE o[0xb0];
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(h, (PVOID)(ULONG_PTR)obj, o, sizeof(o), &got) || got != sizeof(o))
+        return FALSE;
+    if (*(const ULONGLONG*)(o + 0x68) != VIOLENCE_CVAR_HASH) return FALSE;
+    ULONGLONG namePtr = *(const ULONGLONG*)(o + 0x70);
+    ULONGLONG nameLen = *(const ULONGLONG*)(o + 0x78);
+    if (nameLen != VIOLENCE_CVAR_NAME_LEN || namePtr < 0x10000) return FALSE;
+    char nm[VIOLENCE_CVAR_NAME_LEN + 1] = {0};
+    if (!ReadProcessMemory(h, (PVOID)(ULONG_PTR)namePtr, nm, VIOLENCE_CVAR_NAME_LEN, &got) ||
+        got != VIOLENCE_CVAR_NAME_LEN)
+        return FALSE;
+    if (_strnicmp(nm, VIOLENCE_CVAR_NAME, VIOLENCE_CVAR_NAME_LEN) != 0) return FALSE;
+    DWORD sz = *(const DWORD*)(o + 0xa0);
+    DWORD cap = *(const DWORD*)(o + 0xa8);
+    ULONGLONG vec = *(const ULONGLONG*)(o + 0x98);
+    if (sz > VIOLENCE_CVAR_MAX_ELEMS || cap > 4096 || sz > cap) return FALSE;
+    if (sz && vec < 0x10000) return FALSE;
+    if (outSize) *outSize = sz;
+    if (outVec) *outVec = vec;
+    if (outName) *outName = namePtr;
+    return TRUE;
+}
+
+static ULONGLONG FindViolenceCvar(HANDLE h) {
+    const SIZE_T CH = 1024 * 1024;
+    BYTE *buf = (BYTE*)malloc(CH);
+    if (!buf) return 0;
+    ULONGLONG found = 0;
+    ULONG_PTR addr = 0x10000;
+    while (!found) {
+        MEMORY_BASIC_INFORMATION m;
+        if (!VirtualQueryEx(h, (BYTE*)addr, &m, sizeof(m))) break;
+        ULONG_PTR base = (ULONG_PTR)m.BaseAddress;
+        SIZE_T size = m.RegionSize;
+        if (!size) break;
+        ULONG_PTR next = base + size;
+        if (next <= addr) break;
+        addr = next;
+        if (m.State != MEM_COMMIT || m.Type != MEM_PRIVATE) continue;
+        if (m.Protect & (PAGE_GUARD | PAGE_NOACCESS)) continue;
+        DWORD p = m.Protect & 0xFF;
+        if (p != PAGE_READWRITE && p != PAGE_EXECUTE_READWRITE && p != PAGE_WRITECOPY &&
+            p != PAGE_EXECUTE_WRITECOPY)
+            continue;
+        for (SIZE_T off = 0; off < size && !found; off += CH) {
+            SIZE_T want = size - off;
+            if (want > CH) want = CH;
+            SIZE_T got = 0;
+            if (!ReadProcessMemory(h, (BYTE*)(base + off), buf, want, &got) ||
+                got < sizeof(ULONGLONG))
+                continue;
+            SIZE_T start = (SIZE_T)((0 - (base + off)) & 7);
+            for (SIZE_T i = start; i + 8 <= got; i += 8) {
+                if (*(const ULONGLONG*)(buf + i) != VIOLENCE_CVAR_HASH) continue;
+                ULONGLONG cand = (ULONGLONG)(base + off + i) - 0x68;
+                if (ViolenceCvarRead(h, cand, NULL, NULL, NULL)) {
+                    found = cand;
+                    break;
+                }
+            }
+        }
+        if (addr > 0x7fffffffffffULL) break;
+    }
+    free(buf);
+    return found;
+}
+
+static int ViolenceCvarDisarm(HANDLE h, BYTE *base, ULONGLONG obj, DWORD gadgetRva,
+                              DWORD *outSize) {
+    DWORD sz = 0;
+    ULONGLONG vec = 0, namePtr = 0;
+    if (!ViolenceCvarRead(h, obj, &sz, &vec, &namePtr)) return -1;
+    if (outSize) *outSize = sz;
+    if (!sz) return 0;
+    if (sz > VIOLENCE_CVAR_MAX_ELEMS) return -1;
+    ULONGLONG want = (ULONGLONG)(ULONG_PTR)(base + gadgetRva);
+    SIZE_T bytes = (SIZE_T)sz * VIOLENCE_CVAR_ELEM_SIZE;
+    BYTE *els = (BYTE*)malloc(bytes);
+    if (!els) return 0;
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(h, (PVOID)(ULONG_PTR)vec, els, bytes, &got) || got != bytes) {
+        free(els);
+        return -1;
+    }
+    int wr = 0;
+    for (DWORD i = 0; i < sz; i++) {
+        BYTE *el = els + (SIZE_T)i * VIOLENCE_CVAR_ELEM_SIZE;
+        if (*(const ULONGLONG*)el != namePtr) continue;
+        ULONGLONG inv = *(const ULONGLONG*)(el + 0x08);
+        ULONGLONG mgr = *(const ULONGLONG*)(el + 0x10);
+        ULONGLONG fun = *(const ULONGLONG*)(el + 0x18);
+        if (!fun) continue;
+        if (inv == want) continue;
+        if (inv < (ULONGLONG)(ULONG_PTR)base ||
+            inv >= (ULONGLONG)(ULONG_PTR)base + 0x10000000ULL) continue;
+        if (mgr < (ULONGLONG)(ULONG_PTR)base ||
+            mgr >= (ULONGLONG)(ULONG_PTR)base + 0x10000000ULL) continue;
+        ULONG_PTR at = (ULONG_PTR)(vec + (SIZE_T)i * VIOLENCE_CVAR_ELEM_SIZE + 0x08);
+        if (!WriteProcessMemory(h, (PVOID)at, &want, 8, &got) || got != 8) continue;
+        ULONGLONG back = 0;
+        if (ReadProcessMemory(h, (PVOID)at, &back, 8, NULL) && back == want) wr++;
+    }
+    free(els);
+    return wr;
+}
+
+typedef struct { DWORD pid; BYTE *base; DWORD rva; BOOL cvarDisarm; } ViolenceGuardArg;
+
+// 暴力档位会被客户端在进世界/重载 CVar 时反复钳回 1；监视不受 20 秒窗口
+// 与 2 分钟进程上限约束，一直持续到游戏进程退出。发现 CVar 回调注册后先把它
+// disarm（invoker 换成恒真 gadget），之后重载 CVar 不会再钳回；全局仍然每次
+// 只读 4 字节，不是 2 才补写。
+static void ViolenceWatchLoop(HANDLE h, DWORD pid, BYTE *base, DWORD vRva, LONG *vWrites,
+                              BOOL cvarDisarm) {
+    LONG vMiss = 0;
+    DWORD vVal = 2;
+    ULONGLONG vCvar = 0;
+    ULONGLONG vNextScan = 0;
+    DWORD vScanWait = 1000;
+    DWORD vGadget = 0;
+    ULONGLONG vGadgetNext = 0;
+    LONG vDisarms = 0;
+    BOOL vCvarLogged = FALSE;
+    BOOL vGadgetLogged = FALSE;
+    while (g_thrRunning) {
+        DWORD w = WaitForSingleObject(h, 1000);
+        if (w == WAIT_OBJECT_0) break;
+        if (w == WAIT_FAILED && ++vMiss > 5) { VerifySetViolence(pid, 3); break; }
+        if (!g_thrRunning) break;
+        if (cvarDisarm) {
+            // 仅 12.x 正式服/无限服：定位 violenceLevel CVar，回调注册后 disarm。
+            ULONGLONG nowTick = GetTickCount64();
+            DWORD csz = 0;
+            ULONGLONG vec = 0;
+            BOOL cvarOk = vCvar && ViolenceCvarRead(h, vCvar, &csz, &vec, NULL);
+            if (vCvar && !cvarOk) vCvar = 0;
+            if (!vCvar && nowTick >= vNextScan) {
+                vCvar = FindViolenceCvar(h);
+                if (vCvar) {
+                    vScanWait = 1000;
+                    cvarOk = ViolenceCvarRead(h, vCvar, &csz, &vec, NULL);
+                    if (cvarOk && !vCvarLogged) {
+                        PinLog("violence cvar pid=%lu obj=0x%llX callbacks=%lu",
+                               (unsigned long)pid, (unsigned long long)vCvar, (unsigned long)csz);
+                        vCvarLogged = TRUE;
+                    }
+                    if (!cvarOk) vCvar = 0;
+                } else {
+                    vNextScan = nowTick + vScanWait;
+                    if (vScanWait < 30000) vScanWait *= 2;
+                    if (vScanWait > 30000) vScanWait = 30000;
+                }
+            }
+            if (vCvar && csz > 0) {
+                if (!vGadget && nowTick >= vGadgetNext) {
+                    vGadget = FindReturnTrueGadgetRva(h, base);
+                    if (!vGadget) {
+                        vGadgetNext = nowTick + 30000;
+                        if (!vGadgetLogged) {
+                            PinLog("violence cvar gadget not found pid=%lu", (unsigned long)pid);
+                            vGadgetLogged = TRUE;
+                        }
+                    }
+                }
+                if (vGadget) {
+                    DWORD csz2 = 0;
+                    int wr = ViolenceCvarDisarm(h, base, vCvar, vGadget, &csz2);
+                    if (wr < 0) {
+                        vCvar = 0;
+                        vNextScan = nowTick + 1000;
+                    } else if (wr > 0) {
+                        vDisarms += wr;
+                        PinLog("violence cvar disarm pid=%lu obj=0x%llX callbacks=%lu patched=%d total=%ld gadget=0x%lX",
+                               (unsigned long)pid, (unsigned long long)vCvar,
+                               (unsigned long)csz2, wr, (long)vDisarms, (unsigned long)vGadget);
+                    }
+                }
+            }
+        }
+        DWORD vNow = 0;
+        if (!ReadProcessMemory(h, base + vRva, &vNow, 4, NULL)) {
+            if (++vMiss > 5) { VerifySetViolence(pid, 3); break; }
+            continue;
+        }
+        vMiss = 0;
+        if (vNow == 2) continue;
+        DWORD vOld = vNow;
+        if (!WriteFast(h, base + vRva, &vVal, sizeof(vVal))) {
+            VerifySetViolence(pid, 3);
+            continue;
+        }
+        if (vWrites) (*vWrites)++;
+        BOOL vOk = ReadProcessMemory(h, base + vRva, &vNow, 4, NULL) != 0;
+        VerifySetViolence(pid, vOk ? (vNow == 2 ? 1 : 2) : 3);
+        PinLog("violence relock pid=%lu old=%lu now=%lu writes=%ld",
+               (unsigned long)pid, (unsigned long)vOld, (unsigned long)vNow,
+               (long)(vWrites ? *vWrites : 0));
+    }
+}
+
+static DWORD WINAPI ViolenceGuardThread(LPVOID param) {
+    ViolenceGuardArg *a = (ViolenceGuardArg*)param;
+    if (!a) return 0;
+    DWORD pid = a->pid; BYTE *base = a->base; DWORD vRva = a->rva;
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE |
+                           PROCESS_VM_OPERATION | SYNCHRONIZE, FALSE, pid);
+    if (!h) {
+        PinLog("violence guard open fail pid=%lu", (unsigned long)pid);
+        VerifySetViolence(pid, 3);
+        free(a);
+        return 0;
+    }
+    if (RvaWritable(h, base, vRva, (DWORD)sizeof(DWORD)) == 0) {
+        PinLog("violence guard fail pid=%lu rva=0x%lX", (unsigned long)pid, (unsigned long)vRva);
+        VerifySetViolence(pid, 4);
+        CloseHandle(h);
+        free(a);
+        return 0;
+    }
+    DWORD vCur = 0;
+    BOOL vRd = ReadProcessMemory(h, base + vRva, &vCur, 4, NULL) != 0;
+    if (!vRd || vCur > 2) {
+        PinLog("violence stale pid=%lu rva=0x%lX cur=%lu", (unsigned long)pid,
+               (unsigned long)vRva, (unsigned long)vCur);
+        VerifySetViolence(pid, vRd ? 4 : 3);
+        CloseHandle(h);
+        free(a);
+        return 0;
+    }
+    LONG vWrites = 0;
+    DWORD vVal = 2;
+    if (vCur != 2 && WriteFast(h, base + vRva, &vVal, sizeof(vVal))) vWrites++;
+    DWORD vBack = 0;
+    BOOL vRead = ReadProcessMemory(h, base + vRva, &vBack, 4, NULL) != 0;
+    PinLog("violence pid=%lu rva=0x%lX writes=%ld cur=%lu read=%d",
+           (unsigned long)pid, (unsigned long)vRva, (long)vWrites,
+           (unsigned long)vBack, (int)vRead);
+    if (vRead && vBack == 2) {
+        LogMsg(L"暴力: 运行时档位已锁定为 2 (PID %lu)", (unsigned long)pid);
+        VerifySetViolence(pid, 1);
+    } else {
+        LogMsg(L"暴力: 运行时档位回读未通过 (PID %lu)", (unsigned long)pid);
+        VerifySetViolence(pid, vRead ? 2 : 3);
+    }
+    ViolenceWatchLoop(h, pid, base, vRva, &vWrites, a->cvarDisarm);
+    PinLog("violence pid=%lu final writes=%ld", (unsigned long)pid, (long)vWrites);
+    CloseHandle(h);
+    free(a);
+    return 0;
+}
+
+static void StartViolenceGuard(DWORD pid, BYTE *base, DWORD vRva, BOOL cvarDisarm) {
+    if (!vRva || !base) { VerifySetViolence(pid, 4); return; }
+    ViolenceGuardArg *a = (ViolenceGuardArg*)malloc(sizeof(*a));
+    if (!a) { VerifySetViolence(pid, 3); return; }
+    a->pid = pid; a->base = base; a->rva = vRva; a->cvarDisarm = cvarDisarm;
+    HANDLE t = CreateThread(NULL, 0, ViolenceGuardThread, a, 0, NULL);
+    if (t) CloseHandle(t);
+    else { free(a); VerifySetViolence(pid, 3); }
+}
+
 // 线程统一出口：释放去重记录的 active 标志。线程失败退出时记录保留，
 // 看门狗按 PIN_RETRY_MS 节流重试，而不是一次失败终身跳过。
 static DWORD WINAPI UncensorPinThread(LPVOID param) {
@@ -4230,7 +4522,7 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
                 PinLog("probe skip beyond cap pid=%lu age=%lldms",
                        (unsigned long)pid, (long long)ageMs);
                 VerifyUpdate(pid, (int)kind, 3, 5, 4, 4);
-                VerifySetViolence(pid, 4);
+                StartViolenceGuard(pid, base, off->violence_rva, kind == CK_RETAIL || kind == CK_FOREVER);
                 VerifyMarkLocale(pid, kind, path, havePath, FALSE);
                 CloseHandle(h);
                 return 0;
@@ -4253,19 +4545,9 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
             LogMsg(L"PID %lu: 已过写入窗口，当前反和谐状态 default=%d cvar=%d",
                    (unsigned long)pid, vDefault, vCvar);
             VerifyUpdate(pid, (int)kind, 1, 0, vDefault, vCvar);
-            // 窗口已过不写，但读一下当前暴力档位，供重开程序后的状态栏显示。
-            if (off->violence_rva) {
-                DWORD vnow = 0;
-                if (ReadProcessMemory(h, base + off->violence_rva, &vnow, 4, NULL)) {
-                    VerifySetViolence(pid, vnow == 2 ? 1 : 2);
-                    PinLog("probe violence pid=%lu rva=0x%lX val=%lu",
-                           (unsigned long)pid, (unsigned long)off->violence_rva, (unsigned long)vnow);
-                } else {
-                    VerifySetViolence(pid, 3);
-                }
-            } else {
-                VerifySetViolence(pid, 4);
-            }
+            // 暴力档位不受窗口和 2 分钟上限约束：始终启动持续监视，发现被
+            // 客户端钳回 1 就补写，直到游戏进程退出。
+            StartViolenceGuard(pid, base, off->violence_rva, kind == CK_RETAIL || kind == CK_FOREVER);
             VerifyMarkLocale(pid, kind, path, havePath, FALSE);  // 等只读扫描出结果再定 1/2/3
             CloseHandle(h);
             return 0;
@@ -4542,35 +4824,10 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
             LogMsg(L"暴力: 运行时档位回读未通过 (PID %lu)", (unsigned long)pid);
             VerifySetViolence(pid, vRead ? 2 : 3);
         }
-        // 暴力档位单独设置：固定地址的一个 DWORD，不套 2 分钟进程上限。
-        // 进世界时客户端会重新加载账户 CVar，把档位钳回 1（实测约启动后
-        // 10–40 秒）。每 5 秒看一眼等那次钳回；补写成功并回读为 2 后
-        // 直接停止监视，不再固定等 30 秒。
-        LONG vMiss = 0;
-        while (g_thrRunning) {
-            DWORD w = WaitForSingleObject(h, 5000);
-            if (w == WAIT_OBJECT_0) break;
-            if (w == WAIT_FAILED && ++vMiss > 5) break;
-            if (!g_thrRunning) break;
-            DWORD vNow = 0;
-            if (!ReadProcessMemory(h, base + vRva, &vNow, 4, NULL)) {
-                if (++vMiss > 5) break;
-                continue;
-            }
-            vMiss = 0;
-            if (vNow == 2) continue;           // 还没出现过钳回：继续等
-            DWORD vOld = vNow;
-            if (!WriteFast(h, base + vRva, &vVal, sizeof(vVal))) {
-                VerifySetViolence(pid, 3);
-                continue;
-            }
-            vWrites++;
-            BOOL vOk = ReadProcessMemory(h, base + vRva, &vNow, 4, NULL) != 0;
-            VerifySetViolence(pid, vOk ? (vNow == 2 ? 1 : 2) : 3);
-            PinLog("violence relock pid=%lu old=%lu now=%lu writes=%ld",
-                   (unsigned long)pid, (unsigned long)vOld, (unsigned long)vNow, (long)vWrites);
-            if (vOk && vNow == 2) break;      // 补写回读成功即收手，不设 30 秒等待
-        }
+        // 暴力档位单独设置：固定地址的一个 DWORD，不套 20 秒窗口 / 2 分钟上限。
+        // 进世界或重载 CVar 时客户端会反复钳回 1（实测不止一次，也可能很晚）；
+        // 监视线程会 disarm CVar 回调并持续到游戏进程退出，每次只读 4 字节。
+        ViolenceWatchLoop(h, pid, base, vRva, &vWrites, fullViews);
         PinLog("violence pid=%lu final writes=%ld", (unsigned long)pid, (long)vWrites);
     } else {
         VerifySetViolence(pid, 4);
@@ -5121,7 +5378,7 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor, B
 
     wchar_t violence[40] = L"";
     if (r->antiState == 1) {
-        if (r->vViolence == 1) { applicable++; ok++; wcscpy(violence, L"暴力√"); }
+        if (r->vViolence == 1) { applicable++; ok++; wcscpy(violence, L"暴力√（退出后失效）"); }
         else if (r->vViolence == 2) { applicable++; bad++; wcscpy(violence, L"暴力×"); }
         else if (r->vViolence == 3) { applicable++; unread++; wcscpy(violence, L"暴力×"); }
         else if (r->vViolence == 0) { applicable++; pending++; wcscpy(violence, L"暴力…"); }
@@ -5131,7 +5388,7 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor, B
     wcsncpy(line, who, 255); line[255] = 0;
     if (loc[0]) { wcscat(line, L" · "); wcscat(line, loc); }
     if (anti[0]) { wcscat(line, L" · "); wcscat(line, anti); }
-    if (violence[0]) { wcscat(line, L" · "); wcscat(line, violence); }
+    if (violence[0]) { wcscat(line, L"\n"); wcscat(line, violence); }
     wcsncpy(out, line, cap - 1); out[cap - 1] = 0;
 
     if (applicable == 0) *outColor = COL_GRAY;
@@ -5859,7 +6116,7 @@ static void ShowToastId(int id) {
         break;
     case TOAST_EXIT_ON:
         g_toastTitle = L"已开启自动退出";
-        g_toastBody = L"游戏正常运行 2 分钟后本程序自动退出。多开时其它客户端可能还没处理完，请谨慎开启。";
+        g_toastBody = L"游戏正常运行 2 分钟后本程序自动退出，退出后暴力档位不再维持。多开时请谨慎开启。";
         break;
     case TOAST_EXIT_OFF:
         g_toastTitle = L"已关闭自动退出";
@@ -6028,7 +6285,7 @@ static void ShowFeedbackMenu(HWND h) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     AppendMenuW(menu, MF_STRING | (g_exitAfterGame ? MF_CHECKED : 0),
-                IDM_EXIT_AFTER_GAME, L"游戏正常运行 2 分钟后退出");
+                IDM_EXIT_AFTER_GAME, L"游戏正常运行 2 分钟后退出（退出后暴力失效）");
     const wchar_t *injLabel = (!g_injectAllowed && g_injectRecommended)
                                   ? L"注入模式（建议开启）" : L"注入模式";
     AppendMenuW(menu, MF_STRING | (g_injectAllowed ? MF_CHECKED : 0),
