@@ -45,7 +45,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.40.0"
+#define APP_VER  L"v1.41.0"
 
 #define IDC_START_BTN  1003
 #define IDC_STATUS_DOT 1004
@@ -445,9 +445,8 @@ static BYTE *FindWowModuleBase(DWORD pid) {
     return base;
 }
 
-// Keep only the last 20 runs in the log (each run starts with "session start");
-// a 4 MB cap is a hard backstop. Prevents the log from
-// growing without bound.
+// Keep only the last 20 runs in the log (each run starts with "session start"),
+// total cap 4 MB. All scan/retry details are written.
 #define PIN_LOG_MAX_SESSIONS 20
 #define PIN_LOG_MAX_BYTES (4 * 1024 * 1024)
 
@@ -739,8 +738,8 @@ static void ResolveIniSources(void) {
         _snwprintf(g_iniCachePath, 1200, L"%ls\\%ls", dir, INI_FILE_NAME);
     ULONGLONG cacheT = IniFileTime(g_iniCachePath);
     if (cacheT) wcscpy(g_iniActivePath, g_iniCachePath);
-    PinLogW(L"ini cache=%ls", g_iniCachePath[0] ? g_iniCachePath : L"?");
-    PinLogW(L"ini source=%ls", g_iniActivePath[0] ? L"cache" : L"embedded");
+    PinLogW(L"ini cache=%ls source=%ls", g_iniCachePath[0] ? g_iniCachePath : L"?",
+            g_iniActivePath[0] ? L"cache" : L"embedded");
 }
 // Startup writability probe: detect an unwritable %LOCALAPPDATA% config folder /
 // ini early (permissions, read-only, antivirus blocking) instead of only failing
@@ -1328,7 +1327,6 @@ static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
     ResolveIniSources();
     if (!g_iniCachePath[0] || !SaveOffsetsTo(g_iniCachePath, sec, meta, o, exePath)) return FALSE;
     InterlockedExchangePointer(&g_savedIniPath[k], g_iniCachePath);
-    PinLogW(L"ini saved source=cache section=%ls", sec);
     return TRUE;
 }
 
@@ -1649,14 +1647,14 @@ static void PinMarkAccessFail(DWORD pid, const char *stage, DWORD err) {
 // PIN_RETRY_MS throttle instead of skipping the process for its lifetime.
 static DWORD WINAPI HarmonizePinThread(LPVOID param) {
     DWORD pid = (DWORD)(ULONG_PTR)param;
-    PinLog("-------------PID %5lu-------------", (unsigned long)pid);
+    PinLog("--- PID %lu ---", (unsigned long)pid);
     DWORD r = HarmonizePinThreadBody(pid);
     EnterCriticalSection(&g_pinCS);
     for (int i = 0; i < g_pinN; i++) {
         if (g_pinPids[i].pid == pid) { g_pinPids[i].active = FALSE; break; }
     }
     LeaveCriticalSection(&g_pinCS);
-    PinLog("-------------END %5lu-------------", (unsigned long)pid);
+    PinLog("--- END %lu ---", (unsigned long)pid);
     return r;
 }
 
@@ -1770,9 +1768,9 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
             wchar_t bver[64] = L"?", bsha[80] = L"?";
             if (ReadRecordedBuild(kind, bver, 64, bsha, 80))
                 PinLog("build pid=%lu version=%ls sha256=%ls (ini record)",
-                       (unsigned long)pid, bver, bsha);
+                        (unsigned long)pid, bver, bsha);
             else
-                PinLog("build pid=%lu version=? sha256=? (ini record missing; not computed)",
+                PinLog("build pid=%lu version=? (ini record missing; not computed)",
                        (unsigned long)pid);
         }
     }
@@ -3483,10 +3481,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPWSTR lpCmdLine, int 
         CloseHandle(instMutex);
         return 0;
     }
-    PinLog("session start pid=%lu", (unsigned long)GetCurrentProcessId());
     {
-        wchar_t self[1200];
-        if (GetModuleFileNameW(NULL, self, 1200)) PinLogW(L"module=%ls", self);
+        wchar_t self[1200] = L"?";
+        GetModuleFileNameW(NULL, self, 1200);
+        PinLogW(L"session start pid=%lu ver=%ls module=%ls",
+                (unsigned long)GetCurrentProcessId(), APP_VER, self);
     }
 
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
