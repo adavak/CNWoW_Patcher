@@ -74,7 +74,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.40.1"
+#define APP_VER  L"v1.41.0"
 
 #define IDC_START_BTN  1003
 #define IDC_STATUS_DOT 1004
@@ -1403,7 +1403,7 @@ static BYTE *FindWowModuleBase(DWORD pid) {
 }
 
 // 日志只保留最近 20 次运行（含当前；每次启动先写 "session start"），
-// 另有 4 MB 上限兜底，避免日志无限增长。
+// 总上限 4 MB。扫描/重试等细节全部写入。
 #define PIN_LOG_MAX_SESSIONS 20
 #define PIN_LOG_MAX_BYTES (4 * 1024 * 1024)
 
@@ -1540,7 +1540,6 @@ static void PinLogW(const wchar_t *fmt, ...) {
     }
     LeaveCriticalSection(&g_pinFileCS);
 }
-
 // ============================================================================
 // [06] INI 配置与持久化
 // ============================================================================
@@ -1725,8 +1724,8 @@ static void ResolveIniSources(void) {
         _snwprintf(g_iniCachePath, 1200, L"%ls\\%ls", dir, INI_FILE_NAME);
     ULONGLONG cacheT = IniFileTime(g_iniCachePath);
     if (cacheT) wcscpy(g_iniActivePath, g_iniCachePath);
-    PinLogW(L"ini cache=%ls", g_iniCachePath[0] ? g_iniCachePath : L"?");
-    PinLogW(L"ini source=%ls", g_iniActivePath[0] ? L"cache" : L"embedded");
+    PinLogW(L"ini cache=%ls source=%ls", g_iniCachePath[0] ? g_iniCachePath : L"?",
+            g_iniActivePath[0] ? L"cache" : L"embedded");
 }
 // 启动时可写性探测：提前发现 %LOCALAPPDATA% 配置目录/ini 不可写（权限、只读、
 // 杀软拦截），不必等首次扫描保存时才失败。只建/删探针临时文件、以写权限打开
@@ -2185,7 +2184,7 @@ static void LoadExpanPairs(void) {
         PinLog("expan_pairs t2=%02X%02X desc=%02X%02X",
                g_expanPairs[0][0], g_expanPairs[0][1], g_expanPairs[1][0], g_expanPairs[1][1]);
     else
-        PinLogW(L"expan_pairs missing/invalid: %ls (using byte scan)", buf);
+        PinLog("expan_pairs missing/invalid (using byte scan)");
 }
 
 static const wchar_t *SectionForKind(ClientKind k) {
@@ -2513,7 +2512,6 @@ static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
         return FALSE;
     }
     InterlockedExchangePointer(&g_savedIniPath[k], g_iniCachePath);
-    PinLogW(L"ini saved source=cache section=%ls", sec);
     IniSaveUnlock();
     return TRUE;
 }
@@ -3092,7 +3090,8 @@ static void IniReconcileOnUpdate(const wchar_t *path) {
             rewrite = TRUE;
     }
 
-    // 版本/段决策固定留一行日志：用户反馈“ini 被重置/注入没了”时靠它定位。
+    if (!rewrite) return;
+    // 只有改写或丢段时才留决策日志，避免每次启动多一行。
     {
         char appU[64] = "", keepU[96] = "";
         W2U8(appVer, appU, sizeof(appU));
@@ -3113,7 +3112,6 @@ static void IniReconcileOnUpdate(const wchar_t *path) {
                injVerValid ? "ok" : haveInjVer ? "bad" : "none",
                (int)rewrite, keepU[0] ? keepU : "-");
     }
-    if (!rewrite) return;
     for (int i = 0; i < INI_SECTION_COUNT; i++) {
         if (!presentSec[i] || keep[i]) continue;
         char secU[32] = "";
@@ -4251,9 +4249,10 @@ static void ViolenceWatchLoop(HANDLE h, DWORD pid, BYTE *base, DWORD vRva, LONG 
         if (vWrites) (*vWrites)++;
         BOOL vOk = ReadProcessMemory(h, base + vRva, &vNow, 4, NULL) != 0;
         VerifySetViolence(pid, vOk ? (vNow == 2 ? 1 : 2) : 3);
-        PinLog("violence relock pid=%lu old=%lu now=%lu writes=%ld",
-               (unsigned long)pid, (unsigned long)vOld, (unsigned long)vNow,
-               (long)(vWrites ? *vWrites : 0));
+        LONG wc = vWrites ? *vWrites : 0;
+        if (wc <= 3 || (wc % 10) == 0)
+            PinLog("violence relock pid=%lu old=%lu now=%lu writes=%ld",
+                   (unsigned long)pid, (unsigned long)vOld, (unsigned long)vNow, (long)wc);
     }
 }
 
@@ -4322,14 +4321,14 @@ static void StartViolenceGuard(DWORD pid, BYTE *base, DWORD vRva, BOOL cvarDisar
 // 看门狗按 PIN_RETRY_MS 节流重试，而不是一次失败终身跳过。
 static DWORD WINAPI UncensorPinThread(LPVOID param) {
     DWORD pid = (DWORD)(ULONG_PTR)param;
-    PinLog("-------------PID %5lu-------------", (unsigned long)pid);
+    PinLog("--- PID %lu ---", (unsigned long)pid);
     DWORD r = UncensorPinThreadBody(pid);
     EnterCriticalSection(&g_pinCS);
     for (int i = 0; i < g_pinN; i++) {
         if (g_pinPids[i].pid == pid) { g_pinPids[i].active = FALSE; break; }
     }
     LeaveCriticalSection(&g_pinCS);
-    PinLog("-------------END %5lu-------------", (unsigned long)pid);
+    PinLog("--- END %lu ---", (unsigned long)pid);
     return r;
 }
 
@@ -4494,9 +4493,9 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
             wchar_t bver[64] = L"?", bsha[80] = L"?";
             if (ReadRecordedBuild(kind, bver, 64, bsha, 80))
                 PinLog("build pid=%lu version=%ls sha256=%ls (ini record)",
-                       (unsigned long)pid, bver, bsha);
+                        (unsigned long)pid, bver, bsha);
             else
-                PinLog("build pid=%lu version=? sha256=? (ini record missing; not computed)",
+                PinLog("build pid=%lu version=? (ini record missing; not computed)",
                        (unsigned long)pid);
         }
     }
@@ -7037,10 +7036,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPWSTR lpCmdLine, int 
         CloseHandle(instMutex);
         return 0;
     }
-    PinLog("session start pid=%lu", (unsigned long)GetCurrentProcessId());
     {
-        wchar_t self[1200];
-        if (GetModuleFileNameW(NULL, self, 1200)) PinLogW(L"module=%ls", self);
+        wchar_t self[1200] = L"?";
+        GetModuleFileNameW(NULL, self, 1200);
+        PinLogW(L"session start pid=%lu ver=%ls module=%ls",
+                (unsigned long)GetCurrentProcessId(), APP_VER, self);
     }
 
     HMODULE u32 = GetModuleHandleW(L"user32.dll");

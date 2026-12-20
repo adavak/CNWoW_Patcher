@@ -25,6 +25,8 @@ static void check(int cond, const char *name) {
 }
 
 int main(void) {
+    // 自测不写真实用户日志（也不触发 TrimPinLog）。
+    g_pinLog = _wfopen(L"NUL", L"w");
     InitializeCriticalSection(&g_logCS);
     InitializeCriticalSection(&g_patchCS);
     InitializeCriticalSection(&g_pinCS);
