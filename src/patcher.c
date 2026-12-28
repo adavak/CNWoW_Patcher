@@ -74,7 +74,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.41.0"
+#define APP_VER  L"v1.42.0"
 
 #define IDC_START_BTN  1003
 #define IDC_STATUS_DOT 1004
@@ -283,6 +283,12 @@ static BOOL ProcExistedBeforeApp(ULONGLONG procStartFt) {
 }
 // 服务对象里 overrideArchive 数值三元组的默认偏移（12.x 布局）。
 #define DEFAULT_SVC_VALUE_OFF 0x120
+// 12.x 服务对象布局：名称 overrideArchive 从 +0x88 起，默认值三元组只能落在名称
+// 之后、字符串槽 0x160 之前的 4 字节对齐位置，且前一槽（voff-8）是指向共享
+// "1"/"0" 字面量的字符串视图。邻堆里同形的 (1.0f,1,1) 数据不算（曾把版本字符串
+// 附近的假三元组扫成 voff=0x230 写进 ini）。
+#define SVC_VOFF_MIN 0x98
+#define SVC_VOFF_MAX 0x154
 static ULONGLONG LocaleScanWindowMs(void);
 static struct {
     DWORD pid;
@@ -1969,8 +1975,48 @@ static BOOL TryScanViolenceRva(HANDLE h, BYTE *base, DWORD *out) {
 }
 
 #define CT_CAP (1u << 22)
+// voff 必须落在 [SVC_VOFF_MIN, SVC_VOFF_MAX]、4 字节对齐，且前一槽是指向 "1"/"0"
+// 字面量的字符串视图指针；否则视为假偏移（来自旧 ini 或邻堆同形数据）。
+static BOOL SvcValueOffUsable(HANDLE h, ULONG_PTR obj, DWORD voff) {
+    if (!obj || voff < SVC_VOFF_MIN || voff > SVC_VOFF_MAX || (voff & 3)) return FALSE;
+    ULONGLONG p = 0;
+    if (!ReadProcessMemory(h, (PVOID)(obj + voff - 8), &p, 8, NULL)) return FALSE;
+    if (p < 0x10000ULL || p >= 0x0001000000000000ULL) return FALSE;
+    char sb[2] = {0, 0};
+    if (!ReadProcessMemory(h, (PVOID)(ULONG_PTR)p, sb, 2, NULL)) return FALSE;
+    return sb[1] == 0 && (sb[0] == '1' || sb[0] == '0');
+}
+// 实际读取/写入用的三元组偏移：fullViews 下先校验，不合法回退默认值。
+static DWORD SvcEffectiveValueOff(HANDLE h, ULONGLONG svcObj, DWORD voff, BOOL fullViews) {
+    if (!voff) voff = DEFAULT_SVC_VALUE_OFF;
+    if (fullViews && svcObj && !SvcValueOffUsable(h, (ULONG_PTR)svcObj, voff))
+        return DEFAULT_SVC_VALUE_OFF;
+    return voff;
+}
 static SIZE_T ReadObjPrefix(HANDLE h, ULONGLONG addr, BYTE *buf, SIZE_T cap);
 static BOOL ObjHasName(HANDLE h, const BYTE *buf, SIZE_T got);
+// 配置偏移一致性校验（与扫描同一套规则，不做全量扫描）：
+//   sig_rva 处是 sete bl (0F 94 C3)；其后 0x200 字节内第一条存默认值的
+//   mov [rip+disp32], bl (88 1D) 的目标必须等于 uncensor_rva；
+//   svc_rva 必须等于 uncensor_rva - 0xB8 且 8 字节对齐，两点都在可写节。
+// 防止 ini 半过期（sig 碰巧还在、uncensor/svc 却是不配套的旧值）时照写错地址。
+static BOOL VerifyConfiguredOffsets(HANDLE h, BYTE *base, DWORD sigRva, DWORD uncRva,
+                                    DWORD svcRva, BOOL *sigOk) {
+    if (sigOk) *sigOk = FALSE;
+    if (!sigRva || !uncRva || !svcRva) return FALSE;
+    BYTE win[0x203];
+    SIZE_T got = ReadObjPrefix(h, (ULONGLONG)(ULONG_PTR)(base + sigRva), win, sizeof(win));
+    if (got < 3 || win[0] != 0x0F || win[1] != 0x94 || win[2] != 0xC3) return FALSE;
+    if (sigOk) *sigOk = TRUE;
+    if (uncRva < 0xB8 || svcRva != uncRva - 0xB8 || (svcRva & 7)) return FALSE;
+    if (RvaWritable(h, base, uncRva, 1) != 1 || RvaWritable(h, base, svcRva, 8) != 1) return FALSE;
+    for (SIZE_T k = 3; k + 6 <= got && k + 6 <= 0x200; k++) {
+        if (win[k] != 0x88 || win[k + 1] != 0x1D) continue;
+        int d = *(const int*)(win + k + 2);
+        return (DWORD)(sigRva + (DWORD)k + 6 + (DWORD)d) == uncRva;
+    }
+    return FALSE;
+}
 static BOOL ScanWowOffsets(HANDLE h, BYTE *base, ClientOffsets *out) {
     memset(out, 0, sizeof(*out));
     PeSection text, rdata, data, rodata;
@@ -2094,16 +2140,23 @@ static BOOL ScanWowOffsets(HANDLE h, BYTE *base, ClientOffsets *out) {
         if (got >= 0x18 && ObjHasName(h, obj, got)) {
             nameFound = TRUE;
             DWORD namePos = 0;
-            DWORD start = 0;
-            if (MemFind(obj, (DWORD)got, "overrideArchive", &namePos)) start = namePos;
-            for (DWORD k = start; k + 12 <= got; k++) {
-                if (*(DWORD*)(obj + k) == 0x3F800000 &&
-                    *(DWORD*)(obj + k + 4) == 1 &&
-                    *(DWORD*)(obj + k + 8) == 1) {
-                    svcValueOff = k;
-                    tripleFound = TRUE;
-                    break;
-                }
+            DWORD start = SVC_VOFF_MIN;
+            if (MemFind(obj, (DWORD)got, "overrideArchive", &namePos) &&
+                namePos + 15 > start)
+                start = namePos + 15;  // 名称之后才是默认值字段
+            DWORD cand = 0;
+            BOOL multi = FALSE;
+            for (DWORD k = (start + 3) & ~3u; k <= SVC_VOFF_MAX && k + 12 <= got; k += 4) {
+                if (*(DWORD*)(obj + k) != 0x3F800000 ||
+                    *(DWORD*)(obj + k + 4) != 1 ||
+                    *(DWORD*)(obj + k + 8) != 1) continue;
+                if (!SvcValueOffUsable(h, (ULONG_PTR)svcPtr, k)) continue;
+                if (cand) { multi = TRUE; break; }
+                cand = k;
+            }
+            if (cand && !multi) {
+                svcValueOff = cand;
+                tripleFound = TRUE;
             }
             if (!tripleFound) {
                 BYTE tb[12];
@@ -3494,6 +3547,16 @@ static int SvcNormalizeObject(HANDLE h, ULONGLONG svcObj, DWORD voff, ULONGLONG 
     if (!svcObj) return ANTI_DETAIL_NO_OBJECT;
     // 偏移可能来自 ini（本次不扫描），写入线程会在服务对象就绪前启动。
     if (!voff) voff = DEFAULT_SVC_VALUE_OFF;
+    // fullViews 下 voff 先过结构校验：旧 ini 里的假偏移回退默认 0x120，
+    // 两处都不过则跳过三元组写入（主视图 +0x10/+0x14 归零不受影响）。
+    BOOL voffOk = TRUE;
+    if (fullViews) {
+        voffOk = SvcValueOffUsable(h, (ULONG_PTR)svcObj, voff);
+        if (!voffOk) {
+            voff = DEFAULT_SVC_VALUE_OFF;
+            voffOk = SvcValueOffUsable(h, (ULONG_PTR)svcObj, voff);
+        }
+    }
     // 12.x 的主判据是 +0x10/+0x14 的 bool 对（浮点视图/整数视图）；+voff
     // 三元组只在布局匹配时作为附加视图写入，布局不符也不会挡住 +0x14 的归零。
     DWORD pair[2] = { 0, 0 };
@@ -3514,7 +3577,7 @@ static int SvcNormalizeObject(HANDLE h, ULONGLONG svcObj, DWORD voff, ULONGLONG 
     if (tripleRead) {
         BOOL atOne = (cur[0] == 0x3F800000 && cur[1] == 1 && cur[2] == 1);
         BOOL atZero = (cur[0] == 0 && cur[1] == 0 && cur[2] == 0);
-        tripleOk = atOne || atZero;
+        tripleOk = (atOne || atZero) && voffOk;
     }
     int detail = 0;
     if (fullViews) {
@@ -3606,7 +3669,7 @@ static DWORD WINAPI SvcProbeThread(LPVOID param) {
             // 诊断：对象首次可读时的旧值，以及当时默认值字节是多少。
             DWORD oldv[3] = { 0 };
             SIZE_T got = 0;
-            DWORD voff = a->svcValueOff ? a->svcValueOff : DEFAULT_SVC_VALUE_OFF;
+            DWORD voff = SvcEffectiveValueOff(h, svcObj, a->svcValueOff, a->fullViews);
             BOOL haveOld = FALSE;
             unsigned char db = 0;
             BOOL haveDb = FALSE;
@@ -3615,7 +3678,7 @@ static DWORD WINAPI SvcProbeThread(LPVOID param) {
                           && got == sizeof(oldv);
                 haveDb = a->defaultRva && ReadProcessMemory(h, a->base + a->defaultRva, &db, 1, NULL);
             }
-            SvcNormalizeObject(h, svcObj, a->svcValueOff, &zeroStr, a->fullViews);
+            SvcNormalizeObject(h, svcObj, voff, &zeroStr, a->fullViews);
             ULONGLONG now = GetTickCount64();
             if (!hit) {
                 hit = TRUE;
@@ -3648,11 +3711,11 @@ static DWORD WINAPI SvcProbeThread(LPVOID param) {
         int settledDefault = 3, settledCvar = 3;
         unsigned char settledDb = 0;
         DWORD settledVal[3] = { 0 };
-        DWORD voff = a->svcValueOff ? a->svcValueOff : DEFAULT_SVC_VALUE_OFF;
         if (ReadProcessMemory(h, a->base + a->defaultRva, &settledDb, 1, NULL))
             settledDefault = (settledDb == 0) ? 1 : 2;
         ULONGLONG svcNow = RealSvcPtr(h, a->base, a->svcRva);
         if (svcNow) {
+            DWORD voff = SvcEffectiveValueOff(h, svcNow, a->svcValueOff, a->fullViews);
             SIZE_T got = 0;
             if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcNow + voff, settledVal,
                                   sizeof(settledVal), &got) && got == sizeof(settledVal))
@@ -4436,27 +4499,27 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
             return 0;
         }
     }
-    // 版本保护：注册代码处应为 sete bl (0F 94 C3)。.text 在启动早期是加密的
-    // （实测约 190ms 才解密，期间还会短暂不可读），不能只查一瞬间：
-    // 轮询到解密后再校验。exe 版本变了（更新或回退）直接重扫。
+    // 版本保护：注册代码处应为 sete bl (0F 94 C3)，且存默认值指令的目标和 svc 槽
+    // 都要与 ini 里的 uncensor_rva / svc_rva 配套（见 VerifyConfiguredOffsets）。
+    // .text 在启动早期是加密的（实测约 190ms 才解密，期间还会短暂不可读），不能只
+    // 查一瞬间：轮询到解密后再校验。exe 版本变了（更新或回退）直接重扫。
     {
         DWORD sigRva = off->sig_rva;
-        BOOL ok = FALSE;
+        BOOL ok = FALSE, sigOk = FALSE;
         ULONGLONG sigEnd = GetTickCount64() + 2500;
         while (GetTickCount64() < sigEnd) {
-            unsigned char sig[3] = { 0 };
-            SIZE_T got = 0;
-            if (ReadProcessMemory(h, base + sigRva, sig, 3, &got) && got == 3 &&
-                sig[0] == 0x0F && sig[1] == 0x94 && sig[2] == 0xC3) {
-                ok = TRUE;
-                break;
-            }
+            ok = VerifyConfiguredOffsets(h, base, sigRva, off->uncensor_rva, off->svc_rva, &sigOk);
+            if (ok) break;
             if (WaitForSingleObject(h, 10) == WAIT_OBJECT_0) break;
         }
+        if (sigOk && !ok)
+            PinLog("config verify fail pid=%lu sig=0x%lX u=0x%lX svc=0x%lX",
+                   (unsigned long)pid, (unsigned long)sigRva, (unsigned long)off->uncensor_rva,
+                   (unsigned long)off->svc_rva);
         if (buildChanged || !ok) {
             // 客户端版本变化或偏移失效：自动重扫新版本并写回 ini（自更新开着时会走到）。
             PinLog("rescan begin kind=%d pid=%lu%s", (int)kind, (unsigned long)pid,
-                   buildChanged ? " (build changed)" : "");
+                   buildChanged ? " (build changed)" : (sigOk ? " (offset mismatch)" : ""));
             BOOL saved = FALSE;
             BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off, &saved);
             if (!scanOk) {
@@ -4536,6 +4599,7 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
             ULONGLONG svcObj = RealSvcPtr(h, base, off->svc_rva);
             if (svcObj) {
                 SIZE_T got = 0;
+                voff = SvcEffectiveValueOff(h, svcObj, voff, kind == CK_RETAIL || kind == CK_FOREVER);
                 if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff, cur, sizeof(cur), &got) && got == sizeof(cur))
                     vCvar = (cur[0] == 0 && cur[1] == 0 && cur[2] == 0) ? 1 : 2;
             }
@@ -4756,6 +4820,7 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
     ULONGLONG svcObj = RealSvcPtr(h, base, off->svc_rva);
     if (svcObj) {
         SIZE_T got = 0;
+        voff = SvcEffectiveValueOff(h, svcObj, voff, fullViews);
         if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff, cur, sizeof(cur), &got) && got == sizeof(cur))
             vCvar = (cur[0] == 0 && cur[1] == 0 && cur[2] == 0) ? 1 : 2;
     }
