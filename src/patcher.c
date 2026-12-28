@@ -45,7 +45,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.41.0"
+#define APP_VER  L"v1.42.0"
 
 #define IDC_START_BTN  1003
 #define IDC_STATUS_DOT 1004
@@ -106,6 +106,13 @@ static CRITICAL_SECTION g_pinCS;
 #define PIN_RETRY_MS    1000  // retry interval after a pin thread fails
 // Default offset of the overrideArchive numeric triple inside the service object (12.x layout).
 #define DEFAULT_SVC_VALUE_OFF 0x120
+// 12.x service-object layout: the name overrideArchive starts at +0x88, so the
+// default-value triple can only sit at a 4-byte aligned offset between the end
+// of the name and the string slot 0x160, and the slot before it (voff-8) is a
+// string-view pointer to the shared "1"/"0" literal. Look-alike (1.0f,1,1)
+// data in neighbouring heap does not count.
+#define SVC_VOFF_MIN 0x98
+#define SVC_VOFF_MAX 0x154
 typedef struct {
     DWORD pid;
     ULONGLONG start;
@@ -891,8 +898,52 @@ static BOOL MemFind(const BYTE *buf, DWORD size, const char *needle, DWORD *pos)
 }
 
 #define CT_CAP (1u << 22)
+// voff must be in [SVC_VOFF_MIN, SVC_VOFF_MAX], 4-byte aligned, and the qword
+// before it must point to a "1"/"0" literal (string-view slot). Anything else
+// is a fake offset (stale ini or neighbouring look-alike data).
+static BOOL SvcValueOffUsable(HANDLE h, ULONG_PTR obj, DWORD voff) {
+    if (!obj || voff < SVC_VOFF_MIN || voff > SVC_VOFF_MAX || (voff & 3)) return FALSE;
+    ULONGLONG p = 0;
+    if (!ReadProcessMemory(h, (PVOID)(obj + voff - 8), &p, 8, NULL)) return FALSE;
+    if (p < 0x10000ULL || p >= 0x0001000000000000ULL) return FALSE;
+    char sb[2] = {0, 0};
+    if (!ReadProcessMemory(h, (PVOID)(ULONG_PTR)p, sb, 2, NULL)) return FALSE;
+    return sb[1] == 0 && (sb[0] == '1' || sb[0] == '0');
+}
+// Effective triple offset for reads/writes: validated under fullViews, falling
+// back to the default on a fake value.
+static DWORD SvcEffectiveValueOff(HANDLE h, ULONGLONG svcObj, DWORD voff, BOOL fullViews) {
+    if (!voff) voff = DEFAULT_SVC_VALUE_OFF;
+    if (fullViews && svcObj && !SvcValueOffUsable(h, (ULONG_PTR)svcObj, voff))
+        return DEFAULT_SVC_VALUE_OFF;
+    return voff;
+}
 static SIZE_T ReadObjPrefix(HANDLE h, ULONGLONG addr, BYTE *buf, SIZE_T cap);
 static BOOL ObjHasName(HANDLE h, const BYTE *buf, SIZE_T got);
+// Configured-offset consistency check (same rules as the scan, no full scan):
+//   sig_rva holds sete bl (0F 94 C3); the first default-value store
+//   mov [rip+disp32], bl (88 1D) within the next 0x200 bytes must target
+//   uncensor_rva; svc_rva must equal uncensor_rva - 0xB8, 8-byte aligned, and
+//   both must be in writable sections.
+// Guards against a half-stale ini (signature still matches while uncensor/svc
+// are stale values) writing to the wrong address.
+static BOOL VerifyConfiguredOffsets(HANDLE h, BYTE *base, DWORD sigRva, DWORD uncRva,
+                                    DWORD svcRva, BOOL *sigOk) {
+    if (sigOk) *sigOk = FALSE;
+    if (!sigRva || !uncRva || !svcRva) return FALSE;
+    BYTE win[0x203];
+    SIZE_T got = ReadObjPrefix(h, (ULONGLONG)(ULONG_PTR)(base + sigRva), win, sizeof(win));
+    if (got < 3 || win[0] != 0x0F || win[1] != 0x94 || win[2] != 0xC3) return FALSE;
+    if (sigOk) *sigOk = TRUE;
+    if (uncRva < 0xB8 || svcRva != uncRva - 0xB8 || (svcRva & 7)) return FALSE;
+    if (RvaWritable(h, base, uncRva, 1) != 1 || RvaWritable(h, base, svcRva, 8) != 1) return FALSE;
+    for (SIZE_T k = 3; k + 6 <= got && k + 6 <= 0x200; k++) {
+        if (win[k] != 0x88 || win[k + 1] != 0x1D) continue;
+        int d = *(const int*)(win + k + 2);
+        return (DWORD)(sigRva + (DWORD)k + 6 + (DWORD)d) == uncRva;
+    }
+    return FALSE;
+}
 static BOOL ScanWowOffsets(HANDLE h, BYTE *base, ClientOffsets *out) {
     memset(out, 0, sizeof(*out));
     PeSection text, rdata, data, rodata;
@@ -1011,16 +1062,21 @@ static BOOL ScanWowOffsets(HANDLE h, BYTE *base, ClientOffsets *out) {
         SIZE_T got = ReadObjPrefix(h, svcPtr, obj, sizeof(obj));
         if (got >= 0x18 && ObjHasName(h, obj, got)) {
             DWORD namePos = 0;
-            DWORD start = 0;
-            if (MemFind(obj, (DWORD)got, "overrideArchive", &namePos)) start = namePos;
-            for (DWORD k = start; k + 12 <= got; k++) {
-                if (*(DWORD*)(obj + k) == 0x3F800000 &&
-                    *(DWORD*)(obj + k + 4) == 1 &&
-                    *(DWORD*)(obj + k + 8) == 1) {
-                    svcValueOff = k;
-                    break;
-                }
+            DWORD start = SVC_VOFF_MIN;
+            if (MemFind(obj, (DWORD)got, "overrideArchive", &namePos) &&
+                namePos + 15 > start)
+                start = namePos + 15;  // the default-value field follows the name
+            DWORD cand = 0;
+            BOOL multi = FALSE;
+            for (DWORD k = (start + 3) & ~3u; k <= SVC_VOFF_MAX && k + 12 <= got; k += 4) {
+                if (*(DWORD*)(obj + k) != 0x3F800000 ||
+                    *(DWORD*)(obj + k + 4) != 1 ||
+                    *(DWORD*)(obj + k + 8) != 1) continue;
+                if (!SvcValueOffUsable(h, (ULONG_PTR)svcPtr, k)) continue;
+                if (cand) { multi = TRUE; break; }
+                cand = k;
             }
+            if (cand && !multi) svcValueOff = cand;
             if (!svcValueOff) {
                 BYTE tb[12];
                 SIZE_T tg = ReadObjPrefix(h, (ULONGLONG)(ULONG_PTR)svcPtr + DEFAULT_SVC_VALUE_OFF, tb, sizeof(tb));
@@ -1508,6 +1564,14 @@ static int SvcNormalizeObject(HANDLE h, ULONGLONG svcObj, DWORD voff, ULONGLONG 
     // Validate that +voff holds a value triple (0.0/0/0 or 1.0/1/1) before
     // writing; a wrong object can contain pointers there (5.5.4 crash at 1 s).
     if (!voff) voff = DEFAULT_SVC_VALUE_OFF;
+    // fullViews (12.x): a fake voff from an old ini (neighbouring look-alike
+    // triple) falls back to the default 0x120; if neither passes the layout
+    // check, skip instead of writing elsewhere.
+    if (fullViews && !SvcValueOffUsable(h, (ULONG_PTR)svcObj, voff)) {
+        if (!SvcValueOffUsable(h, (ULONG_PTR)svcObj, DEFAULT_SVC_VALUE_OFF))
+            return ANTI_DETAIL_TRIPLE;
+        voff = DEFAULT_SVC_VALUE_OFF;
+    }
     DWORD cur[3] = {0};
     BYTE *curPtr = (BYTE*)(ULONG_PTR)svcObj + voff;
     BOOL tripleRead = ReadProcessMemory(h, curPtr, cur, sizeof(cur), &got) && got == sizeof(cur);
@@ -1719,26 +1783,28 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
         ShowIniSaveWarn();
     }
     DWORD rva = off->uncensor_rva;
-    // Version guard: the registration code must contain sete bl (0F 94 C3).
-    // .text is encrypted early in startup (~190 ms) and briefly unreadable, so
-    // poll until it is decrypted; only skip after the timeout still mismatches.
+    // Version guard: the registration code must contain sete bl (0F 94 C3) and
+    // the default-value store target / svc slot must pair with the uncensor and
+    // svc RVAs recorded in the ini (see VerifyConfiguredOffsets). .text is
+    // encrypted early in startup (~190 ms) and briefly unreadable, so poll until
+    // it is decrypted; only skip after the timeout still mismatches.
     {
         DWORD sigRva = off->sig_rva;
-        BOOL ok = FALSE;
+        BOOL ok = FALSE, sigOk = FALSE;
         ULONGLONG sigEnd = GetTickCount64() + 2500;
         while (GetTickCount64() < sigEnd) {
-            unsigned char sig[3] = { 0 };
-            SIZE_T got = 0;
-            if (ReadProcessMemory(h, base + sigRva, sig, 3, &got) && got == 3 &&
-                sig[0] == 0x0F && sig[1] == 0x94 && sig[2] == 0xC3) {
-                ok = TRUE;
-                break;
-            }
+            ok = VerifyConfiguredOffsets(h, base, sigRva, off->uncensor_rva, off->svc_rva, &sigOk);
+            if (ok) break;
             if (WaitForSingleObject(h, 10) == WAIT_OBJECT_0) break;
         }
+        if (sigOk && !ok)
+            PinLog("config verify fail pid=%lu sig=0x%lX u=0x%lX svc=0x%lX",
+                   (unsigned long)pid, (unsigned long)sigRva, (unsigned long)off->uncensor_rva,
+                   (unsigned long)off->svc_rva);
         if (!ok) {
             // Stale offsets after a client update: rescan and write the ini back.
-            PinLog("rescan begin kind=%d pid=%lu", (int)kind, (unsigned long)pid);
+            PinLog("rescan begin kind=%d pid=%lu%s", (int)kind, (unsigned long)pid,
+                   sigOk ? " (offset mismatch)" : "");
             BOOL saved = FALSE;
             BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off, &saved);
             if (!scanOk) {
@@ -1800,6 +1866,7 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
             ULONGLONG svcObj = RealSvcPtr(h, base, off->svc_rva);
             if (svcObj) {
                 SIZE_T got = 0;
+                voff = SvcEffectiveValueOff(h, svcObj, voff, kind == CK_RETAIL || kind == CK_FOREVER);
                 if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff, cur, sizeof(cur), &got) && got == sizeof(cur))
                     vCvar = (cur[0] == 0 && cur[1] == 0 && cur[2] == 0) ? 1 : 2;
             }
@@ -1922,6 +1989,7 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
     ULONGLONG svcObj = RealSvcPtr(h, base, off->svc_rva);
     if (svcObj) {
         SIZE_T got = 0;
+        voff = SvcEffectiveValueOff(h, svcObj, voff, fullViews);
         if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff, cur, sizeof(cur), &got) && got == sizeof(cur))
             vCvar = (cur[0] == 0x3F800000 && cur[1] == 1 && cur[2] == 1) ? 1 : 2;
     }
