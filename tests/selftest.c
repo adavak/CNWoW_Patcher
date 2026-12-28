@@ -327,6 +327,96 @@ int main(void) {
         if (copied) DeleteFileW(dst);
     }
 
+    {
+        // 假 voff（邻堆同形三元组 0x230）：结构校验应拒绝并回退默认 0x120，
+        // 归一化只清真正的默认值三元组，不碰 0x230 的数据。
+        unsigned char *arena = (unsigned char *)VirtualAlloc(
+            NULL, 0x4000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        check(arena != NULL, "svc voff test alloc");
+        if (arena) {
+            memset(arena, 0, 0x4000);
+            unsigned char *obj = arena + 0x1000;
+            unsigned char *oneLit = arena + 0x800;
+            oneLit[0] = '1';
+            memcpy(obj + 0x88, "overrideArchive", 16);
+            *(ULONGLONG *)(obj + 0x08) = (ULONGLONG)(ULONG_PTR)oneLit;
+            *(ULONGLONG *)(obj + 0x50) = (ULONGLONG)(ULONG_PTR)oneLit;
+            *(ULONGLONG *)(obj + 0x118) = (ULONGLONG)(ULONG_PTR)oneLit;
+            *(ULONGLONG *)(obj + 0x160) = (ULONGLONG)(ULONG_PTR)oneLit;
+            *(unsigned int *)(obj + 0x10) = 0x3F800000;
+            *(unsigned int *)(obj + 0x14) = 1;
+            *(unsigned int *)(obj + 0x18) = 1;
+            *(unsigned int *)(obj + 0x120) = 0x3F800000;
+            *(unsigned int *)(obj + 0x124) = 1;
+            *(unsigned int *)(obj + 0x128) = 1;
+            *(unsigned int *)(obj + 0x230) = 0x3F800000;
+            *(unsigned int *)(obj + 0x234) = 1;
+            *(unsigned int *)(obj + 0x238) = 1;
+            HANDLE self = GetCurrentProcess();
+            check(!SvcValueOffUsable(self, (ULONG_PTR)obj, 0x230), "fake voff rejected");
+            check(!SvcValueOffUsable(self, (ULONG_PTR)obj, 0x121), "misaligned voff rejected");
+            check(SvcValueOffUsable(self, (ULONG_PTR)obj, 0x120), "real voff accepted");
+            check(SvcEffectiveValueOff(self, (ULONG_PTR)obj, 0x230, TRUE) == 0x120,
+                  "fake voff falls back to default");
+            ULONGLONG zeroStr = 0;
+            int detail = SvcNormalizeObject(self, (ULONG_PTR)obj, 0x230, &zeroStr, TRUE);
+            check(detail == 0 &&
+                  *(unsigned int *)(obj + 0x10) == 0 &&
+                  *(unsigned int *)(obj + 0x14) == 0 &&
+                  *(unsigned int *)(obj + 0x120) == 0 &&
+                  *(unsigned int *)(obj + 0x124) == 0 &&
+                  *(unsigned int *)(obj + 0x230) == 0x3F800000 &&
+                  *(unsigned int *)(obj + 0x234) == 1,
+                  "normalize ignores fake voff and zeroes default triple");
+            VirtualFree(arena, 0, MEM_RELEASE);
+        }
+    }
+    {
+        // 配置偏移一致性：合成最小 PE（.text/.data 两节）。注册代码窗口里第一条
+        // mov [rip+disp32],bl 的目标必须等于 uncensor_rva，且 svc_rva 须与之配对。
+        unsigned char *img = (unsigned char *)VirtualAlloc(
+            NULL, 0x4000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        check(img != NULL, "config verify test alloc");
+        if (img) {
+            memset(img, 0, 0x4000);
+            IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER*)img;
+            dos->e_magic = IMAGE_DOS_SIGNATURE;
+            dos->e_lfanew = 0x100;
+            *(DWORD*)(img + 0x100) = IMAGE_NT_SIGNATURE;
+            *(WORD*)(img + 0x100 + 4 + 2) = 2;
+            *(WORD*)(img + 0x100 + 4 + 16) = 0xF0;
+            IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER*)(img + 0x100 + 4 + 20 + 0xF0);
+            memcpy(sec[0].Name, ".text", 5);
+            sec[0].VirtualAddress = 0x1000;
+            sec[0].Misc.VirtualSize = 0x1000;
+            sec[0].Characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+            memcpy(sec[1].Name, ".data", 5);
+            sec[1].VirtualAddress = 0x2000;
+            sec[1].Misc.VirtualSize = 0x1000;
+            sec[1].Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+            DWORD sigRva = 0x1010, uncRva = 0x2100, svcRva = uncRva - 0xB8;
+            unsigned char *sig = img + sigRva;
+            sig[0] = 0x0F; sig[1] = 0x94; sig[2] = 0xC3;
+            const SIZE_T st = 8;
+            sig[st] = 0x88; sig[st + 1] = 0x1D;
+            int disp = (int)(uncRva - (sigRva + (DWORD)st + 6));
+            memcpy(sig + st + 2, &disp, 4);
+            HANDLE self = GetCurrentProcess();
+            BOOL sigOk = FALSE;
+            check(VerifyConfiguredOffsets(self, img, sigRva, uncRva, svcRva, &sigOk) && sigOk,
+                  "config verify accepts consistent offsets");
+            check(!VerifyConfiguredOffsets(self, img, sigRva, uncRva + 8, svcRva + 8, &sigOk) && sigOk,
+                  "config verify rejects wrong destination");
+            check(!VerifyConfiguredOffsets(self, img, sigRva, uncRva, svcRva + 8, &sigOk) && sigOk,
+                  "config verify rejects unpaired svc");
+            sig[2] = 0x90;
+            check(!VerifyConfiguredOffsets(self, img, sigRva, uncRva, svcRva, &sigOk) && !sigOk,
+                  "config verify rejects broken signature");
+            sig[2] = 0xC3;
+            VirtualFree(img, 0, MEM_RELEASE);
+        }
+    }
+
     _wremove(wtf);
     swprintf(wtf, MAX_PATH, L"%ls\\WTF", dir);
     _wrmdir(wtf);
