@@ -28,7 +28,7 @@
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #endif
 
-#define APP_VER  L"v1.42.0"
+#define APP_VER  L"v1.43.0"
 #define CFG_NAME L"数据库"
 #define LogMsg(...) ((void)0)
 #define PinLog(...) ((void)0)
@@ -707,6 +707,11 @@ static int WritableRegion(const MEMORY_BASIC_INFORMATION *m) {
 typedef struct { HANDLE h; unsigned char *base; SIZE_T size; SIZE_T scan; int target; int result;
                  int parsedWritten; int parsedVerified; int parsedWriteFailed; int parsedUnread;
                  int byteMode; BOOL verifyOnly; ULONGLONG endTick; SIZE_T t2rec[4]; int t2n; } ScanJob;
+// 任务数组来自未清零的堆内存：创建时整体清零，被跳过（未执行）的任务汇总时贡献为零。
+static void InitScanJob(ScanJob *job, HANDLE h) {
+    *job = (ScanJob){0};
+    job->h = h;
+}
 static DWORD WINAPI ScanWorker(LPVOID p) {
     ScanJob *job = (ScanJob*)p;
     job->result = 0;
@@ -813,12 +818,11 @@ static int PatchPid(DWORD pid, int target, int *outParsedWritten, int *outParsed
         for (SIZE_T so = 0; so < size; so += SEG) {
             SIZE_T scanLen = min(SEG, size - so);
             SIZE_T readLen = min(scanLen + 0x220, size - so);
-            jobs[nj].h = h;
+            InitScanJob(&jobs[nj], h);
             jobs[nj].base = (unsigned char*)(base + so);
             jobs[nj].size = readLen;
             jobs[nj].scan = scanLen;
             jobs[nj].target = target;
-            jobs[nj].result = 0;
             jobs[nj].byteMode = byteMode;
             jobs[nj].verifyOnly = verifyOnly;
             jobs[nj].endTick = endTick;
@@ -838,7 +842,8 @@ static int PatchPid(DWORD pid, int target, int *outParsedWritten, int *outParsed
         *outParsedVerified += jobs[j].parsedVerified;
         *outParsedWriteFailed += jobs[j].parsedWriteFailed;
         *outParsedUnread += jobs[j].parsedUnread;
-        for (int k = 0; k < jobs[j].t2n; k++)
+        int nrec = min(jobs[j].t2n, (int)ARRAYSIZE(jobs[j].t2rec));
+        for (int k = 0; k < nrec; k++)
             RecAddr(outT2, outT2N, 4, jobs[j].t2rec[k]);
     }
     free(jobs); free(idxP); free(idxM);

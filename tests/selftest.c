@@ -211,12 +211,12 @@ int main(void) {
     g_expanPairsValid = TRUE;
 
     ScanJob qjobs[2];
-    memset(qjobs, 0, sizeof(qjobs));
-    for (int qi = 0; qi < 2; qi++) {
-        qjobs[qi].h = GetCurrentProcess();
-        qjobs[qi].size = 0;
-        qjobs[qi].scan = 0;
-    }
+    // 模拟复用的堆内存：未执行（被跳过）的任务在汇总时不能带出垃圾计数。
+    memset(qjobs, 1, sizeof(qjobs));
+    for (int qi = 0; qi < 2; qi++) InitScanJob(&qjobs[qi], GetCurrentProcess());
+    check(qjobs[1].result == 0 && qjobs[1].parsedWritten == 0 && qjobs[1].parsedVerified == 0 &&
+          qjobs[1].parsedWriteFailed == 0 && qjobs[1].parsedUnread == 0 && qjobs[1].t2n == 0,
+          "InitScanJob zeroes results of skipped job");
     int qidx[2] = { 0, 1 };
     int qr = RunScanJobs(qjobs, qidx, 2);
     check(qr == 0 && qjobs[0].result == 0 && qjobs[1].result == 0,
