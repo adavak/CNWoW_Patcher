@@ -306,8 +306,9 @@ int main(void) {
     }
     unsigned char hay[] = { 1, 2, 3, 4, 5 };
     unsigned char needle[] = { 3, 4 };
-    check(ContainsBytes(hay, 5, needle, 2) == 1, "ContainsBytes hit");
-    check(ContainsBytes(hay, 5, needle + 1, 2) == 0, "ContainsBytes miss");
+    unsigned char miss[] = { 4, 6 };
+    check(ContainsBytes(hay, sizeof(hay), needle, sizeof(needle)) == 1, "ContainsBytes hit");
+    check(ContainsBytes(hay, sizeof(hay), miss, sizeof(miss)) == 0, "ContainsBytes miss");
     {
         PinRec r;
         memset(&r, 0, sizeof(r));
