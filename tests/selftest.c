@@ -753,7 +753,10 @@ int main(void) {
         DeleteFileW(tmpIni);
         FILE *bf = _wfopen(tmpIni, L"wb");
         if (bf) {
-            fputs("[retail]\nversion = 12.1.7.71401\nsha256  = ABCDEF\n", bf);
+            fputs("[retail]\nversion = 12.1.7.71401\nsha256  = ABCDEF\n"
+                  "[forever]\nversion = 1.60.1.71346\n"
+                  "[classic_era]\nversion = 1.15.9.71313\nsha256 =\n"
+                  "[classic]\nsha256 = ABCDEF\n", bf);
             fclose(bf);
         }
         wchar_t bv[64] = L"", bs[80] = L"";
@@ -761,6 +764,21 @@ int main(void) {
               wcscmp(bv, L"12.1.7.71401") == 0, "ini version string");
         check(IniGetString(tmpIni, L"retail", L"sha256", bs, 80) &&
               wcscmp(bs, L"ABCDEF") == 0, "ini sha256 string");
+        // 版本比较只依赖 version，日志仍要求完整的构建记录。
+        wcscpy(g_iniActivePath, tmpIni);
+        check(RecordedVersionChanged(CK_FOREVER, L"1.60.1.71347", bv, 64) &&
+              !wcscmp(bv, L"1.60.1.71346"), "version changed without sha256");
+        check(!RecordedVersionChanged(CK_FOREVER, L"1.60.1.71346", bv, 64),
+              "same version without sha256");
+        check(RecordedVersionChanged(CK_CLASSIC_ERA, L"1.15.9.71314", bv, 64),
+              "version changed with empty sha256");
+        check(!RecordedVersionChanged(CK_CLASSIC, L"5.5.0.12345", bv, 64),
+              "sha256 alone is not a recorded version");
+        check(RecordedVersionChanged(CK_RETAIL, L"12.1.7.71402", bv, 64),
+              "version changed with sha256");
+        check(!ReadRecordedBuild(CK_FOREVER, bv, 64, bs, 80),
+              "build log still requires sha256");
+        g_iniActivePath[0] = 0;
         DeleteFileW(tmpIni);
     }
 

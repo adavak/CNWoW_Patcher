@@ -1688,19 +1688,19 @@ static BOOL IniGetString(const wchar_t *ini, const wchar_t *section, const wchar
     return n > 0 && out[0] != 0;
 }
 // 优先读该客户端最近写入成功的 ini，尚未保存时用启动时选定的来源。
-// version / sha256 缺哪个就从内置配置补哪个。sig 校验通过后，
-// 日志直接用记录值，不重算 Wow.exe 的 SHA256（100+ MB，启动窗口里不合算）。
+// 缺少的键从内置配置补。版本比较只读 version，只有日志需要同时读取 sha256。
 static BOOL ReadRecordedBuild(ClientKind kind, wchar_t *ver, DWORD vcap, wchar_t *sha, DWORD scap) {
     const wchar_t *sec = SectionForKind(kind);
-    if (!sec || !ver || !vcap || !sha || !scap) return FALSE;
+    if (!sec || !ver || !vcap || (sha && !scap)) return FALSE;
     BOOL v = FALSE, s = FALSE;
     const wchar_t *ini = InterlockedCompareExchangePointer(&g_savedIniPath[kind], NULL, NULL);
     if (!ini) ini = g_iniActivePath;
     if (ini[0]) {
         v = IniGetString(ini, sec, L"version", ver, vcap);
-        s = IniGetString(ini, sec, L"sha256", sha, scap);
+        if (sha) s = IniGetString(ini, sec, L"sha256", sha, scap);
     }
     if (!v) v = IniGetString(NULL, sec, L"version", ver, vcap);
+    if (!sha) return v;
     if (!s) s = IniGetString(NULL, sec, L"sha256", sha, scap);
     return v && s;
 }
@@ -3025,6 +3025,11 @@ static BOOL ClientVersionSame(const wchar_t *a, const wchar_t *b) {
         return TRUE;
     }
     return a && b && _wcsicmp(a, b) == 0;
+}
+
+static BOOL RecordedVersionChanged(ClientKind kind, const wchar_t *curVer, wchar_t *recVer, DWORD cap) {
+    return curVer && curVer[0] && ReadRecordedBuild(kind, recVer, cap, NULL, 0) &&
+           recVer[0] && !ClientVersionSame(recVer, curVer);
 }
 
 // patcher 版本（如 v1.37.0）：可带 v，正好 3 段十进制，每段 <= 999。
@@ -4419,13 +4424,12 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
     PinLogW(L"pin exe=%ls pid=%lu", havePath ? path : L"?", (unsigned long)pid);
     VerifyUpdate(pid, (int)kind, 0, 0, 0, 0);  // 先登记类型，校验期间界面按“待定”处理
     // 记录构建 vs 实际 exe 版本：不一致说明客户端更新或回退，偏移按未适配重扫。
-    wchar_t curVer[64] = L"", recVer[64] = L"", recSha[80] = L"";
+    wchar_t curVer[64] = L"", recVer[64] = L"";
     BOOL buildChanged = FALSE;
     if (havePath) {
         GetExeVersion(path, curVer, 64);
         if (!curVer[0]) PinLog("build version unreadable pid=%lu", (unsigned long)pid);
-        if (curVer[0] && ReadRecordedBuild(kind, recVer, 64, recSha, 80) && recVer[0] &&
-            !ClientVersionSame(recVer, curVer)) {
+        if (RecordedVersionChanged(kind, curVer, recVer, ARRAYSIZE(recVer))) {
             buildChanged = TRUE;
             PinLog("build changed pid=%lu rec=%ls cur=%ls",
                    (unsigned long)pid, recVer, curVer);
