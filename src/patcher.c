@@ -55,10 +55,7 @@
 #pragma comment(lib, "kernel32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shell32.lib")
-#pragma comment(lib, "comctl32.lib")
-#pragma comment(lib, "wbemuuid.lib")
 #endif
-#include <wbemidl.h>
 
 // ============================================================================
 // [01] 构建配置、常量与全局状态
@@ -518,11 +515,6 @@ static int FindProcesses(BOOL (*match)(const wchar_t*), DWORD *pids, int max) {
     CloseHandle(snap);
     return n;
 }
-
-// 进程名缓存只保留「查到映像名」或「确定打不开」的 PID；查询瞬态失败不写缓存，
-// 下一轮重查，不会像旧的「只查一次名」方案那样在进程启动瞬间把 pid 永久漏掉。
-// 看门狗保持 25ms 轮询，PinOnce 内部按 active/节流去重，失败线程会被重试。
-static int GetProcessPath(DWORD pid, wchar_t *buf, int cap);
 
 static ULONGLONG GetProcStartTime(DWORD pid) {
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -1413,8 +1405,8 @@ static BYTE *FindWowModuleBase(DWORD pid) {
     return base;
 }
 
-// 日志只保留最近 20 次运行（含当前；每次启动先写 "session start"），
-// 总上限 4 MB。扫描/重试等细节全部写入。
+// 打开日志前，从末尾最多读取 4 MiB，保留最近 19 次运行的记录，为本次运行留一份。
+// 运行期间持续追加，文件大小可能超过 4 MiB。
 #define PIN_LOG_MAX_SESSIONS 20
 #define PIN_LOG_MAX_BYTES (4 * 1024 * 1024)
 
@@ -1458,13 +1450,6 @@ static void TrimPinLog(const wchar_t *path) {
         }
         end = start;
     }
-    if (got - keep > PIN_LOG_MAX_BYTES) {
-        size_t target = got - PIN_LOG_MAX_BYTES;
-        if (target > keep) {
-            char *nl = (char*)memchr(buf + target, '\n', got - target);
-            keep = nl ? (size_t)(nl - buf) + 1 : got;
-        }
-    }
     if (readStart == 0 && keep == 0) { free(buf); return; }
     FILE *w = _wfopen(path, L"wb");
     if (!w) { free(buf); return; }
@@ -1481,7 +1466,6 @@ static BOOL CALLBACK PinLogCsInit(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     InitializeCriticalSection(&g_pinFileCS);
     return TRUE;
 }
-static wchar_t g_pinLogPath[MAX_PATH];
 static wchar_t g_pinLogDir[MAX_PATH];
 
 // 配置和日志统一放 %LOCALAPPDATA%\CN-WoW Patcher：程序目录只读/中文/Program Files 都不受影响。
@@ -1496,21 +1480,22 @@ static BOOL AppDataDir(wchar_t *dir, DWORD cap) {
     return TRUE;
 }
 static void PinLogInit(void) {
+    static const wchar_t fileName[] = L"cnwow_pin.log";
+    wchar_t path[MAX_PATH + ARRAYSIZE(fileName)];
     wchar_t dir[MAX_PATH] = L"";
     if (AppDataDir(dir, MAX_PATH)) {
         _snwprintf(g_pinLogDir, MAX_PATH, L"%ls\\", dir);
-        _snwprintf(g_pinLogPath, MAX_PATH, L"%ls\\cnwow_pin.log", dir);
-        TrimPinLog(g_pinLogPath);
-        g_pinLog = _wfopen(g_pinLogPath, L"a");
+        _snwprintf(path, ARRAYSIZE(path), L"%ls\\%ls", dir, fileName);
+        TrimPinLog(path);
+        g_pinLog = _wfopen(path, L"a");
     }
     if (!g_pinLog) {
         wchar_t tmp2[MAX_PATH] = L"";
         if (GetTempPathW(MAX_PATH, tmp2)) {
             wcscpy(g_pinLogDir, tmp2);
-            wcscpy(g_pinLogPath, tmp2);
-            wcscat(g_pinLogPath, L"cnwow_pin.log");
-            TrimPinLog(g_pinLogPath);
-            g_pinLog = _wfopen(g_pinLogPath, L"a");
+            _snwprintf(path, ARRAYSIZE(path), L"%ls%ls", tmp2, fileName);
+            TrimPinLog(path);
+            g_pinLog = _wfopen(path, L"a");
         }
     }
 }
@@ -1824,7 +1809,7 @@ static void IniReconcileOnUpdate(const wchar_t *path);
 static BOOL IniWriteSettingsEx(const wchar_t *path, BOOL injectOn, BOOL exitOn, BOOL writeVer);
 static void LoadOffsets(void) {
     ResolveIniSources();
-    // exe 更新后：保留 [settings]，客户端段按内置重置；与内置版本不同的段保留。
+    // 先整理缓存中的设置和客户端段，再加载配置。
     if (g_iniActivePath[0]) IniReconcileOnUpdate(g_iniActivePath);
     // 先铺内置默认，再用实际 ini 覆盖（只覆盖出现的键）。
     ApplyIniOffsetsRes();
@@ -2939,7 +2924,6 @@ static BOOL IniWriteSettingsExImpl(const wchar_t *path, BOOL injectOn, BOOL exit
             long xe = t + 1;
             while (xe < ce && data[xe] != ']') xe++;
             inSettings = (xe - t - 1 == 8 && _strnicmp(data + t + 1, "settings", 8) == 0);
-            if (inSettings) { i = (le < len) ? le + 1 : le; continue; }
         }
         if (inSettings) { i = (le < len) ? le + 1 : le; continue; }
         if (t < ce && data[t] != ';' && data[t] != '#') {
@@ -2993,8 +2977,8 @@ static BOOL IniWriteSettings(const wchar_t *path, BOOL injectOn, BOOL exitOn) {
     return IniWriteSettingsEx(path, injectOn, exitOn, TRUE);
 }
 
-// 客户端版本严格解析：正好 4 段十进制，每段 <= 0x7FFFFFFF（防乱填溢出），
-// 主版本 > 0。手工填的超高/不存在版本在这里判无效。
+// 客户端版本须为 4 段十进制数字，每段最多 10 位且不超过 0x7FFFFFFF，主版本须大于 0。
+// 这里只检查格式和数值范围，不判断该版本是否发布。
 static BOOL ParseClientVersion(const wchar_t *s, int out[4]) {
     if (!s) return FALSE;
     while (*s == L' ' || *s == L'\t') s++;
@@ -3065,9 +3049,8 @@ static int CmpAppVersion(const int a[3], const int b[3]) {
     return 0;
 }
 
-// 客户端段保留判定：version 必须严格可解析，且与内置版本不同——包含回退到
-// 更旧客户端的情况。与内置相同或版本无效的段按未配置重置。
-// 内置缺失/无效时保守保留（例如自测环境没有内置资源）。
+// 当前内置配置仅含 [settings]，缓存中的客户端版本有效就保留。
+// 若内置配置也提供了有效版本，则仅保留版本不同的段，包括回退到旧客户端的情况。
 static BOOL IniSectionVersionKeep(const wchar_t *ini, const wchar_t *sec) {
     wchar_t iv[64] = L"", ev[64] = L"";
     int a[4], b[4];
@@ -3078,7 +3061,7 @@ static BOOL IniSectionVersionKeep(const wchar_t *ini, const wchar_t *sec) {
     return FALSE;
 }
 
-// 段完整性：version（格式有效）+ 四个必需 RVA（缺项一律不算可用）。
+// 完整的客户端段需要有效的 version 和 3 个非零 RVA。svc_value_off 可省略。
 static BOOL IniSectionComplete(const wchar_t *ini, const wchar_t *sec) {
     wchar_t ver[64] = L"";
     int v4[4];
@@ -3098,9 +3081,8 @@ static void W2U8(const wchar_t *w, char *out, int cap) {
     WideCharToMultiByte(CP_UTF8, 0, w, -1, out, cap, NULL, NULL);
 }
 
-// exe 更新后：保留 [settings]（注入/自动退出记忆），其它客户端段按内置默认
-// 重置；客户端版本与内置不同（含回退旧客户端）且完整的段保留，缺必需键或
-// 版本无效的段丢弃。改写后写 app_ver。
+// 每次启动都检查客户端段的完整性。当前版本和回退版本保留完整段，
+// 升级或缺少有效 app_ver 时再对照内置版本。改写时更新 [settings] 中的 app_ver。
 static void IniReconcileOnUpdate(const wchar_t *path) {
     if (!path || !path[0]) return;
     if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return;
@@ -5268,8 +5250,7 @@ static void SetTextIfChanged(HWND h, const wchar_t *s) {
     GetWindowTextW(h, cur, 256);
     if (wcscmp(cur, s) != 0) SetWindowTextW(h, s);
 }
-// 不做运行期校验：补丁只在进程启动后的 20 秒窗口内有效，
-// 窗口外的进程完全放手，只保留新进程监视。
+// 轮询客户端并更新状态。各项任务的时限由对应逻辑决定。
 static DWORD WINAPI PollThread(LPVOID unused) {
     (void)unused;
     while (g_thrRunning) {
@@ -5400,7 +5381,7 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor, B
     else { wcsncpy(who, label, 95); who[95] = 0; }
 
     wchar_t loc[40] = L"";
-    int applicable = 0, ok = 0, bad = 0, unread = 0, pending = 0, skipped = 0;
+    int applicable = 0, ok = 0, bad = 0, unread = 0, pending = 0;
     if (r->kind == CK_RETAIL && r->vLocale != 4) {
         applicable++;
         if (r->vLocale == 1) {
@@ -5425,7 +5406,6 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor, B
     } else if (r->antiState == 3) {
         applicable += 2;
         bad += 2;
-        skipped++;
         swprintf(anti, 64, L"反和谐%ls", VerifySkipText(r->antiCode));
     } else {
         applicable += 2;
@@ -5466,7 +5446,7 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor, B
     if (applicable == 0) *outColor = COL_GRAY;
     else if (pending > 0) *outColor = COL_GRAY;
     else if (ok == applicable) *outColor = COL_GREEN;
-    else if (ok > 0 || bad > 0 || skipped > 0) *outColor = COL_ORANGE;
+    else if (ok > 0 || bad > 0) *outColor = COL_ORANGE;
     else *outColor = COL_GRAY;
     *outSettled = (pending == 0 && bad == 0 && unread == 0);
 }
@@ -5528,11 +5508,9 @@ static void HandleKey(const wchar_t *k) {
     BOOL isDir = (_wcsicmp(k, L"up") == 0 || _wcsicmp(k, L"down") == 0 ||
                   _wcsicmp(k, L"left") == 0 || _wcsicmp(k, L"right") == 0);
     if (isDir) {
-        if (FeedKey(g_keyBuf, &g_keyBufLen, KEY_WANT, k[0], FALSE)) {
-            g_wordBufLen = 0;
-            OpenLogWindow();
-        }
         g_wordBufLen = 0;
+        if (FeedKey(g_keyBuf, &g_keyBufLen, KEY_WANT, k[0], FALSE))
+            OpenLogWindow();
         return;
     }
     if (k[0] == L'b' || k[0] == L'a') {
@@ -5656,8 +5634,8 @@ static void RefreshLog(void) {
     SendMessageW(g_logEdit, EM_SCROLLCARET, 0, 0);
 }
 
-static void ShowChaosMenu(HWND h);
-static void ShowFeedbackMenu(HWND h);
+static void ShowChaosMenu(void);
+static void ShowFeedbackMenu(void);
 static void SlideHandleRect(HWND h, RECT *handle) {
     RECT rc;
     GetClientRect(h, &rc);
@@ -5698,13 +5676,13 @@ static void HideHintTip(void);
 static LRESULT CALLBACK FwdProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     WNDPROC old = (WNDPROC)GetPropW(h, L"OLDPROC");
     if (h == g_chkChaos && (m == WM_RBUTTONUP || m == WM_CONTEXTMENU)) {
-        ShowChaosMenu(h);
+        ShowChaosMenu();
         return 0;
     }
     if (h == g_lblHint) {
         if (m == WM_LBUTTONUP) {
             HideHintTip();
-            ShowFeedbackMenu(h);
+            ShowFeedbackMenu();
             return 0;
         }
         if (m == WM_MOUSEMOVE) {
@@ -5859,9 +5837,8 @@ static LRESULT CALLBACK ChaosTipProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         ChaosName(name, 32);
         const wchar_t *state = ChaosChecked() ? kChaosTipOn : kChaosTipOff;
         const wchar_t *line2 = ChaosWarn() ? kWotlkWarn : kChaosTipMenu;
-        SIZE a, b, c;
+        SIZE a, c;
         GetTextExtentPoint32W(hdc, name, (int)wcslen(name), &a);
-        GetTextExtentPoint32W(hdc, state, (int)wcslen(state), &b);
         GetTextExtentPoint32W(hdc, line2, (int)wcslen(line2), &c);
         int x = Dpi(12);
         int total = a.cy + Dpi(4) + c.cy;
@@ -6008,8 +5985,7 @@ static void ApplyChaosSelection(int id) {
     UpdateChaosLabel();
     RecordMode();
 }
-static void ShowChaosMenu(HWND h) {
-    (void)h;
+static void ShowChaosMenu(void) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     UINT flags = MF_STRING | (g_chaosFixed == 0 ? MF_CHECKED : 0);
@@ -6352,8 +6328,7 @@ static void ToggleExitAfterGame(void) {
     else ShowToastId(on ? TOAST_EXIT_ON : TOAST_EXIT_OFF);
 }
 
-static void ShowFeedbackMenu(HWND h) {
-    (void)h;
+static void ShowFeedbackMenu(void) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     AppendMenuW(menu, MF_STRING | (g_exitAfterGame ? MF_CHECKED : 0),
@@ -6475,7 +6450,7 @@ static void DrawGearIcon(HDC hdc, int x, int y, int s, COLORREF color) {
     DeleteObject(ring);
 }
 
-static void DrawChaosSwitch(HDC hdc, const RECT *r, BOOL icon) {
+static void DrawChaosSwitch(HDC hdc, const RECT *r) {
     int tw = Dpi(36), th = Dpi(20);
     int tx = r->left, ty = r->top + (r->bottom - r->top - th) / 2;
     HBRUSH track = CreateSolidBrush(g_chaosOn ? COL_ACCENT : RGB(0x3A, 0x40, 0x4D));
@@ -6494,13 +6469,12 @@ static void DrawChaosSwitch(HDC hdc, const RECT *r, BOOL icon) {
     DeleteObject(track);
     DeleteObject(knob);
     DeleteObject(np);
-    if (icon) {
-        int is = Dpi(20);
-        int ix = tx + tw + Dpi(10);
-        int iy = r->top + (r->bottom - r->top - is) / 2;
-        COLORREF ic = (ChaosChecked() && g_chaosFixed >= 1 && g_chaosFixed <= EXPANSION_COUNT) ? COL_GOLD : COL_TEXT;
-        DrawChaosIcon(hdc, ix, iy, is, ic);
-    }
+
+    int is = Dpi(20);
+    int ix = tx + tw + Dpi(10);
+    int iy = r->top + (r->bottom - r->top - is) / 2;
+    COLORREF ic = (ChaosChecked() && g_chaosFixed >= 1 && g_chaosFixed <= EXPANSION_COUNT) ? COL_GOLD : COL_TEXT;
+    DrawChaosIcon(hdc, ix, iy, is, ic);
 }
 
 // 只画滑动按钮上的呼吸手柄（4x 超采样）：超采样缓冲复用，不重建整块按钮离屏位图。
@@ -6725,14 +6699,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (k <= 0) {
                     txt = COL_GOLD;
                 } else {
-                    if (k > SLIDE_FADE) k = SLIDE_FADE;
                     txt = BlendColor(bg, COL_GOLD, 1.0 - (double)k / SLIDE_FADE);
                     shift = -(k * Dpi(SLIDE_DRIFT) / SLIDE_FADE);
                 }
             } else {
                 int k = pos - (mid - SLIDE_FADE);
                 if (k > 0) {
-                    if (k > SLIDE_FADE) k = SLIDE_FADE;
                     txt = BlendColor(bg, RGB(255, 255, 255), 1.0 - (double)k / SLIDE_FADE);
                     shift = k * Dpi(SLIDE_DRIFT) / SLIDE_FADE;
                 }
@@ -6772,7 +6744,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 HBRUSH bg = CreateSolidBrush(COL_BG);
                 FillRect(mem, &r, bg);
                 DeleteObject(bg);
-                DrawChaosSwitch(mem, &r, TRUE);
+                DrawChaosSwitch(mem, &r);
                 int oldMode = SetStretchBltMode(hdc, HALFTONE);
                 SetBrushOrgEx(hdc, 0, 0, NULL);
                 StretchBlt(hdc, r.left, r.top, bw, bh, mem, r.left, r.top, bw, bh, SRCCOPY);
@@ -6783,7 +6755,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 FillRect(hdc, &r, bg);
                 DeleteObject(bg);
                 SetBkMode(hdc, TRANSPARENT);
-                DrawChaosSwitch(hdc, &r, TRUE);
+                DrawChaosSwitch(hdc, &r);
             }
             if (bmp) DeleteObject(bmp);
             if (mem) DeleteDC(mem);

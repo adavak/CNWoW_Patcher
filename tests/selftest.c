@@ -479,8 +479,7 @@ int main(void) {
         DeleteFileW(tmpIni);
     }
     {
-        // exe 更新：settings 保留，其它段按内置重置；完整且比内置新的段保留，
-        // 缺必需键的段丢弃。
+        // 缺少 app_ver 且没有内置客户端版本时，保留设置和完整的客户端段，丢弃缺少必需键的段。
         wchar_t tmpIni[512] = L"";
         DWORD tn = GetTempPathW(512, tmpIni);
         if (tn && tn < 500) wcscat(tmpIni, L"cnwow_selftest_reconcile.tmp");
@@ -608,7 +607,7 @@ int main(void) {
         DeleteFileW(tmpIni);
     }
     {
-        // 手工改成超高/不存在的版本：段判无效，按内置重置（app_ver 匹配也查）。
+        // 即使 app_ver 匹配，版本号数值越界的客户端段也会被丢弃。
         wchar_t tmpIni[512] = L"";
         DWORD tn = GetTempPathW(512, tmpIni);
         if (tn && tn < 500) wcscat(tmpIni, L"cnwow_selftest_badver.tmp");
