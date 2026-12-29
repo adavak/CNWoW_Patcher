@@ -26,7 +26,7 @@
 ```sh
 windres -c 65001 src/cli.rc -O coff -o cli-resource.o
 gcc -O2 -s -municode -mwindows -finput-charset=UTF-8 -o "CN-WoW Patcher CLI.exe" src/patcher.c cli-resource.o -lkernel32 -ladvapi32 -lbcrypt -lversion
-gcc -O2 -mconsole -finput-charset=UTF-8 -o selftest.exe tests/selftest.c -luser32 -lgdi32 -lkernel32 -ladvapi32 -lshell32 -lcomctl32 -lole32 -loleaut32 -lwbemuuid -lbcrypt -lversion
+gcc -O2 -mconsole -finput-charset=UTF-8 -o selftest.exe tests/selftest.c -luser32 -lgdi32 -lkernel32 -ladvapi32 -lshell32 -lbcrypt -lversion
 ./selftest.exe
 ```
 

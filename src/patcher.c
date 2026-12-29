@@ -28,7 +28,7 @@
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #endif
 
-#define APP_VER  L"v1.43.0"
+#define APP_VER  L"v1.44.0"
 #define CFG_NAME L"数据库"
 #define LogMsg(...) ((void)0)
 #define PinLog(...) ((void)0)
@@ -124,7 +124,7 @@ static BOOL ProcExistedBeforeApp(ULONGLONG procStartFt) {
 // 12.x 服务对象布局：名称 overrideArchive 从 +0x88 起，默认值三元组只能落在名称
 // 之后、字符串槽 0x160 之前的 4 字节对齐位置，且前一槽（voff-8）是指向共享
 // "1"/"0" 字面量的字符串视图。邻堆里同形的 (1.0f,1,1) 数据不算（曾把版本字符串
-// 附近的假三元组扫成 voff=0x230 写进 ini）。
+// 附近的假三元组扫成 voff=0x230 写进数据库）。
 #define SVC_VOFF_MIN 0x98
 #define SVC_VOFF_MAX 0x154
 static struct { DWORD pid; ULONGLONG startTime; int target; BOOL parsedDone; BOOL t2Scan; BOOL anchorRun; } g_targets[MAX_PROC];
@@ -148,11 +148,6 @@ typedef struct {
 static PinRec g_pinPids[MAX_PROC];
 static int g_pinN = 0;
 static int g_doneN = 0;
-
-static wchar_t g_keyBuf[16];
-static int g_keyBufLen = 0;
-static wchar_t g_wordBuf[32];
-static int g_wordBufLen = 0;
 
 // 进程名比较热路径（主循环每轮遍历全部进程）：ASCII 忽略大小写手写比较，
 // 避免每轮几千次 _wcsicmp 的 locale 开销。
@@ -299,11 +294,6 @@ static int FindProcesses(BOOL (*match)(const wchar_t*), DWORD *pids, int max) {
     CloseHandle(snap);
     return n;
 }
-
-// 进程名缓存只保留「查到映像名」或「确定打不开」的 PID；查询瞬态失败不写缓存，
-// 下一轮重查，不会像旧的「只查一次名」方案那样在进程启动瞬间把 pid 永久漏掉。
-// 主循环保持 100ms 轮询，PinOnce 内部按 active/节流去重，失败线程会被重试。
-static int GetProcessPath(DWORD pid, wchar_t *buf, int cap);
 
 static ULONGLONG GetProcStartTime(DWORD pid) {
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -607,7 +597,7 @@ static int Ctz32(unsigned m) {
 #endif
 
 // 两字节扫描前缀：第一对用于 t2/t3 行，第二对用于 0.75f 描述符。
-// 两字节扫描前缀从 ini [retail] expan_pairs 读取；缺失/非法时退回单字节扫描。
+// 来自数据库记录的 expan_pairs；缺失/非法时退回单字节扫描。
 static unsigned char g_expanPairs[2][2];
 static BOOL g_expanPairsValid = FALSE;
 static int ScanRegion(HANDLE h, unsigned char *buf, SIZE_T size, SIZE_T baseAddr, int target, SIZE_T limit,
@@ -666,7 +656,7 @@ static int ScanRegion(HANDLE h, unsigned char *buf, SIZE_T size, SIZE_T baseAddr
         }
         return c.patched;
     }
-    // byteMode：保留单字节预筛，作为 ini 前缀失效时的兜底。
+    // byteMode：保留单字节预筛，作为前缀失效时的兜底。
     const __m128i six = _mm_set1_epi8(0x06);
     const __m128i forty = _mm_set1_epi8(0x40);
     for (; i + 16 <= end; i += 16) {
@@ -1019,11 +1009,8 @@ static DWORD WINAPI FullScanThread(LPVOID p) {
     return 0;
 }
 
-// ---- 反和谐: overrideArchive 默认值锁定 ----
-// 12.1.7 的注册代码在启动 ~759ms 时按 region==5 把 CVar 默认值写成 1，
-// StartupService 初始化立即读走并存入服务对象，之后再改 CVar 无效。
-// 代码段受 Warden 保护不可写，只能在该窗口内盲写 .data 里的默认值字节。
-// 版本相关偏移。内置数据库不包含任何客户端偏移（仅客户端名占位）：
+// ---- 客户端偏移与模块基址 ----
+// 版本相关偏移：内置数据库不包含任何客户端偏移（仅客户端名占位）：
 // 第一次运行或客户端更新后，从正在运行的客户端里自动扫描并写回
 // %LOCALAPPDATA%\CN-WoW Patcher\CN-WoW Patcher CLI.db（唯一配置文件；
 // exe 同目录的 db 不读取也不写入）。
@@ -1032,7 +1019,7 @@ typedef struct {
 } ClientOffsets;
 static ClientOffsets g_offRetail  = { 0 };
 static ClientOffsets g_offForever = { 0 };
-// 其他国服客户端同样是空配置，扫描后写入 ini；全 0 表示未适配（跳过）
+// 其他国服客户端同样是空配置，扫描后写入数据库；全 0 表示未适配（跳过）
 static ClientOffsets g_offClassicEra   = { 0 };  // _classic_era_  永久 60
 static ClientOffsets g_offAnniversary  = { 0 };  // _anniversary_  周年服（TBC）
 static ClientOffsets g_offClassicTitan = { 0 };  // _classic_titan_ 时光服
@@ -1359,7 +1346,7 @@ static void LoadOffsets(void) {
            OffReady(&g_offClassicTitan), OffReady(&g_offClassic));
 }
 // ---- 首次运行自动扫描偏移 ----
-// 从正在运行（登录界面 .text 已解密）的客户端里抓 RVA，写回 ini。
+// 从正在运行（登录界面 .text 已解密）的客户端里抓 RVA，写回数据库。
 // 检测模式与 tools/scan_offsets.py 一致：
 //   overrideArchive 字符串 -> LEA ref -> sete bl + store bl
 //   region：返回 5 的小 getter（mov eax,[rip]; ret）+ 直接 caller
@@ -1446,7 +1433,7 @@ static DWORD FindViolenceRva(const BYTE *tx, DWORD size);
 
 #define CT_CAP (1u << 22)
 // voff 必须落在 [SVC_VOFF_MIN, SVC_VOFF_MAX]、4 字节对齐，且前一槽是指向 "1"/"0"
-// 字面量的字符串视图指针；否则视为假偏移（来自旧 ini 或邻堆同形数据）。
+// 字面量的字符串视图指针；否则视为假偏移（来自旧记录或邻堆同形数据）。
 static BOOL SvcValueOffUsable(HANDLE h, ULONG_PTR obj, DWORD voff) {
     if (!obj || voff < SVC_VOFF_MIN || voff > SVC_VOFF_MAX || (voff & 3)) return FALSE;
     ULONGLONG p = 0;
@@ -1469,7 +1456,7 @@ static BOOL ObjHasName(HANDLE h, const BYTE *buf, SIZE_T got);
 //   sig_rva 处是 sete bl (0F 94 C3)；其后 0x200 字节内第一条存默认值的
 //   mov [rip+disp32], bl (88 1D) 的目标必须等于 uncensor_rva；
 //   svc_rva 必须等于 uncensor_rva - 0xB8 且 8 字节对齐，两点都在可写节。
-// 防止 ini 半过期（sig 碰巧还在、uncensor/svc 却是不配套的旧值）时照写错地址。
+// 防止数据库记录半过期（sig 碰巧还在、uncensor/svc 却是不配套的旧值）时照写错地址。
 static BOOL VerifyConfiguredOffsets(HANDLE h, BYTE *base, DWORD sigRva, DWORD uncRva,
                                     DWORD svcRva, BOOL *sigOk) {
     if (sigOk) *sigOk = FALSE;
@@ -1779,8 +1766,10 @@ static void GetExeVersion(const wchar_t *path, wchar_t *out, DWORD cap) {
                             if (!pt || !BuildTokenIs(pt, want)) continue;
                         }
                         size_t vn = 0;
-                        while (vt[vn] && vt[vn] != '|' && vt[vn] != '\r' && vt[vn] != '\n' && vn < sizeof(ver) - 1)
-                            ver[vn] = vt[vn], vn++;
+                        while (vt[vn] && vt[vn] != '|' && vt[vn] != '\r' && vt[vn] != '\n' && vn < sizeof(ver) - 1) {
+                            ver[vn] = vt[vn];
+                            vn++;
+                        }
                         ver[vn] = 0;
                         break;
                     }
@@ -1910,6 +1899,34 @@ static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
     InterlockedExchangePointer(&g_savedDbPath, g_dbCachePath);
     DbSaveUnlock();
     return TRUE;
+}
+
+// 重扫并写回 db；成功返回 TRUE。
+static BOOL ScanAndSaveOffsets(HANDLE h, BYTE *base, ClientKind kind, const wchar_t *path, BOOL havePath, ClientOffsets *off, BOOL *saved) {
+    ClientOffsets sc = { 0 };
+    BOOL scanOk = FALSE;
+    if (saved) *saved = FALSE;
+    DWORD prevLoc = off->locale_db_rva;
+    ULONGLONG scanEnd = GetTickCount64() + 5000;
+    while (!scanOk && GetTickCount64() < scanEnd) {
+        scanOk = ScanWowOffsets(h, base, &sc);
+        if (!scanOk) {
+            if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
+            Sleep(100);
+        }
+    }
+    if (scanOk) {
+        // 扫描期间界面锚点校准线程可能已为当前进程找到新的 locale_db_rva：保留它；
+        // 否则扫描结果会把它清零（旧版本的锚点则照常清零，等待重新校准）。
+        DbSaveLock();
+        if (off->locale_db_rva != prevLoc) sc.locale_db_rva = off->locale_db_rva;
+        *off = sc;
+        BOOL sv = SaveOffsets(kind, &sc, havePath ? path : NULL);
+        DbSaveUnlock();
+        if (saved) *saved = sv;
+        PinLog("scan result kind=%d saved=%d", (int)kind, (int)sv);
+    }
+    return scanOk;
 }
 
 // ---- 正式服载入界面：DB2Storage 对象锚点直达 ----
@@ -2218,39 +2235,14 @@ static void StartAnchorProbe(DWORD pid, int target, ULONGLONG startFt) {
     LeaveCriticalSection(&g_patchCS);
 }
 
-// 重扫并写回 db；成功返回 TRUE。
-static BOOL ScanAndSaveOffsets(HANDLE h, BYTE *base, ClientKind kind, const wchar_t *path, BOOL havePath, ClientOffsets *off, BOOL *saved) {
-    ClientOffsets sc;
-    BOOL scanOk = FALSE;
-    if (saved) *saved = FALSE;
-    DWORD prevLoc = off->locale_db_rva;
-    ULONGLONG scanEnd = GetTickCount64() + 5000;
-    while (!scanOk && GetTickCount64() < scanEnd) {
-        scanOk = ScanWowOffsets(h, base, &sc);
-        if (!scanOk) {
-            if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
-            Sleep(100);
-        }
-    }
-    if (scanOk) {
-        // 扫描期间界面锚点校准线程可能已为当前进程找到新的 locale_db_rva：保留它；
-        // 否则扫描结果会把它清零（旧版本的锚点则照常清零，等待重新校准）。
-        DbSaveLock();
-        if (off->locale_db_rva != prevLoc) sc.locale_db_rva = off->locale_db_rva;
-        *off = sc;
-        BOOL sv = SaveOffsets(kind, &sc, havePath ? path : NULL);
-        DbSaveUnlock();
-        if (saved) *saved = sv;
-        PinLog("scan result kind=%d saved=%d", (int)kind, (int)sv);
-    }
-    return scanOk;
-}
-
-// 正式服只做默认值字节锁定（v1.11 行为）：注册代码在 +759ms 把默认值写成 1，
-// StartupService 随即读走。反汇编证实存 1（0x3138C9）与读走（0x312F2C）之间
-// 只隔几条调用，且服务对象出生后客户端很快就把材质状态烘焙进去（事后改值
-// 来不及，实测会缺件）。观察式轮询抢不进 1~2µs 的存-读窗口，改为单线程
-// 持续盲写覆盖。不压 region。
+// ---- 反和谐：默认值锁定与服务对象归一化 ----
+// 12.1.7 的注册代码在启动 ~759ms 时按 region==5 把 CVar 默认值写成 1，
+// StartupService 初始化立即读走并存入服务对象，之后再改 CVar 无效；
+// 代码段受 Warden 保护不可写，只能在该窗口内盲写 .data 里的默认值字节。
+// 正式服只做默认值字节锁定（v1.11 行为）：反汇编证实存 1（0x3138C9）与
+// 读走（0x312F2C）之间只隔几条调用，且服务对象出生后客户端很快就把材质
+// 状态烘焙进去（事后改值来不及，实测会缺件）。观察式轮询抢不进 1~2µs 的
+// 存-读窗口，改为单线程持续盲写覆盖。不压 region。
 #define PIN_WRITERS 4
 
 // 直写 ntdll：WriteProcessMemory 的 kernel32 包装带参数检查，热路径上省一点
@@ -2462,9 +2454,9 @@ static int SvcNormalizeObject(HANDLE h, ULONGLONG svcObj, DWORD voff, ULONGLONG 
                               BOOL fullViews) {
     SIZE_T written = 0, got = 0;
     if (!svcObj) return ANTI_DETAIL_NO_OBJECT;
-    // 偏移可能来自 ini（本次不扫描），写入线程会在服务对象就绪前启动。
+    // 偏移可能来自数据库（本次不扫描），写入线程会在服务对象就绪前启动。
     if (!voff) voff = DEFAULT_SVC_VALUE_OFF;
-    // fullViews 下 voff 先过结构校验：旧 ini 里的假偏移回退默认 0x120，
+    // fullViews 下 voff 先过结构校验：旧记录里的假偏移回退默认 0x120，
     // 两处都不过则跳过三元组写入（主视图 +0x10/+0x14 归零不受影响）。
     BOOL voffOk = TRUE;
     if (fullViews) {
@@ -2613,8 +2605,8 @@ static DWORD WINAPI SvcProbeThread(LPVOID param) {
             if (now - hitAt >= 500) break;
         }
         ULONGLONG tick = GetTickCount64();
-        if (tick < quietUntil) Sleep(1);       // 实测命中约在 start+560~670ms，早段低频即可
-        else if (tick < spinEnd) SwitchToThread();
+        // 实测命中约在 start+560~670ms，早段低频即可；中段让出时间片。
+        if (tick >= quietUntil && tick < spinEnd) SwitchToThread();
         else Sleep(1);
     }
     // 对象出生后再保持 500ms 的归一化，让游戏完成自己的默认值写回及随后那次读回；
@@ -2996,7 +2988,7 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
         CloseHandle(h);
         return 0;
     }
-    // 偏移为空：第一次运行，从正在运行的客户端里自动扫描，写入 ini。
+    // 偏移为空：第一次运行，从正在运行的客户端里自动扫描，写入数据库。
     if (!OffReady(off)) {
         PinLog("scan begin kind=%d pid=%lu", (int)kind, (unsigned long)pid);
         // .text 启动早期是加密的（约 190ms 才解密），刚 pin 上时扫描会失败；
@@ -3020,7 +3012,7 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
             CloseHandle(h);
             return 0;
         }
-        // 扫描成功但 ini 写不进去（目录只读/权限不足）：本次直接用新偏移继续
+        // 扫描成功但数据库写不进去（目录只读/权限不足）：本次直接用新偏移继续
         PinLog("scan unsaved kind=%d pid=%lu", (int)kind, (unsigned long)pid);
         LogMsg(L"已抓取客户端偏移，但无法写入%ls；本次直接使用新偏移", CFG_NAME);
     }
@@ -3048,7 +3040,7 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
         }
     }
     // 版本保护：注册代码处应为 sete bl (0F 94 C3)，且存默认值指令的目标和 svc 槽
-    // 都要与 ini 里的 uncensor_rva / svc_rva 配套（见 VerifyConfiguredOffsets）。
+    // 都要与数据库里的 uncensor_rva / svc_rva 配套（见 VerifyConfiguredOffsets）。
     // .text 在启动早期是加密的（实测约 190ms 才解密，期间还会短暂不可读），不能只
     // 查一瞬间：轮询到解密后再校验，超时仍不符才按未适配跳过。
     {
@@ -3065,7 +3057,7 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
                    (unsigned long)pid, (unsigned long)sigRva, (unsigned long)off->uncensor_rva,
                    (unsigned long)off->svc_rva);
         if (!ok) {
-            // 客户端更新后偏移失效：自动重扫新版本并写回 ini（自更新开着时会走到）。
+            // 客户端更新后偏移失效：自动重扫新版本并写回数据库（自更新开着时会走到）。
             PinLog("rescan begin kind=%d pid=%lu%s", (int)kind, (unsigned long)pid,
                    sigOk ? " (offset mismatch)" : "");
             BOOL saved = FALSE;
@@ -3152,7 +3144,7 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
     int uW = RvaWritable(h, base, off->uncensor_rva, 1);
     int sW = off->svc_rva ? RvaWritable(h, base, off->svc_rva, (DWORD)sizeof(ULONGLONG)) : 1;
     // 目标偏移本身还必须是 overrideArchive 的布尔默认值字节：旧值只可能是 0/1。
-    // 若 ini 过期/指到了别处，先不要写；走下面的重扫，重扫后仍不对就放弃本进程。
+    // 若数据库记录过期/指到了别处，先不要写；走下面的重扫，重扫后仍不对就放弃本进程。
     unsigned char oldDefaultByte = 0xFF;
     BOOL oldDefaultOk = ReadProcessMemory(h, base + off->uncensor_rva,
                                          &oldDefaultByte, 1, NULL) &&
@@ -3488,25 +3480,6 @@ static BOOL PinOnce(DWORD pid) {
         if (g_pinPids[i].pid == pid && g_pinPids[i].start == st) { g_pinPids[i].active = FALSE; break; }
     LeaveCriticalSection(&g_pinCS);
     return FALSE;
-}
-
-static DWORD WINAPI UncensorWatchThread(LPVOID unused) {
-    (void)unused;
-    // HIGHEST 足够；监视线程不能和写线程一起用 TIME_CRITICAL，否则系统线程被饿死
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    while (g_thrRunning) {
-        PrunePinPids();
-        DWORD pids[16];
-        // 每轮 PID 快照比对（见 FindProcessesFast）：只有新 PID 才查映像名，
-        // 查询瞬态失败不入缓存、下一轮重查，不会漏掉刚启动的客户端；
-        // PinOnce 内部按 active/节流去重，失败线程会被重试。
-        int n = FindProcesses(IsWowName, pids, 16);
-        for (int i = 0; i < n; i++) {
-            PinOnce(pids[i]);
-        }
-        Sleep(25);  // 25ms 轮询：Wow 启动 ~759ms 就要注册默认值，需要尽快 pin
-    }
-    return 0;
 }
 
 // 初始化/重置一个扫描目标（新进程或 pid 复用）。

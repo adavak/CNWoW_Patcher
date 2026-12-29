@@ -51,8 +51,9 @@ int main(void) {
     }
     unsigned char hay[] = { 1, 2, 3, 4, 5 };
     unsigned char needle[] = { 3, 4 };
-    check(ContainsBytes(hay, 5, needle, 2) == 1, "ContainsBytes hit");
-    check(ContainsBytes(hay, 5, needle + 1, 2) == 0, "ContainsBytes miss");
+    unsigned char absent[] = { 4, 9 };
+    check(ContainsBytes(hay, sizeof(hay), needle, sizeof(needle)) == 1, "ContainsBytes hit");
+    check(ContainsBytes(hay, sizeof(hay), absent, sizeof(absent)) == 0, "ContainsBytes miss");
     {
         DbRecord recs[DB_MAX_REC];
         memset(recs, 0, sizeof(recs));

@@ -34,7 +34,7 @@ jobs:
       - name: Self-test
         shell: pwsh
         run: |
-          gcc -O2 -mconsole -finput-charset=UTF-8 -o selftest.exe tests/selftest.c -luser32 -lgdi32 -lkernel32 -ladvapi32 -lshell32 -lcomctl32 -lole32 -loleaut32 -lwbemuuid -lbcrypt -lversion
+          gcc -O2 -mconsole -finput-charset=UTF-8 -o selftest.exe tests/selftest.c -luser32 -lgdi32 -lkernel32 -ladvapi32 -lshell32 -lbcrypt -lversion
           .\selftest.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
