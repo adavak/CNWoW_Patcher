@@ -29,10 +29,7 @@
 #pragma comment(lib, "kernel32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shell32.lib")
-#pragma comment(lib, "comctl32.lib")
-#pragma comment(lib, "wbemuuid.lib")
 #endif
-#include <wbemidl.h>
 
 #define COL_BG       RGB(0x16,0x17,0x1D)
 #define COL_PANEL    RGB(0x1E,0x20,0x26)
@@ -45,7 +42,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.43.0"
+#define APP_VER  L"v1.44.0"
 
 #define IDC_START_BTN  1003
 #define IDC_STATUS_DOT 1004
@@ -331,12 +328,6 @@ static int FindProcesses(BOOL (*match)(const wchar_t*), DWORD *pids, int max) {
     return n;
 }
 
-// The process-name cache only keeps PIDs whose image name was resolved or that
-// definitely cannot be opened; transient lookup failures are not cached and
-// are retried next round, so a client starting up is never missed permanently.
-// PinOnce dedupes by active/throttle and retries failed threads.
-static int GetProcessPath(DWORD pid, wchar_t *buf, int cap);
-
 static ULONGLONG GetProcStartTime(DWORD pid) {
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!h) return 0;
@@ -357,6 +348,9 @@ static int GetProcessPath(DWORD pid, wchar_t *buf, int cap) {
     return ok ? (int)sz : 0;
 }
 
+#if defined(__GNUC__)
+__attribute__((format(printf, 1, 2)))
+#endif
 static void PinLog(const char *fmt, ...);
 
 // Verification state: 0 pending, 1 pass, 2 wrong value, 3 unread, 4 skipped.
@@ -386,14 +380,10 @@ static void PinMarkRestart(DWORD pid) {
     LeaveCriticalSection(&g_pinCS);
 }
 
-// ---- Harmonize: lock the overrideArchive default byte ----
-// Around 759 ms after start the client writes the CVar default according to
-// the region (1 on CN, 0 elsewhere). StartupService reads it immediately and
-// stores it into the service object; changing the CVar later has no effect.
-// The code section is Warden-protected, so we can only blind-write the .data
-// default byte during that window. All offsets start at zero: the first run
-// auto-scans them from a running client and writes them back to the AppData
-// ini (the exe-adjacent ini is neither read nor written).
+// ---- Client offsets and logging ----
+// All offsets start at zero: the first run auto-scans them from a running
+// client and writes them back to the AppData ini (the exe-adjacent ini is
+// neither read nor written).
 typedef struct { DWORD uncensor_rva, svc_rva, region_rva, sig_rva, svc_value_off; } ClientOffsets;
 static ClientOffsets g_offRetail  = { 0, 0, 0, 0, 0 };
 static ClientOffsets g_offForever = { 0, 0, 0, 0, 0 };
@@ -452,8 +442,9 @@ static BYTE *FindWowModuleBase(DWORD pid) {
     return base;
 }
 
-// Keep only the last 20 runs in the log (each run starts with "session start"),
-// total cap 4 MB. All scan/retry details are written.
+// Trim the log at startup: read back at most 4 MiB and keep the newest 19
+// previous sessions, leaving a slot for the current one. Append-only while
+// running, so the file may grow past 4 MiB.
 #define PIN_LOG_MAX_SESSIONS 20
 #define PIN_LOG_MAX_BYTES (4 * 1024 * 1024)
 
@@ -488,22 +479,17 @@ static void TrimPinLog(const wchar_t *path) {
         if (end <= base) break;
         size_t start = end;
         while (start > base && buf[start - 1] != '\n') start--;
-        if (end - start >= mlen && memcmp(buf + start, marker, mlen) == 0) {
-            // The current session's "session start" is not written yet: keep 19
-            // old sessions, plus the current one = 20.
-            if (++found == PIN_LOG_MAX_SESSIONS - 1) { keep = start; break; }
-        } else if (end - start >= mlen + 13 && memcmp(buf + start + 13, marker, mlen) == 0) {
-            // PinLog prefixes every message with "HH:MM:SS.mmm " (13 bytes).
+        size_t span = end - start;
+        BOOL plain = span >= mlen && memcmp(buf + start, marker, mlen) == 0;
+        BOOL stamped = span >= mlen + 13 && memcmp(buf + start + 13, marker, mlen) == 0;
+        if (plain || stamped) {
+            // A line may start with "session start" directly or carry PinLog's
+            // 13-byte "HH:MM:SS.mmm " timestamp first. The current session's
+            // "session start" is not written yet: keep 19 old sessions, plus
+            // the current one = 20.
             if (++found == PIN_LOG_MAX_SESSIONS - 1) { keep = start; break; }
         }
         end = start;
-    }
-    if (got - keep > PIN_LOG_MAX_BYTES) {
-        size_t target = got - PIN_LOG_MAX_BYTES;
-        if (target > keep) {
-            char *nl = (char*)memchr(buf + target, '\n', got - target);
-            keep = nl ? (size_t)(nl - buf) + 1 : got;
-        }
     }
     if (readStart == 0 && keep == 0) { free(buf); return; }
     FILE *w = _wfopen(path, L"wb");
@@ -521,7 +507,6 @@ static BOOL CALLBACK PinLogCsInit(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     InitializeCriticalSection(&g_pinFileCS);
     return TRUE;
 }
-static wchar_t g_pinLogPath[MAX_PATH];
 static wchar_t g_pinLogDir[MAX_PATH];
 
 // Config and logs live in %LOCALAPPDATA%\WoW Harmonizer so the program folder can be
@@ -537,21 +522,21 @@ static BOOL AppDataDir(wchar_t *dir, DWORD cap) {
     return TRUE;
 }
 static void PinLogInit(void) {
+    wchar_t path[MAX_PATH * 2];
     wchar_t dir[MAX_PATH] = L"";
     if (AppDataDir(dir, MAX_PATH)) {
         _snwprintf(g_pinLogDir, MAX_PATH, L"%ls\\", dir);
-        _snwprintf(g_pinLogPath, MAX_PATH, L"%ls\\wowharmonizer_pin.log", dir);
-        TrimPinLog(g_pinLogPath);
-        g_pinLog = _wfopen(g_pinLogPath, L"a");
+        _snwprintf(path, ARRAYSIZE(path), L"%ls\\wowharmonizer_pin.log", dir);
+        TrimPinLog(path);
+        g_pinLog = _wfopen(path, L"a");
     }
     if (!g_pinLog) {
         wchar_t tmp2[MAX_PATH] = L"";
         if (GetTempPathW(MAX_PATH, tmp2)) {
             wcscpy(g_pinLogDir, tmp2);
-            wcscpy(g_pinLogPath, tmp2);
-            wcscat(g_pinLogPath, L"wowharmonizer_pin.log");
-            TrimPinLog(g_pinLogPath);
-            g_pinLog = _wfopen(g_pinLogPath, L"a");
+            _snwprintf(path, ARRAYSIZE(path), L"%ls%ls", tmp2, L"wowharmonizer_pin.log");
+            TrimPinLog(path);
+            g_pinLog = _wfopen(path, L"a");
         }
     }
 }
@@ -610,6 +595,11 @@ static const IniSection g_iniSections[] = {
     { L"classic",       &g_offClassic },
 };
 #define INI_SECTION_COUNT ((int)(sizeof(g_iniSections) / sizeof(g_iniSections[0])))
+
+static const wchar_t *SectionForKind(ClientKind k) {
+    if ((unsigned)k >= (unsigned)INI_SECTION_COUNT) return NULL;
+    return g_iniSections[k].sec;
+}
 
 static wchar_t g_iniCachePath[1200];
 static wchar_t g_iniActivePath[1200];  // == g_iniCachePath when the cache ini exists, else empty (embedded)
@@ -1101,16 +1091,6 @@ static BOOL ScanWowOffsets(HANDLE h, BYTE *base, ClientOffsets *out) {
     return out->uncensor_rva && out->sig_rva && out->svc_value_off;
 }
 
-static const wchar_t *SectionForKind(ClientKind k) {
-    switch (k) {
-    case CK_RETAIL: return L"retail";
-    case CK_FOREVER: return L"forever";
-    case CK_CLASSIC_ERA: return L"classic_era";
-    case CK_ANNIVERSARY: return L"anniversary";
-    case CK_CLASSIC: return L"classic";
-    default: return NULL;
-    }
-}
 // Read a recorded field: prefer the last successful save for this client, then
 // the startup source, then the embedded ini.
 static BOOL ReadRecordedKey(ClientKind kind, const wchar_t *key, wchar_t *out, DWORD cap) {
@@ -1198,8 +1178,10 @@ static void GetExeVersion(const wchar_t *path, wchar_t *out, DWORD cap) {
                             if (!pt || !BuildTokenIs(pt, want)) continue;
                         }
                         size_t vn = 0;
-                        while (vt[vn] && vt[vn] != '|' && vt[vn] != '\r' && vt[vn] != '\n' && vn < sizeof(ver) - 1)
-                            ver[vn] = vt[vn], vn++;
+                        while (vt[vn] && vt[vn] != '|' && vt[vn] != '\r' && vt[vn] != '\n' && vn < sizeof(ver) - 1) {
+                            ver[vn] = vt[vn];
+                            vn++;
+                        }
                         ver[vn] = 0;
                         break;
                     }
@@ -1389,7 +1371,7 @@ static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
 
 // Rescan and write the ini back; TRUE on success.
 static BOOL ScanAndSaveOffsets(HANDLE h, BYTE *base, ClientKind kind, const wchar_t *path, BOOL havePath, ClientOffsets *off, BOOL *saved) {
-    ClientOffsets sc;
+    ClientOffsets sc = { 0 };
     BOOL scanOk = FALSE;
     if (saved) *saved = FALSE;
     ULONGLONG scanEnd = GetTickCount64() + 5000;
@@ -1409,8 +1391,11 @@ static BOOL ScanAndSaveOffsets(HANDLE h, BYTE *base, ClientKind kind, const wcha
     return scanOk;
 }
 
+// ---- Harmonize runtime: default-byte lock and service object ----
 // Pin the overrideArchive default byte. At about +759 ms the registration code
-// writes the CVar default; StartupService reads it right away, only a few calls
+// writes the CVar default according to the region (1 on CN, 0 elsewhere). The
+// code section is Warden-protected, so we can only blind-write the .data default
+// byte during that window. StartupService reads it right away, only a few calls
 // later, and the client bakes the material state into the service object in the
 // same window (writing later is too late and causes missing pieces in practice).
 // Observer polling cannot win the 1~2 us store-read window, so a single thread
@@ -1661,13 +1646,9 @@ static DWORD WINAPI HarmonizeWriter(LPVOID param) {
     return 0;
 }
 
-// Show the warning from the UI thread as a bottom-right notification card,
-// so the write window is not blocked.
 static void PostToast(int id);
-static void ShowIniSaveWarn(void) {
-    PostToast(TOAST_INI_WARN);
-}
-static void ShowFeedbackMenu(HWND h);
+static void ShowIniSaveWarn(void);
+static void ShowFeedbackMenu(void);
 static DWORD WINAPI HarmonizePinThreadBody(DWORD pid);
 
 // Resolve the client type through a limited handle, so the status line has a
@@ -1874,7 +1855,7 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
                 if (ReadProcessMemory(h, (BYTE*)(ULONG_PTR)svcObj + voff, cur, sizeof(cur), &got) && got == sizeof(cur))
                     vCvar = (cur[0] == 0 && cur[1] == 0 && cur[2] == 0) ? 1 : 2;
             }
-            PinLog("probe age=%lldms pid=%lu default=%d cvar=%d val=%u/%u/%u",
+            PinLog("probe age=%lldms pid=%lu default=%d cvar=%d val=%lu/%lu/%lu",
                    (long long)ageMs, (unsigned long)pid, vDefault, vCvar, cur[0], cur[1], cur[2]);
             LogMsg(L"PID %lu: patch window already passed; current state default=%d cvar=%d",
                    (unsigned long)pid, vDefault, vCvar);
@@ -2002,7 +1983,7 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
     else if (vCvar == 2) antiCode = antiDetail ? antiDetail : ANTI_DETAIL_CVAR;
     else if (vCvar == 3) antiCode = antiDetail ? antiDetail : ANTI_DETAIL_READ;
     else if (vDefault == 3) antiCode = ANTI_DETAIL_READ;
-    PinLog("verify pid=%lu default=%d cvar=%d val=%u/%u/%u detail=%d",
+    PinLog("verify pid=%lu default=%d cvar=%d val=%lu/%lu/%lu detail=%d",
            (unsigned long)pid, vDefault, vCvar, cur[0], cur[1], cur[2], antiCode);
     VerifyUpdate(pid, (int)kind, 1, antiCode, vDefault, vCvar);
     if (writes > 0) {
@@ -2131,6 +2112,8 @@ static DWORD WINAPI HarmonizeWatchThread(LPVOID unused) {
     }
     return 0;
 }
+
+// ---- Tray, status and window (GUI) ----
 
 static BOOL g_inTray = FALSE;
 static void TrayShow(void) { if (Shell_NotifyIconW(NIM_ADD, &g_nid)) g_inTray = TRUE; }
@@ -2372,11 +2355,9 @@ static void HandleKey(const wchar_t *k) {
     BOOL isDir = (_wcsicmp(k, L"up") == 0 || _wcsicmp(k, L"down") == 0 ||
                   _wcsicmp(k, L"left") == 0 || _wcsicmp(k, L"right") == 0);
     if (isDir) {
-        if (FeedKey(g_keyBuf, &g_keyBufLen, KEY_WANT, k[0], FALSE)) {
-            g_wordBufLen = 0;
-            OpenLogWindow();
-        }
+        BOOL ok = FeedKey(g_keyBuf, &g_keyBufLen, KEY_WANT, k[0], FALSE);
         g_wordBufLen = 0;
+        if (ok) OpenLogWindow();
         return;
     }
     if (k[0] == L'b' || k[0] == L'a') {
@@ -2621,7 +2602,7 @@ static LRESULT CALLBACK FwdProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (h == g_lblHint) {
         if (m == WM_LBUTTONUP) {
             HideHintTip();
-            ShowFeedbackMenu(h);
+            ShowFeedbackMenu();
             return 0;
         }
         if (m == WM_MOUSEMOVE) {
@@ -2895,8 +2876,13 @@ static void PostToast(int id) {
     if (g_hwnd) PostMessageW(g_hwnd, WM_SHOW_TOAST, (WPARAM)id, 0);
 }
 
-static void ShowFeedbackMenu(HWND h) {
-    (void)h;
+// Show the warning from the UI thread as a bottom-right notification card,
+// so the write window is not blocked.
+static void ShowIniSaveWarn(void) {
+    PostToast(TOAST_INI_WARN);
+}
+
+static void ShowFeedbackMenu(void) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     AppendMenuW(menu, MF_STRING, IDM_FEEDBACK_GITHUB, L"New GitHub Issue");
@@ -3240,14 +3226,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (k <= 0) {
                     txt = COL_GOLD;
                 } else {
-                    if (k > SLIDE_FADE) k = SLIDE_FADE;
                     txt = BlendColor(bg, COL_GOLD, 1.0 - (double)k / SLIDE_FADE);
                     shift = -(k * SLIDE_DRIFT / SLIDE_FADE);
                 }
             } else {
                 int k = pos - (mid - SLIDE_FADE);
                 if (k > 0) {
-                    if (k > SLIDE_FADE) k = SLIDE_FADE;
                     txt = BlendColor(bg, RGB(255, 255, 255), 1.0 - (double)k / SLIDE_FADE);
                     shift = k * SLIDE_DRIFT / SLIDE_FADE;
                 }
@@ -3531,6 +3515,8 @@ static LRESULT CALLBACK LogWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
+
+// ---- Entry point ----
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPWSTR lpCmdLine, int nCmdShow) {
     (void)hPrevInst;
