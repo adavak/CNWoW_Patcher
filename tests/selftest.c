@@ -306,8 +306,9 @@ int main(void) {
     }
     unsigned char hay[] = { 1, 2, 3, 4, 5 };
     unsigned char needle[] = { 3, 4 };
-    check(ContainsBytes(hay, 5, needle, 2) == 1, "ContainsBytes hit");
-    check(ContainsBytes(hay, 5, needle + 1, 2) == 0, "ContainsBytes miss");
+    unsigned char absent[] = { 4, 9 };
+    check(ContainsBytes(hay, sizeof(hay), needle, sizeof(needle)) == 1, "ContainsBytes hit");
+    check(ContainsBytes(hay, sizeof(hay), absent, sizeof(absent)) == 0, "ContainsBytes miss");
     {
         PinRec r;
         memset(&r, 0, sizeof(r));
@@ -478,8 +479,7 @@ int main(void) {
         DeleteFileW(tmpIni);
     }
     {
-        // exe 更新：settings 保留，其它段按内置重置；完整且比内置新的段保留，
-        // 缺必需键的段丢弃。
+        // 无 app_ver 且内置无客户端版本时：设置保留，完整段保留，缺键的段丢弃。
         wchar_t tmpIni[512] = L"";
         DWORD tn = GetTempPathW(512, tmpIni);
         if (tn && tn < 500) wcscat(tmpIni, L"cnwow_selftest_reconcile.tmp");
@@ -607,7 +607,7 @@ int main(void) {
         DeleteFileW(tmpIni);
     }
     {
-        // 手工改成超高/不存在的版本：段判无效，按内置重置（app_ver 匹配也查）。
+        // app_ver 匹配但段内版本号溢出范围时仍属无效，整个段会被丢弃。
         wchar_t tmpIni[512] = L"";
         DWORD tn = GetTempPathW(512, tmpIni);
         if (tn && tn < 500) wcscat(tmpIni, L"cnwow_selftest_badver.tmp");
