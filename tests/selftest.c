@@ -900,12 +900,12 @@ int main(void) {
     LoadExpanPairs();
 
     ScanJob qjobs[2];
-    memset(qjobs, 0, sizeof(qjobs));
-    for (int qi = 0; qi < 2; qi++) {
-        qjobs[qi].h = GetCurrentProcess();
-        qjobs[qi].size = 0;
-        qjobs[qi].scan = 0;
-    }
+    // 模拟复用的内存，在 ScanWorker 清零前检查未执行任务的结果。
+    memset(qjobs, 1, sizeof(qjobs));
+    for (int qi = 0; qi < 2; qi++) InitScanJob(&qjobs[qi], GetCurrentProcess());
+    check(qjobs[1].result == 0 && qjobs[1].parsedWritten == 0 && qjobs[1].parsedVerified == 0 &&
+          qjobs[1].parsedWriteFailed == 0 && qjobs[1].parsedUnread == 0 && qjobs[1].t2n == 0,
+          "unrun ScanJob contributes no results");
     int qidx[2] = { 0, 1 };
     int qr = RunScanJobs(qjobs, qidx, 2);
     check(qr == 0 && qjobs[0].result == 0 && qjobs[1].result == 0,

@@ -964,6 +964,11 @@ typedef struct { HANDLE h; unsigned char *base; SIZE_T size; SIZE_T scan; int ta
                  int parsedWritten; int parsedVerified; int parsedWriteFailed; int parsedUnread;
                  int byteMode; BOOL verifyOnly; ULONGLONG endTick; SIZE_T t2rec[4]; int t2n;
                  volatile LONG *cancel; } ScanJob;
+// 私有堆命中后映射区任务不会执行，但仍参与汇总，创建时就要清零结果。
+static void InitScanJob(ScanJob *job, HANDLE h) {
+    *job = (ScanJob){0};
+    job->h = h;
+}
 static DWORD WINAPI ScanWorker(LPVOID p) {
     ScanJob *job = (ScanJob*)p;
     job->result = 0;
@@ -1072,12 +1077,11 @@ static int PatchPid(DWORD pid, int target, int *outParsedWritten, int *outParsed
         for (SIZE_T so = 0; so < size; so += SEG) {
             SIZE_T scanLen = min(SEG, size - so);
             SIZE_T readLen = min(scanLen + 0x220, size - so);
-            jobs[nj].h = h;
+            InitScanJob(&jobs[nj], h);
             jobs[nj].base = (unsigned char*)(base + so);
             jobs[nj].size = readLen;
             jobs[nj].scan = scanLen;
             jobs[nj].target = target;
-            jobs[nj].result = 0;
             jobs[nj].byteMode = byteMode;
             jobs[nj].verifyOnly = verifyOnly;
             jobs[nj].endTick = endTick;
@@ -1098,7 +1102,8 @@ static int PatchPid(DWORD pid, int target, int *outParsedWritten, int *outParsed
         *outParsedVerified += jobs[j].parsedVerified;
         *outParsedWriteFailed += jobs[j].parsedWriteFailed;
         *outParsedUnread += jobs[j].parsedUnread;
-        for (int k = 0; k < jobs[j].t2n; k++)
+        int count = min(jobs[j].t2n, (int)ARRAYSIZE(jobs[j].t2rec));
+        for (int k = 0; k < count; k++)
             RecAddr(outT2, outT2N, 4, jobs[j].t2rec[k]);
     }
     free(jobs); free(idxP); free(idxM);
