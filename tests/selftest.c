@@ -753,7 +753,10 @@ int main(void) {
         DeleteFileW(tmpIni);
         FILE *bf = _wfopen(tmpIni, L"wb");
         if (bf) {
-            fputs("[retail]\nversion = 12.1.7.71401\nsha256  = ABCDEF\n", bf);
+            fputs("[retail]\nversion = 12.1.7.71401\nsha256  = ABCDEF\n"
+                  "[forever]\nversion = 1.60.1.71346\n"
+                  "[classic_era]\nversion = 1.15.9.71313\nsha256 =\n"
+                  "[classic]\nsha256 = ABCDEF\n", bf);
             fclose(bf);
         }
         wchar_t bv[64] = L"", bs[80] = L"";
@@ -761,6 +764,25 @@ int main(void) {
               wcscmp(bv, L"12.1.7.71401") == 0, "ini version string");
         check(IniGetString(tmpIni, L"retail", L"sha256", bs, 80) &&
               wcscmp(bs, L"ABCDEF") == 0, "ini sha256 string");
+        // 版本比对只读 version（sha256 缺失/为空/只有 sha 都按实际情况处理）；
+        // 构建日志仍要求两键齐全。
+        wcscpy(g_iniActivePath, tmpIni);
+        check(ReadRecordedKey(CK_RETAIL, L"version", bv, 64) && wcscmp(bv, L"12.1.7.71401") == 0,
+              "recorded version with sha256");
+        check(ReadRecordedKey(CK_FOREVER, L"version", bv, 64) && wcscmp(bv, L"1.60.1.71346") == 0,
+              "recorded version without sha256");
+        check(ReadRecordedKey(CK_CLASSIC_ERA, L"version", bv, 64) && wcscmp(bv, L"1.15.9.71313") == 0,
+              "recorded version with empty sha256");
+        check(!ReadRecordedKey(CK_CLASSIC, L"version", bv, 64), "sha256 alone is not a recorded version");
+        check(ReadRecordedKey(CK_FOREVER, L"version", bv, 64) && !ClientVersionSame(bv, L"1.60.1.71347"),
+              "version change detected without sha256");
+        check(ReadRecordedKey(CK_FOREVER, L"version", bv, 64) && ClientVersionSame(bv, L"1.60.1.71346"),
+              "same version without sha256");
+        check(ReadRecordedBuild(CK_RETAIL, bv, 64, bs, 80), "build record needs both fields");
+        check(!ReadRecordedBuild(CK_FOREVER, bv, 64, bs, 80) &&
+              !ReadRecordedBuild(CK_CLASSIC_ERA, bv, 64, bs, 80),
+              "build log still requires sha256");
+        g_iniActivePath[0] = 0;
         DeleteFileW(tmpIni);
     }
 
@@ -900,12 +922,12 @@ int main(void) {
     LoadExpanPairs();
 
     ScanJob qjobs[2];
-    memset(qjobs, 0, sizeof(qjobs));
-    for (int qi = 0; qi < 2; qi++) {
-        qjobs[qi].h = GetCurrentProcess();
-        qjobs[qi].size = 0;
-        qjobs[qi].scan = 0;
-    }
+    // 模拟复用的堆内存：未执行（被跳过）的任务在汇总时不能带出垃圾计数。
+    memset(qjobs, 1, sizeof(qjobs));
+    for (int qi = 0; qi < 2; qi++) InitScanJob(&qjobs[qi], GetCurrentProcess());
+    check(qjobs[1].result == 0 && qjobs[1].parsedWritten == 0 && qjobs[1].parsedVerified == 0 &&
+          qjobs[1].parsedWriteFailed == 0 && qjobs[1].parsedUnread == 0 && qjobs[1].t2n == 0,
+          "InitScanJob zeroes results of skipped job");
     int qidx[2] = { 0, 1 };
     int qr = RunScanJobs(qjobs, qidx, 2);
     check(qr == 0 && qjobs[0].result == 0 && qjobs[1].result == 0,

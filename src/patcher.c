@@ -74,7 +74,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.42.0"
+#define APP_VER  L"v1.43.0"
 
 #define IDC_START_BTN  1003
 #define IDC_STATUS_DOT 1004
@@ -964,6 +964,11 @@ typedef struct { HANDLE h; unsigned char *base; SIZE_T size; SIZE_T scan; int ta
                  int parsedWritten; int parsedVerified; int parsedWriteFailed; int parsedUnread;
                  int byteMode; BOOL verifyOnly; ULONGLONG endTick; SIZE_T t2rec[4]; int t2n;
                  volatile LONG *cancel; } ScanJob;
+// 任务数组来自未清零的堆内存：创建时整体清零，被跳过（未执行）的任务汇总时贡献为零。
+static void InitScanJob(ScanJob *job, HANDLE h) {
+    *job = (ScanJob){0};
+    job->h = h;
+}
 static DWORD WINAPI ScanWorker(LPVOID p) {
     ScanJob *job = (ScanJob*)p;
     job->result = 0;
@@ -1072,12 +1077,11 @@ static int PatchPid(DWORD pid, int target, int *outParsedWritten, int *outParsed
         for (SIZE_T so = 0; so < size; so += SEG) {
             SIZE_T scanLen = min(SEG, size - so);
             SIZE_T readLen = min(scanLen + 0x220, size - so);
-            jobs[nj].h = h;
+            InitScanJob(&jobs[nj], h);
             jobs[nj].base = (unsigned char*)(base + so);
             jobs[nj].size = readLen;
             jobs[nj].scan = scanLen;
             jobs[nj].target = target;
-            jobs[nj].result = 0;
             jobs[nj].byteMode = byteMode;
             jobs[nj].verifyOnly = verifyOnly;
             jobs[nj].endTick = endTick;
@@ -1098,7 +1102,8 @@ static int PatchPid(DWORD pid, int target, int *outParsedWritten, int *outParsed
         *outParsedVerified += jobs[j].parsedVerified;
         *outParsedWriteFailed += jobs[j].parsedWriteFailed;
         *outParsedUnread += jobs[j].parsedUnread;
-        for (int k = 0; k < jobs[j].t2n; k++)
+        int nrec = min(jobs[j].t2n, (int)ARRAYSIZE(jobs[j].t2rec));
+        for (int k = 0; k < nrec; k++)
             RecAddr(outT2, outT2N, 4, jobs[j].t2rec[k]);
     }
     free(jobs); free(idxP); free(idxM);
@@ -1687,22 +1692,22 @@ static BOOL IniGetString(const wchar_t *ini, const wchar_t *section, const wchar
     DWORD n = GetPrivateProfileStringW(section, key, L"", out, cap, ini);
     return n > 0 && out[0] != 0;
 }
-// 优先读该客户端最近写入成功的 ini，尚未保存时用启动时选定的来源。
-// version / sha256 缺哪个就从内置配置补哪个。sig 校验通过后，
-// 日志直接用记录值，不重算 Wow.exe 的 SHA256（100+ MB，启动窗口里不合算）。
-static BOOL ReadRecordedBuild(ClientKind kind, wchar_t *ver, DWORD vcap, wchar_t *sha, DWORD scap) {
+// 读记录字段：优先该客户端最近写入成功的 ini，其次启动时选定的来源，最后内置配置。
+static BOOL ReadRecordedKey(ClientKind kind, const wchar_t *key, wchar_t *out, DWORD cap) {
     const wchar_t *sec = SectionForKind(kind);
-    if (!sec || !ver || !vcap || !sha || !scap) return FALSE;
-    BOOL v = FALSE, s = FALSE;
+    if (!sec || !out || !cap) return FALSE;
     const wchar_t *ini = InterlockedCompareExchangePointer(&g_savedIniPath[kind], NULL, NULL);
     if (!ini) ini = g_iniActivePath;
-    if (ini[0]) {
-        v = IniGetString(ini, sec, L"version", ver, vcap);
-        s = IniGetString(ini, sec, L"sha256", sha, scap);
-    }
-    if (!v) v = IniGetString(NULL, sec, L"version", ver, vcap);
-    if (!s) s = IniGetString(NULL, sec, L"sha256", sha, scap);
-    return v && s;
+    BOOL ok = FALSE;
+    if (ini[0]) ok = IniGetString(ini, sec, key, out, cap);
+    if (!ok) ok = IniGetString(NULL, sec, key, out, cap);
+    return ok;
+}
+// version / sha256 两键齐全才是完整的构建记录（日志用）；sig 校验通过后，
+// 日志直接用记录值，不重算 Wow.exe 的 SHA256（100+ MB，启动窗口里不合算）。
+static BOOL ReadRecordedBuild(ClientKind kind, wchar_t *ver, DWORD vcap, wchar_t *sha, DWORD scap) {
+    if (!sha || !scap) return FALSE;
+    return ReadRecordedKey(kind, L"version", ver, vcap) && ReadRecordedKey(kind, L"sha256", sha, scap);
 }
 static BOOL IniTryRes(const wchar_t *section, const wchar_t *key, BOOL small, DWORD *out) {
     wchar_t buf[64] = L"";
@@ -4419,12 +4424,12 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
     PinLogW(L"pin exe=%ls pid=%lu", havePath ? path : L"?", (unsigned long)pid);
     VerifyUpdate(pid, (int)kind, 0, 0, 0, 0);  // 先登记类型，校验期间界面按“待定”处理
     // 记录构建 vs 实际 exe 版本：不一致说明客户端更新或回退，偏移按未适配重扫。
-    wchar_t curVer[64] = L"", recVer[64] = L"", recSha[80] = L"";
+    wchar_t curVer[64] = L"", recVer[64] = L"";
     BOOL buildChanged = FALSE;
     if (havePath) {
         GetExeVersion(path, curVer, 64);
         if (!curVer[0]) PinLog("build version unreadable pid=%lu", (unsigned long)pid);
-        if (curVer[0] && ReadRecordedBuild(kind, recVer, 64, recSha, 80) && recVer[0] &&
+        if (curVer[0] && ReadRecordedKey(kind, L"version", recVer, 64) &&
             !ClientVersionSame(recVer, curVer)) {
             buildChanged = TRUE;
             PinLog("build changed pid=%lu rec=%ls cur=%ls",
@@ -4557,6 +4562,9 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
             if (ReadRecordedBuild(kind, bver, 64, bsha, 80))
                 PinLog("build pid=%lu version=%ls sha256=%ls (ini record)",
                         (unsigned long)pid, bver, bsha);
+            else if (ReadRecordedKey(kind, L"version", bver, 64))
+                PinLog("build pid=%lu version=%ls sha256=? (ini record sha256 missing; not computed)",
+                       (unsigned long)pid, bver);
             else
                 PinLog("build pid=%lu version=? (ini record missing; not computed)",
                        (unsigned long)pid);
