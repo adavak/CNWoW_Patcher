@@ -45,7 +45,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.42.0"
+#define APP_VER  L"v1.43.0"
 
 #define IDC_START_BTN  1003
 #define IDC_STATUS_DOT 1004
@@ -1111,23 +1111,24 @@ static const wchar_t *SectionForKind(ClientKind k) {
     default: return NULL;
     }
 }
-// Prefer the last successful save for this client, then the startup source.
-// Missing fields fall back to the embedded ini. When the signature
+// Read a recorded field: prefer the last successful save for this client, then
+// the startup source, then the embedded ini.
+static BOOL ReadRecordedKey(ClientKind kind, const wchar_t *key, wchar_t *out, DWORD cap) {
+    const wchar_t *sec = SectionForKind(kind);
+    if (!sec || !out || !cap) return FALSE;
+    const wchar_t *ini = InterlockedCompareExchangePointer(&g_savedIniPath[kind], NULL, NULL);
+    if (!ini) ini = g_iniActivePath;
+    BOOL ok = FALSE;
+    if (ini[0]) ok = IniGetString(ini, sec, key, out, cap);
+    if (!ok) ok = IniGetString(NULL, sec, key, out, cap);
+    return ok;
+}
+// Both fields must be present for a complete build record. When the signature
 // check passes the client is the recorded build, so the log reuses version and
 // sha256 instead of hashing Wow.exe (100+ MB) again during the startup window.
 static BOOL ReadRecordedBuild(ClientKind kind, wchar_t *ver, DWORD vcap, wchar_t *sha, DWORD scap) {
-    const wchar_t *sec = SectionForKind(kind);
-    if (!sec || !ver || !vcap || !sha || !scap) return FALSE;
-    BOOL v = FALSE, s = FALSE;
-    const wchar_t *ini = InterlockedCompareExchangePointer(&g_savedIniPath[kind], NULL, NULL);
-    if (!ini) ini = g_iniActivePath;
-    if (ini[0]) {
-        v = IniGetString(ini, sec, L"version", ver, vcap);
-        s = IniGetString(ini, sec, L"sha256", sha, scap);
-    }
-    if (!v) v = IniGetString(NULL, sec, L"version", ver, vcap);
-    if (!s) s = IniGetString(NULL, sec, L"sha256", sha, scap);
-    return v && s;
+    if (!sha || !scap) return FALSE;
+    return ReadRecordedKey(kind, L"version", ver, vcap) && ReadRecordedKey(kind, L"sha256", sha, scap);
 }
 
 static const char *BuildToken(char *line, int idx) {
@@ -1835,6 +1836,9 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
             if (ReadRecordedBuild(kind, bver, 64, bsha, 80))
                 PinLog("build pid=%lu version=%ls sha256=%ls (ini record)",
                         (unsigned long)pid, bver, bsha);
+            else if (ReadRecordedKey(kind, L"version", bver, 64))
+                PinLog("build pid=%lu version=%ls sha256=? (ini record sha256 missing; not computed)",
+                       (unsigned long)pid, bver);
             else
                 PinLog("build pid=%lu version=? (ini record missing; not computed)",
                        (unsigned long)pid);
