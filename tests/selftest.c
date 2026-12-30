@@ -232,6 +232,56 @@ int main(void) {
         }
         if (copied) DeleteFileW(dst);
     }
+
+    // Incremental process watch: when NtGetNextProcess is available, own
+    // process is found and a newly started process shows up on the next poll.
+    if (ProcIncrementalReady()) {
+        DWORD ip[64];
+        ProcIncrementalPoll(MatchSelftestProc);
+        int in = ProcIncrementalList(ip, 64);
+        BOOL self = FALSE;
+        for (int i = 0; i < in; i++) if (ip[i] == GetCurrentProcessId()) self = TRUE;
+        check(self, "ProcIncremental finds own process");
+        // Switch to dummy matching, advance the cursor to the current tail, then spawn.
+        ProcIncrementalPoll(MatchDummyProc);
+        wchar_t src[MAX_PATH] = L"", dst[MAX_PATH] = L"";
+        GetSystemDirectoryW(src, MAX_PATH);
+        wcscat(src, L"\\ping.exe");
+        DWORD tn = GetTempPathW(MAX_PATH, dst);
+        if (tn && tn < MAX_PATH - 40) wcscat(dst, L"cnwow_selftest_dummy.exe");
+        DeleteFileW(dst);
+        BOOL copied = dst[0] && CopyFileW(src, dst, FALSE);
+        STARTUPINFOW si;
+        PROCESS_INFORMATION pi;
+        ZeroMemory(&si, sizeof(si));
+        si.cb = sizeof(si);
+        ZeroMemory(&pi, sizeof(pi));
+        wchar_t cmd[MAX_PATH + 64];
+        swprintf(cmd, MAX_PATH + 64, L"\"%ls\" -n 10 127.0.0.1", dst);
+        BOOL spawned = copied && CreateProcessW(dst, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
+                                                NULL, NULL, &si, &pi);
+        if (spawned) CloseHandle(pi.hThread);
+        BOOL found = FALSE;
+        if (spawned) {
+            ULONGLONG end = GetTickCount64() + 1500;
+            do {
+                ProcIncrementalPoll(MatchDummyProc);
+                int dn = ProcIncrementalList(ip, 64);
+                for (int i = 0; i < dn; i++) if (ip[i] == pi.dwProcessId) found = TRUE;
+                if (found) break;
+                Sleep(10);
+            } while (GetTickCount64() < end);
+        }
+        check(spawned && found, "ProcIncremental detects new pid");
+        if (spawned) {
+            TerminateProcess(pi.hProcess, 0);
+            WaitForSingleObject(pi.hProcess, 1000);
+            CloseHandle(pi.hProcess);
+        }
+        if (copied) DeleteFileW(dst);
+    } else {
+        printf("skip: NtGetNextProcess unavailable\n");
+    }
     check(wcscmp(SkipText(8), L"unknown region") == 0, "skip text: unknown region");
     check(wcscmp(SkipText(9), L"object not found") == 0, "skip text: object not found");
     check(wcscmp(SkipText(10), L"object name mismatch") == 0, "skip text: object name mismatch");
@@ -309,9 +359,11 @@ int main(void) {
         }
     }
     {
-        // Configured-offset consistency: synthetic minimal PE (.text/.data).
-        // The first mov [rip+disp32],bl after sig must target uncensor_rva and
-        // svc_rva must pair with it.
+        // Configured-offset consistency: synthetic minimal PE32+ (.text/.rdata/.data).
+        // sig lives in .text with a RIP-relative LEA to "overrideArchive" in
+        // .rdata within the preceding 0x400 bytes; the mov [rip+disp32],bl within
+        // the next 0x200 bytes must target the default byte in .data and svc_rva
+        // must pair with it.
         unsigned char *img = (unsigned char *)VirtualAlloc(
             NULL, 0x4000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         check(img != NULL, "config verify test alloc");
@@ -321,18 +373,33 @@ int main(void) {
             dos->e_magic = IMAGE_DOS_SIGNATURE;
             dos->e_lfanew = 0x100;
             *(DWORD*)(img + 0x100) = IMAGE_NT_SIGNATURE;
-            *(WORD*)(img + 0x100 + 4 + 2) = 2;
-            *(WORD*)(img + 0x100 + 4 + 16) = 0xF0;
-            IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER*)(img + 0x100 + 4 + 20 + 0xF0);
-            memcpy(sec[0].Name, ".text", 5);
+            IMAGE_FILE_HEADER *fh = (IMAGE_FILE_HEADER*)(img + 0x104);
+            fh->Machine = IMAGE_FILE_MACHINE_AMD64;
+            fh->NumberOfSections = 3;
+            fh->SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+            IMAGE_OPTIONAL_HEADER64 *opt = (IMAGE_OPTIONAL_HEADER64*)(img + 0x118);
+            opt->Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+            opt->SizeOfImage = 0x4000;
+            opt->SizeOfHeaders = 0x1000;
+            IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER*)(img + 0x118 + sizeof(IMAGE_OPTIONAL_HEADER64));
+            memcpy(sec[0].Name, ".text", 6);
             sec[0].VirtualAddress = 0x1000;
             sec[0].Misc.VirtualSize = 0x1000;
             sec[0].Characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
-            memcpy(sec[1].Name, ".data", 5);
+            memcpy(sec[1].Name, ".rdata", 7);
             sec[1].VirtualAddress = 0x2000;
             sec[1].Misc.VirtualSize = 0x1000;
-            sec[1].Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
-            DWORD sigRva = 0x1010, uncRva = 0x2100, svcRva = uncRva - 0xB8;
+            sec[1].Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+            memcpy(sec[2].Name, ".data", 6);
+            sec[2].VirtualAddress = 0x3000;
+            sec[2].Misc.VirtualSize = 0x1000;
+            sec[2].Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+            DWORD sigRva = 0x1100, uncRva = 0x3100, svcRva = uncRva - 0xB8;
+            memcpy(img + 0x2010, "overrideArchive", 16);
+            DWORD leaRva = sigRva - 0x10;
+            img[leaRva] = 0x48; img[leaRva + 1] = 0x8D; img[leaRva + 2] = 0x05;
+            int ld = (int)(0x2010 - (leaRva + 7));
+            memcpy(img + leaRva + 3, &ld, 4);
             unsigned char *sig = img + sigRva;
             sig[0] = 0x0F; sig[1] = 0x94; sig[2] = 0xC3;
             const SIZE_T st = 8;
@@ -341,14 +408,33 @@ int main(void) {
             memcpy(sig + st + 2, &disp, 4);
             HANDLE self = GetCurrentProcess();
             BOOL sigOk = FALSE;
-            check(VerifyConfiguredOffsets(self, img, sigRva, uncRva, svcRva, &sigOk) && sigOk,
+            check(VerifyConfiguredOffsets(self, img, sigRva, uncRva, svcRva, &sigOk, NULL) && sigOk,
                   "config verify accepts consistent offsets");
-            check(!VerifyConfiguredOffsets(self, img, sigRva, uncRva + 8, svcRva + 8, &sigOk) && sigOk,
+            check(!VerifyConfiguredOffsets(self, img, sigRva, uncRva + 8, svcRva + 8, &sigOk, NULL) && sigOk,
                   "config verify rejects wrong destination");
-            check(!VerifyConfiguredOffsets(self, img, sigRva, uncRva, svcRva + 8, &sigOk) && sigOk,
+            check(!VerifyConfiguredOffsets(self, img, sigRva, uncRva, svcRva + 8, &sigOk, NULL) && sigOk,
                   "config verify rejects unpaired svc");
+            img[uncRva] = 2;
+            check(!VerifyConfiguredOffsets(self, img, sigRva, uncRva, svcRva, &sigOk, NULL) && sigOk,
+                  "config verify rejects invalid default byte");
+            img[uncRva] = 0;
+            BYTE savedLea[7];
+            memcpy(savedLea, img + leaRva, 7);
+            memset(img + leaRva, 0x90, 7);
+            check(!VerifyConfiguredOffsets(self, img, sigRva, uncRva, svcRva, &sigOk, NULL) && sigOk,
+                  "config verify requires overrideArchive reference");
+            memcpy(img + leaRva, savedLea, 7);
+            PeLayout a, b;
+            check(PeLoadMem(self, img, &a), "PeLoadMem parses synthetic image");
+            b = a;
+            check(PeSameImage(&a, &b), "PeSameImage identical");
+            b.timeDateStamp ^= 1;
+            check(!PeSameImage(&a, &b), "PeSameImage rejects timestamp change");
+            b = a;
+            b.secs[0].VirtualAddress += 0x1000;
+            check(!PeSameImage(&a, &b), "PeSameImage rejects section move");
             sig[2] = 0x90;
-            check(!VerifyConfiguredOffsets(self, img, sigRva, uncRva, svcRva, &sigOk) && !sigOk,
+            check(!VerifyConfiguredOffsets(self, img, sigRva, uncRva, svcRva, &sigOk, NULL) && !sigOk,
                   "config verify rejects broken signature");
             sig[2] = 0xC3;
             VirtualFree(img, 0, MEM_RELEASE);

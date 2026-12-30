@@ -42,7 +42,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.45.0"
+#define APP_VER  L"v1.47.0"
 
 #define IDC_START_BTN  1003
 #define IDC_STATUS_DOT 1004
@@ -340,6 +340,13 @@ static ULONGLONG GetProcStartTime(DWORD pid) {
     return t;
 }
 
+static ULONGLONG ProcAgeMsFromFt(ULONGLONG startFt) {
+    if (!startFt) return 0;
+    FILETIME nft; GetSystemTimeAsFileTime(&nft);
+    ULONGLONG now = ((ULONGLONG)nft.dwHighDateTime << 32) | nft.dwLowDateTime;
+    return now > startFt ? (now - startFt) / 10000 : 0;
+}
+
 static int GetProcessPath(DWORD pid, wchar_t *buf, int cap) {
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!h) return 0;
@@ -353,6 +360,209 @@ static int GetProcessPath(DWORD pid, wchar_t *buf, int cap) {
 __attribute__((format(printf, 1, 2)))
 #endif
 static void PinLog(const char *fmt, ...);
+
+
+static ULONGLONG ProcAgeMsFromFt(ULONGLONG startFt);
+
+// ---- Incremental process watch (NtGetNextProcess) ----
+// K32EnumProcesses copies the whole system process/thread snapshot on every
+// call (1-2 ms measured here), which costs ~5% of one core for the 25 ms
+// watchdog even when idle. NtGetNextProcess can continue from the process
+// handle returned last round; new processes are always appended at the tail,
+// so an idle round only confirms "no more entries". We request
+// PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE: system/protected processes
+// are skipped while same-user clients across integrity levels are still
+// visible (same set the old enumeration could pin). If the export is missing
+// or enumeration keeps failing, fall back to the full FindProcesses polling.
+#define PROC_INC_MAX    32
+#define PROC_INC_BUDGET 2048
+#define PROC_INC_RETRY  64
+#define NT_NO_MORE_ENTRIES 0x8000001AL
+typedef LONG (NTAPI *NtGetNextProcFn)(HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE);
+typedef struct { DWORD pid; ULONGLONG start; HANDLE h; } IncProc;
+
+static NtGetNextProcFn g_incNext = NULL;
+static BOOL g_incResolved = FALSE;
+static volatile BOOL g_incDisabled = FALSE;
+static volatile BOOL g_incPrimed = FALSE;
+static int g_incErrors = 0;
+static HANDLE g_incCursor = NULL;
+static IncProc g_incList[PROC_INC_MAX];
+static int g_incCount = 0;
+static HANDLE g_incRetry[PROC_INC_RETRY];
+static int g_incRetryN = 0;
+static BOOL (*g_incMatch)(const wchar_t*) = NULL;
+static CRITICAL_SECTION g_incCS;
+static INIT_ONCE g_incOnce = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK IncCsInit(PINIT_ONCE o, PVOID p, PVOID *c) {
+    (void)o; (void)p; (void)c;
+    InitializeCriticalSection(&g_incCS);
+    return TRUE;
+}
+static void IncResolve(void) {
+    if (g_incResolved) return;
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    if (nt) g_incNext = (NtGetNextProcFn)(void*)GetProcAddress(nt, "NtGetNextProcess");
+    g_incResolved = TRUE;
+    if (!g_incNext) g_incDisabled = TRUE;
+}
+static BOOL ProcIncrementalReady(void) {
+    IncResolve();
+    return !g_incDisabled && g_incNext != NULL;
+}
+static BOOL IncImageName(HANDLE h, wchar_t *out, int cap) {
+    wchar_t path[1024];
+    DWORD sz = ARRAYSIZE(path);
+    if (!QueryFullProcessImageNameW(h, 0, path, &sz)) return FALSE;
+    const wchar_t *base = path;
+    for (const wchar_t *q = path; *q; q++)
+        if (*q == L'\\' || *q == L'/') base = q + 1;
+    wcsncpy(out, base, (size_t)cap - 1);
+    out[cap - 1] = 0;
+    return TRUE;
+}
+static ULONGLONG IncStartTime(HANDLE h) {
+    FILETIME ct, et, kt, ut;
+    if (!GetProcessTimes(h, &ct, &et, &kt, &ut)) return 0;
+    return ((ULONGLONG)ct.dwHighDateTime << 32) | ct.dwLowDateTime;
+}
+static void IncTrackLocked(HANDLE h, DWORD pid, ULONGLONG start) {
+    for (int i = 0; i < g_incCount; i++)
+        if (g_incList[i].pid == pid && g_incList[i].start == start) return;
+    HANDLE dup = NULL;
+    if (!DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        return;
+    // pid reused by a new process: drop the stale record (and its handle).
+    for (int i = 0; i < g_incCount; ) {
+        if (g_incList[i].pid == pid) { CloseHandle(g_incList[i].h); g_incList[i] = g_incList[--g_incCount]; }
+        else i++;
+    }
+    if (g_incCount < PROC_INC_MAX) {
+        g_incList[g_incCount].pid = pid;
+        g_incList[g_incCount].start = start;
+        g_incList[g_incCount].h = dup;
+        g_incCount++;
+    } else {
+        CloseHandle(dup);
+    }
+}
+static void IncPruneLocked(void) {
+    for (int i = 0; i < g_incCount; ) {
+        if (WaitForSingleObject(g_incList[i].h, 0) == WAIT_OBJECT_0) {
+            CloseHandle(g_incList[i].h);
+            g_incList[i] = g_incList[--g_incCount];
+        } else i++;
+    }
+}
+static void IncDropLocked(HANDLE *slot) {
+    if (*slot) { CloseHandle(*slot); *slot = NULL; }
+}
+static void IncClearLocked(void) {
+    for (int i = 0; i < g_incCount; i++) CloseHandle(g_incList[i].h);
+    g_incCount = 0;
+    for (int i = 0; i < g_incRetryN; i++) CloseHandle(g_incRetry[i]);
+    g_incRetryN = 0;
+}
+static void IncDisableIncremental(void) {
+    g_incDisabled = TRUE;
+    EnterCriticalSection(&g_incCS);
+    IncClearLocked();
+    LeaveCriticalSection(&g_incCS);
+    IncDropLocked(&g_incCursor);
+}
+// Called by the watchdog every 25 ms: walk newly appeared processes from the
+// cursor and prune exited ones.
+static void ProcIncrementalPoll(BOOL (*match)(const wchar_t*)) {
+    if (!ProcIncrementalReady()) return;
+    InitOnceExecuteOnce(&g_incOnce, IncCsInit, NULL, NULL);
+    EnterCriticalSection(&g_incCS);
+    if (match != g_incMatch) {
+        IncClearLocked();
+        g_incMatch = match;
+    }
+    IncPruneLocked();
+    // Handles whose image name failed last round (just created / exiting):
+    // retry a few rounds so a new client is never skipped over.
+    for (int i = 0; i < g_incRetryN; ) {
+        wchar_t name[64];
+        HANDLE h = g_incRetry[i];
+        if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) {
+            CloseHandle(h); g_incRetry[i] = g_incRetry[--g_incRetryN];
+        } else if (IncImageName(h, name, ARRAYSIZE(name))) {
+            if (match && match(name)) {
+                DWORD pid = GetProcessId(h);
+                ULONGLONG st = IncStartTime(h);
+                if (pid && st) IncTrackLocked(h, pid, st);
+            }
+            CloseHandle(h); g_incRetry[i] = g_incRetry[--g_incRetryN];
+        } else {
+            i++;
+        }
+    }
+    LeaveCriticalSection(&g_incCS);
+
+    int budget = PROC_INC_BUDGET;
+    while (budget-- > 0) {
+        HANDLE next = NULL;
+        LONG st = g_incNext(g_incCursor, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, 0, &next);
+        if (st != 0) {
+            if (st != (LONG)NT_NO_MORE_ENTRIES) {
+                // Cursor/enumeration error: drop the cursor and rebuild next round;
+                // disable incremental mode after repeated errors.
+                IncDropLocked(&g_incCursor);
+                if (++g_incErrors >= 3) {
+                    PinLog("proc watch: NtGetNextProcess status=0x%lX, fallback to full scan",
+                           (unsigned long)st);
+                    IncDisableIncremental();
+                }
+            } else {
+                g_incErrors = 0;
+            }
+            break;
+        }
+        IncDropLocked(&g_incCursor);
+        g_incCursor = next;
+        if (WaitForSingleObject(next, 0) == WAIT_OBJECT_0) continue;  // already exited (zombie) object
+        wchar_t name[64];
+        if (!IncImageName(next, name, ARRAYSIZE(name))) {
+            HANDLE dup = NULL;
+            if (DuplicateHandle(GetCurrentProcess(), next, GetCurrentProcess(), &dup, 0, FALSE,
+                                DUPLICATE_SAME_ACCESS)) {
+                EnterCriticalSection(&g_incCS);
+                if (g_incRetryN < PROC_INC_RETRY) g_incRetry[g_incRetryN++] = dup;
+                else CloseHandle(dup);
+                LeaveCriticalSection(&g_incCS);
+            }
+            continue;
+        }
+        if (match && match(name)) {
+            DWORD pid = GetProcessId(next);
+            ULONGLONG start = IncStartTime(next);
+            if (pid && start) {
+                EnterCriticalSection(&g_incCS);
+                IncTrackLocked(next, pid, start);
+                LeaveCriticalSection(&g_incCS);
+            }
+        }
+    }
+    g_incPrimed = TRUE;
+}
+static int ProcIncrementalList(DWORD *pids, int max) {
+    if (!ProcIncrementalReady()) return 0;
+    InitOnceExecuteOnce(&g_incOnce, IncCsInit, NULL, NULL);
+    EnterCriticalSection(&g_incCS);
+    IncPruneLocked();
+    int n = g_incCount < max ? g_incCount : max;
+    for (int i = 0; i < n; i++) pids[i] = g_incList[i].pid;
+    LeaveCriticalSection(&g_incCS);
+    return n;
+}
+// Snapshot of matched client PIDs: prefer the incremental cache, fall back to
+// full enumeration on old systems.
+static int WowProcs(DWORD *pids, int max) {
+    if (ProcIncrementalReady() && g_incPrimed) return ProcIncrementalList(pids, max);
+    return FindProcesses(IsWowName, pids, max);
+}
 
 // Verification state: 0 pending, 1 pass, 2 wrong value, 3 unread, 4 skipped.
 static void VerifyUpdate(DWORD pid, int kind, int state, int code, int vDefault, int vCvar) {
@@ -805,6 +1015,142 @@ static void LoadOffsets(void) {
 //   svc_value_off: overrideArchive name in the service object + the 1.0/1/1 fields after it
 typedef struct { DWORD va, size; } PeSection;
 
+// ---- PE image header parsing and validation ----
+// Shared by scanning and offset verification. The Windows loader / client
+// rewrites a few mapped header fields (Machine, SizeOfHeaders,
+// NumberOfRvaAndSizes, etc.), so parsing a memory image does not require
+// those fields to match disk; comparing "is this memory image the exe on
+// disk" only looks at stable fields and the mapping columns of the section table.
+#define PE_SECT_MAX 96
+typedef struct {
+    DWORD imageSize;
+    DWORD timeDateStamp;
+    WORD secCount;
+    WORD optSize;
+    IMAGE_SECTION_HEADER secs[PE_SECT_MAX];
+} PeLayout;
+
+typedef struct { HANDLE h; BYTE *base; } PeMemCtx;
+typedef struct { FILE *file; } PeFileCtx;
+
+static BOOL PeMemRead(void *ctx, DWORD rva, void *buf, DWORD len) {
+    PeMemCtx *m = (PeMemCtx*)ctx;
+    SIZE_T got = 0;
+    return ReadProcessMemory(m->h, m->base + rva, buf, len, &got) && got == len;
+}
+static BOOL PeFileRead(void *ctx, DWORD rva, void *buf, DWORD len) {
+    PeFileCtx *f = (PeFileCtx*)ctx;
+    if (_fseeki64(f->file, (__int64)rva, SEEK_SET) != 0) return FALSE;
+    return fread(buf, 1, len, f->file) == len;
+}
+static DWORD PeSecSpan(const IMAGE_SECTION_HEADER *s) {
+    return s->Misc.VirtualSize ? s->Misc.VirtualSize : s->SizeOfRawData;
+}
+// Parse PE32+ headers and section table; mapped=TRUE for an in-process image
+// (some fields may have been rewritten).
+static BOOL PeParseHeader(BOOL (*rd)(void*, DWORD, void*, DWORD), void *ctx, BOOL mapped, PeLayout *out) {
+    IMAGE_DOS_HEADER dos;
+    IMAGE_FILE_HEADER fh;
+    IMAGE_OPTIONAL_HEADER64 opt;
+    DWORD ntSig = 0, optAt, tabAt, tabBytes;
+    if (!rd(ctx, 0, &dos, sizeof(dos))) return FALSE;
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < (LONG)sizeof(dos) ||
+        dos.e_lfanew > 0x10000) return FALSE;
+    if (!rd(ctx, (DWORD)dos.e_lfanew, &ntSig, sizeof(ntSig)) || ntSig != IMAGE_NT_SIGNATURE) return FALSE;
+    if (!rd(ctx, (DWORD)dos.e_lfanew + 4, &fh, sizeof(fh))) return FALSE;
+    if (!mapped && fh.Machine != IMAGE_FILE_MACHINE_AMD64) return FALSE;
+    if (!fh.NumberOfSections || fh.NumberOfSections > PE_SECT_MAX ||
+        fh.SizeOfOptionalHeader < sizeof(IMAGE_OPTIONAL_HEADER64)) return FALSE;
+    optAt = (DWORD)dos.e_lfanew + 4 + (DWORD)sizeof(fh);
+    if (!rd(ctx, optAt, &opt, sizeof(opt))) return FALSE;
+    if (opt.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC || !opt.SizeOfImage) return FALSE;
+    if (!mapped && (!opt.SizeOfHeaders || opt.SizeOfHeaders > opt.SizeOfImage ||
+                    optAt + fh.SizeOfOptionalHeader > opt.SizeOfHeaders)) return FALSE;
+    tabAt = optAt + fh.SizeOfOptionalHeader;
+    tabBytes = (DWORD)fh.NumberOfSections * (DWORD)sizeof(IMAGE_SECTION_HEADER);
+    if (mapped) {
+        if (tabAt > opt.SizeOfImage || tabBytes > opt.SizeOfImage - tabAt) return FALSE;
+    } else {
+        if (tabAt > opt.SizeOfHeaders || tabBytes > opt.SizeOfHeaders - tabAt) return FALSE;
+    }
+    memset(out, 0, sizeof(*out));
+    out->imageSize = opt.SizeOfImage;
+    out->timeDateStamp = fh.TimeDateStamp;
+    out->secCount = fh.NumberOfSections;
+    out->optSize = fh.SizeOfOptionalHeader;
+    for (WORD i = 0; i < fh.NumberOfSections; i++) {
+        IMAGE_SECTION_HEADER *s = &out->secs[i];
+        if (!rd(ctx, tabAt + (DWORD)i * (DWORD)sizeof(*s), s, sizeof(*s))) return FALSE;
+        DWORD span = PeSecSpan(s);
+        if (!span) continue;
+        if (s->VirtualAddress >= opt.SizeOfImage || span > opt.SizeOfImage - s->VirtualAddress) return FALSE;
+        if (!mapped && s->VirtualAddress < opt.SizeOfHeaders) return FALSE;
+    }
+    for (WORD i = 0; i < fh.NumberOfSections; i++) {
+        DWORD a0 = out->secs[i].VirtualAddress, al = PeSecSpan(&out->secs[i]);
+        if (!al) continue;
+        for (WORD j = i + 1; j < fh.NumberOfSections; j++) {
+            DWORD b0 = out->secs[j].VirtualAddress, bl = PeSecSpan(&out->secs[j]);
+            if (!bl) continue;
+            if (a0 < b0 + bl && b0 < a0 + al) return FALSE;
+        }
+    }
+    return TRUE;
+}
+static BOOL PeLoadMem(HANDLE h, BYTE *base, PeLayout *out) {
+    PeMemCtx m;
+    m.h = h; m.base = base;
+    return PeParseHeader(PeMemRead, &m, TRUE, out);
+}
+static BOOL PeLoadFile(const wchar_t *path, PeLayout *out) {
+    if (!path || !path[0]) return FALSE;
+    FILE *f = _wfopen(path, L"rb");
+    if (!f) return FALSE;
+    PeFileCtx c;
+    c.file = f;
+    BOOL ok = PeParseHeader(PeFileRead, &c, FALSE, out);
+    fclose(f);
+    return ok;
+}
+// In-memory image vs exe on disk: compare only stable fields and the mapping
+// columns of the section table.
+static BOOL PeSameImage(const PeLayout *mem, const PeLayout *disk) {
+    if (mem->imageSize != disk->imageSize || mem->timeDateStamp != disk->timeDateStamp ||
+        mem->secCount != disk->secCount || mem->optSize != disk->optSize) return FALSE;
+    for (WORD i = 0; i < mem->secCount; i++) {
+        const IMAGE_SECTION_HEADER *a = &mem->secs[i], *b = &disk->secs[i];
+        if (memcmp(a->Name, b->Name, IMAGE_SIZEOF_SHORT_NAME) != 0 ||
+            a->VirtualAddress != b->VirtualAddress || a->Misc.VirtualSize != b->Misc.VirtualSize ||
+            a->Characteristics != b->Characteristics) return FALSE;
+    }
+    return TRUE;
+}
+static const IMAGE_SECTION_HEADER *PeSectionOf(const PeLayout *img, DWORD rva, DWORD len) {
+    for (WORD i = 0; i < img->secCount; i++) {
+        const IMAGE_SECTION_HEADER *s = &img->secs[i];
+        DWORD span = PeSecSpan(s);
+        if (!span || rva < s->VirtualAddress) continue;
+        DWORD off = rva - s->VirtualAddress;
+        if (off <= span && len <= span - off) return s;
+    }
+    return NULL;
+}
+// Code section: executable, readable, not writable.
+static BOOL PeSecCode(const IMAGE_SECTION_HEADER *s) {
+    return s && (s->Characteristics & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE)) ==
+                (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ);
+}
+// Data section: readable, writable, not executable.
+static BOOL PeSecData(const IMAGE_SECTION_HEADER *s) {
+    return s && (s->Characteristics & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE)) ==
+                (IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE);
+}
+// Readable, non-executable data section (string literals may live in .rdata/.data/.rodata).
+static BOOL PeSecReadable(const IMAGE_SECTION_HEADER *s) {
+    return s && (s->Characteristics & IMAGE_SCN_MEM_READ) && !(s->Characteristics & IMAGE_SCN_MEM_EXECUTE);
+}
+
+
 static BOOL GetPeSection(HANDLE h, BYTE *base, const char *want, PeSection *out) {
     IMAGE_DOS_HEADER dos;
     if (!ReadProcessMemory(h, base, &dos, sizeof(dos), NULL)) return FALSE;
@@ -905,14 +1251,19 @@ static DWORD SvcEffectiveValueOff(HANDLE h, ULONGLONG svcObj, DWORD voff, BOOL f
 static SIZE_T ReadObjPrefix(HANDLE h, ULONGLONG addr, BYTE *buf, SIZE_T cap);
 static BOOL ObjHasName(HANDLE h, const BYTE *buf, SIZE_T got);
 // Configured-offset consistency check (same rules as the scan, no full scan):
-//   sig_rva holds sete bl (0F 94 C3); the first default-value store
-//   mov [rip+disp32], bl (88 1D) within the next 0x200 bytes must target
-//   uncensor_rva; svc_rva must equal uncensor_rva - 0xB8, 8-byte aligned, and
-//   both must be in writable sections.
+//   sig_rva holds sete bl (0F 94 C3) in an executable read-only section; within
+//   the previous 0x400 bytes there is a RIP-relative LEA referencing the
+//   "overrideArchive" string;
+//   within the next 0x200 bytes a mov [rip+disp32], bl (88 1D) writes to
+//   uncensor_rva, which is in a writable non-executable section whose current
+//   default byte can only be 0 or 1;
+//   svc_rva must equal uncensor_rva - 0xB8, 8-byte aligned, also writable;
+//   when diskPe is given (parsed disk exe), the memory image must match it on
+//   stable fields and the section table.
 // Guards against a half-stale ini (signature still matches while uncensor/svc
-// are stale values) writing to the wrong address.
+// are stale values) or rewritten PE headers writing to the wrong address.
 static BOOL VerifyConfiguredOffsets(HANDLE h, BYTE *base, DWORD sigRva, DWORD uncRva,
-                                    DWORD svcRva, BOOL *sigOk) {
+                                    DWORD svcRva, BOOL *sigOk, const PeLayout *diskPe) {
     if (sigOk) *sigOk = FALSE;
     if (!sigRva || !uncRva || !svcRva) return FALSE;
     BYTE win[0x203];
@@ -920,16 +1271,62 @@ static BOOL VerifyConfiguredOffsets(HANDLE h, BYTE *base, DWORD sigRva, DWORD un
     if (got < 3 || win[0] != 0x0F || win[1] != 0x94 || win[2] != 0xC3) return FALSE;
     if (sigOk) *sigOk = TRUE;
     if (uncRva < 0xB8 || svcRva != uncRva - 0xB8 || (svcRva & 7)) return FALSE;
-    if (RvaWritable(h, base, uncRva, 1) != 1 || RvaWritable(h, base, svcRva, 8) != 1) return FALSE;
+    PeLayout img;
+    if (!PeLoadMem(h, base, &img)) return FALSE;
+    if (diskPe && !PeSameImage(&img, diskPe)) return FALSE;
+    const IMAGE_SECTION_HEADER *sigSec = PeSectionOf(&img, sigRva, 3);
+    const IMAGE_SECTION_HEADER *uncSec = PeSectionOf(&img, uncRva, 1);
+    const IMAGE_SECTION_HEADER *svcSec = PeSectionOf(&img, svcRva, 8);
+    if (!PeSecCode(sigSec) || !PeSecData(uncSec) || !PeSecData(svcSec)) return FALSE;
+    unsigned char cur = 0xFF;
+    SIZE_T one = 0;
+    if (!ReadProcessMemory(h, base + uncRva, &cur, 1, &one) || one != 1 || cur > 1) return FALSE;
+    BOOL storeOk = FALSE;
     for (SIZE_T k = 3; k + 6 <= got && k + 6 <= 0x200; k++) {
         if (win[k] != 0x88 || win[k + 1] != 0x1D) continue;
         int d = *(const int*)(win + k + 2);
-        return (DWORD)(sigRva + (DWORD)k + 6 + (DWORD)d) == uncRva;
+        if ((DWORD)(sigRva + (DWORD)k + 6 + (DWORD)d) == uncRva) { storeOk = TRUE; break; }
+    }
+    if (!storeOk) return FALSE;
+    // A RIP-relative LEA to the "overrideArchive" string is required within
+    // the 0x400 bytes before the signature.
+    DWORD back = sigRva - sigSec->VirtualAddress;
+    if (back > 0x400) back = 0x400;
+    if (back < 7) return FALSE;
+    DWORD winStart = sigRva - back;
+    BYTE lea[0x400];
+    SIZE_T lg = 0;
+    if (!ReadProcessMemory(h, base + winStart, lea, back, &lg) || lg != back) return FALSE;
+    for (DWORD p = 0; p + 7 <= back; p++) {
+        if ((lea[p] & 0xF8) != 0x48 || lea[p + 1] != 0x8D || (lea[p + 2] & 0xC7) != 0x05) continue;
+        int d = *(const int*)(lea + p + 3);
+        DWORD at = winStart + p + 7 + (DWORD)d;
+        const IMAGE_SECTION_HEADER *strSec = PeSectionOf(&img, at, 16);
+        if (!PeSecReadable(strSec)) continue;
+        char name[16];
+        SIZE_T ng = 0;
+        if (!ReadProcessMemory(h, base + at, name, sizeof(name), &ng) || ng != sizeof(name)) continue;
+        if (memcmp(name, "overrideArchive", 15) == 0 && name[15] == 0) return TRUE;
     }
     return FALSE;
 }
+// Candidate acceptance: signature in an executable read-only section, store
+// target in a writable non-executable section, and the current default byte 0/1.
+static BOOL PeCandidateOk(HANDLE h, BYTE *base, const PeLayout *img, DWORD sigRva, DWORD uncRva) {
+    const IMAGE_SECTION_HEADER *a = PeSectionOf(img, sigRva, 3);
+    const IMAGE_SECTION_HEADER *b = PeSectionOf(img, uncRva, 1);
+    if (!PeSecCode(a) || !PeSecData(b)) return FALSE;
+    unsigned char cur = 0xFF;
+    SIZE_T got = 0;
+    return ReadProcessMemory(h, base + uncRva, &cur, 1, &got) && got == 1 && cur <= 1;
+}
 static BOOL ScanWowOffsets(HANDLE h, BYTE *base, ClientOffsets *out) {
     memset(out, 0, sizeof(*out));
+    PeLayout img;
+    if (!PeLoadMem(h, base, &img)) {
+        PinLog("scan: pe image invalid");
+        return FALSE;
+    }
     PeSection text, rdata, data, rodata;
     if (!GetPeSection(h, base, ".text", &text) || !GetPeSection(h, base, ".rdata", &rdata)) return FALSE;
     BOOL hasData = GetPeSection(h, base, ".data", &data);
@@ -969,25 +1366,26 @@ static BOOL ScanWowOffsets(HANDLE h, BYTE *base, ClientOffsets *out) {
         return FALSE;
     }
     DWORD sigRva = 0, uncRva = 0;
-    for (DWORD i = 0; i + 7 < text.size; i++) {
+    for (DWORD i = 0; i + 7 < text.size && !sigRva; i++) {
         if ((tx[i] & 0xF8) != 0x48 || tx[i + 1] != 0x8D || (tx[i + 2] & 0xC7) != 0x05) continue;
         int disp = *(int*)(tx + i + 3);
         if (text.va + i + 7 + disp != strRva) continue;
         DWORD win = (text.size - i > 0x400) ? 0x400 : (text.size - i);
-        for (DWORD j = 0; j + 3 < win; j++) {
+        for (DWORD j = 0; j + 3 < win && !sigRva; j++) {
             if (tx[i + j] != 0x0F || tx[i + j + 1] != 0x94 || tx[i + j + 2] != 0xC3) continue;
             DWORD after = i + j + 0x200;
             if (after > text.size) after = text.size;
             for (DWORD k = i + j + 3; k + 6 <= after; k++) {
                 if (tx[k] != 0x88 || tx[k + 1] != 0x1D) continue;
                 int d2 = *(int*)(tx + k + 2);
-                sigRva = text.va + i + j;
-                uncRva = (text.va + k) + 6 + d2;
+                DWORD csig = text.va + i + j;
+                DWORD cunc = (text.va + k) + 6 + d2;
+                if (!PeCandidateOk(h, base, &img, csig, cunc)) continue;
+                sigRva = csig;
+                uncRva = cunc;
                 break;
             }
-            if (sigRva) break;
         }
-        if (sigRva) break;
     }
     if (!sigRva || !uncRva) {
         PinLog("scan: registration signature not found");
@@ -1364,17 +1762,35 @@ static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
 }
 
 // Rescan and write the ini back; TRUE on success.
-static BOOL ScanAndSaveOffsets(HANDLE h, BYTE *base, ClientKind kind, const wchar_t *path, BOOL havePath, ClientOffsets *off, BOOL *saved) {
+// Waiting for .text decryption is not gated by a fixed number of seconds: the
+// decryption time varies by machine (measured 0.3-4.5 s), so retry while the
+// process is still inside its startup/patch window until the scan succeeds,
+// the process exits or the window ends.
+static BOOL ScanAndSaveOffsets(HANDLE h, BYTE *base, ClientKind kind, const wchar_t *path, BOOL havePath, ClientOffsets *off, BOOL *saved, ULONGLONG procStartFt) {
     ClientOffsets sc = { 0 };
     BOOL scanOk = FALSE;
     if (saved) *saved = FALSE;
-    ULONGLONG scanEnd = GetTickCount64() + 5000;
-    while (!scanOk && GetTickCount64() < scanEnd) {
-        scanOk = ScanWowOffsets(h, base, &sc);
-        if (!scanOk) {
-            if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
-            Sleep(100);
+    PeLayout diskPe;
+    BOOL haveDiskPe = havePath && PeLoadFile(path, &diskPe);
+    BOOL peLogged = FALSE;
+    ULONGLONG waitTick = GetTickCount64();
+    for (;;) {
+        PeLayout memPe;
+        BOOL peOk = PeLoadMem(h, base, &memPe) && (!haveDiskPe || PeSameImage(&memPe, &diskPe));
+        if (peOk) {
+            scanOk = ScanWowOffsets(h, base, &sc);
+        } else if (!peLogged) {
+            peLogged = TRUE;
+            PinLog("scan: pe image check failed kind=%d%s", (int)kind,
+                   haveDiskPe ? " (disk mismatch)" : "");
         }
+        if (scanOk) break;
+        if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
+        // Processes past the window (.text long decrypted) get a single attempt;
+        // inside the window keep retrying while it decrypts.
+        ULONGLONG age = procStartFt ? ProcAgeMsFromFt(procStartFt) : GetTickCount64() - waitTick;
+        if (age >= PATCH_ACTIVE_MS) break;
+        Sleep(100);
     }
     if (scanOk) {
         *off = sc;
@@ -1699,12 +2115,19 @@ static DWORD WINAPI HarmonizePinThread(LPVOID param) {
 }
 
 static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
+    ULONGLONG ct = GetProcStartTime(pid);
+    // Wait for the main module mapping: module appears / process exits / patch
+    // window ends are the bounds, not a fixed number of seconds.
     BYTE *base = NULL;
-    ULONGLONG waitUntil = GetTickCount64() + 5000;
-    while (!base && GetTickCount64() < waitUntil) {
+    HANDLE hWait = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    while (!base) {
         base = FindWowModuleBase(pid);
-        if (!base) Sleep(5);
+        if (base) break;
+        if (!hWait) break;  // process exited or cannot be synced; use the failure path
+        if (WaitForSingleObject(hWait, 5) == WAIT_OBJECT_0) break;
+        if (ct && ProcAgeMsFromFt(ct) >= PATCH_ACTIVE_MS) break;
     }
+    if (hWait) CloseHandle(hWait);
     if (!base) {
         PinMarkAccessFail(pid, "base", GetLastError());
         return 0;
@@ -1731,11 +2154,11 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
     // Empty offsets: first run. Scan the running client and save to the ini.
     if (!OffReady(off)) {
         PinLog("scan begin kind=%d pid=%lu", (int)kind, (unsigned long)pid);
-        // .text is encrypted early in startup (~190 ms), so a scan right after
-        // pinning fails; retry for 5 s until .text is decrypted and the
-        // registration code and service object are ready.
+        // .text is encrypted early in startup, so a scan right after pinning
+        // fails; ScanAndSaveOffsets retries within the patch window until .text
+        // is decrypted and the registration code and service object are ready.
         BOOL saved = FALSE;
-        BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off, &saved);
+        BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off, &saved, ct);
         if (!scanOk) {
             PinLog("scan failed kind=%d pid=%lu", (int)kind, (unsigned long)pid);
             LogMsg(L"Offset scan failed. Make sure the game reached the login screen and try again.");
@@ -1759,31 +2182,56 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
         ShowIniSaveWarn();
     }
     DWORD rva = off->uncensor_rva;
-    // Version guard: the registration code must contain sete bl (0F 94 C3) and
-    // the default-value store target / svc slot must pair with the uncensor and
-    // svc RVAs recorded in the ini (see VerifyConfiguredOffsets). .text is
-    // encrypted early in startup (~190 ms) and briefly unreadable, so poll until
-    // it is decrypted; only skip after the timeout still mismatches.
+    // Version guard: the registration code must contain sete bl (0F 94 C3), a
+    // RIP-relative LEA to "overrideArchive", and the default-value store target
+    // / svc slot must pair with the uncensor and svc RVAs recorded in the ini
+    // (see VerifyConfiguredOffsets). .text is encrypted early in startup; the
+    // decryption time varies by machine (measured 0.3-4.5 s): do not judge expiry
+    // by a fixed number of seconds. Wait until the signature is actually
+    // readable: readable and consistent -> use it; readable but inconsistent ->
+    // stale offsets, rescan; wait only gives up on process exit or when the
+    // patch window ends.
     {
         DWORD sigRva = off->sig_rva;
         BOOL ok = FALSE, sigOk = FALSE;
-        ULONGLONG sigEnd = GetTickCount64() + 2500;
-        while (GetTickCount64() < sigEnd) {
-            ok = VerifyConfiguredOffsets(h, base, sigRva, off->uncensor_rva, off->svc_rva, &sigOk);
-            if (ok) break;
+        ULONGLONG waitStart = GetTickCount64();
+        // Parse the disk exe once and compare against the mapped headers (stable
+        // fields / section table) inside the loop.
+        PeLayout diskPe;
+        BOOL haveDiskPe = havePath && PeLoadFile(path, &diskPe);
+        for (;;) {
+            ok = VerifyConfiguredOffsets(h, base, sigRva, off->uncensor_rva, off->svc_rva, &sigOk,
+                                         haveDiskPe ? &diskPe : NULL);
+            if (ok || sigOk) break;
             if (WaitForSingleObject(h, 10) == WAIT_OBJECT_0) break;
+            ULONGLONG age = ct ? ProcAgeMsFromFt(ct) : GetTickCount64() - waitStart;
+            if (age >= PATCH_ACTIVE_MS) break;
+        }
+        if (ok) {
+            ULONGLONG waited = GetTickCount64() - waitStart;
+            if (waited >= 1000)
+                PinLog("verify wait pid=%lu ms=%llu", (unsigned long)pid, (unsigned long long)waited);
+        }
+        if (!ok && !sigOk && WaitForSingleObject(h, 0) == WAIT_OBJECT_0) {
+            PinLog("pin abort: process exited pid=%lu", (unsigned long)pid);
+            CloseHandle(h);
+            return 0;
         }
         if (sigOk && !ok)
             PinLog("config verify fail pid=%lu sig=0x%lX u=0x%lX svc=0x%lX",
                    (unsigned long)pid, (unsigned long)sigRva, (unsigned long)off->uncensor_rva,
                    (unsigned long)off->svc_rva);
-        if (!ok) {
-            // Stale offsets after a client update: rescan and write the ini back.
-            PinLog("rescan begin kind=%d pid=%lu%s", (int)kind, (unsigned long)pid,
-                   sigOk ? " (offset mismatch)" : "");
+        if (sigOk && !ok) {
+            // Stale offsets: rescan and write the ini back.
+            PinLog("rescan begin kind=%d pid=%lu (offset mismatch)", (int)kind, (unsigned long)pid);
             BOOL saved = FALSE;
-            BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off, &saved);
+            BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off, &saved, ct);
             if (!scanOk) {
+                if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) {
+                    PinLog("pin abort: process exited pid=%lu", (unsigned long)pid);
+                    CloseHandle(h);
+                    return 0;
+                }
                 PinLog("skip unsupported build pid=%lu", (unsigned long)pid);
                 LogMsg(L"PID %lu: unsupported client version, skipped", (unsigned long)pid);
                 VerifyUpdate(pid, (int)kind, 2, 4, 4, 4);
@@ -1803,6 +2251,34 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
             PinLog("rescan unsaved kind=%d pid=%lu", (int)kind, (unsigned long)pid);
             LogMsg(L"Client updated; offsets re-captured but the settings could not be written; using them for this session.");
             ShowIniSaveWarn();
+        } else if (!ok) {
+            // No readable signature during the whole window: either a very slow
+            // .text decryption or a moved signature / stale ini of the same build.
+            // .text is usually ready by now, so try one full scan to self-heal;
+            // if it fails, fall through to the window-passed probe below rather
+            // than misreporting an unsupported build.
+            PinLog("verify wait expired pid=%lu sig=0x%lX, single rescan", (unsigned long)pid, (unsigned long)sigRva);
+            BOOL saved = FALSE;
+            BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off, &saved, ct);
+            if (scanOk) {
+                rva = off->uncensor_rva;
+                if (saved) {
+                    PinLog("rescan saved kind=%d", (int)kind);
+                    LogMsg(L"Client offsets re-captured. Please exit the game normally and start it again.");
+                    PostToast(TOAST_CLIENT_UPDATED);
+                    VerifyUpdate(pid, (int)kind, 2, 2, 4, 4);
+                    PinMarkRestart(pid);
+                    CloseHandle(h);
+                    return 0;
+                }
+                PinLog("rescan unsaved kind=%d pid=%lu", (int)kind, (unsigned long)pid);
+                LogMsg(L"Offsets re-captured but the settings could not be written; using them for this session.");
+                ShowIniSaveWarn();
+            } else if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) {
+                PinLog("pin abort: process exited pid=%lu", (unsigned long)pid);
+                CloseHandle(h);
+                return 0;
+            }
         }
         // Signature matches the ini record: this is the recorded build. Reuse
         // the stored version / sha256 in the log; do not recompute the hash.
@@ -1827,7 +2303,6 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
     }
     ULONGLONG pinEnd, fullEnd;
     {
-        ULONGLONG ct = GetProcStartTime(pid);
         FILETIME nowft; GetSystemTimeAsFileTime(&nowft);
         ULONGLONG now = ((ULONGLONG)nowft.dwHighDateTime << 32) | nowft.dwLowDateTime;
         ULONGLONG ageMs = ct ? (now - ct) / 10000 : 0;
@@ -1882,7 +2357,7 @@ static DWORD WINAPI HarmonizePinThreadBody(DWORD pid) {
                (unsigned long)pid, (unsigned long)off->uncensor_rva,
                (unsigned long)off->svc_rva, (unsigned)oldDefaultByte, (int)oldDefaultOk);
         BOOL saved = FALSE;
-        BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off, &saved);
+        BOOL scanOk = ScanAndSaveOffsets(h, base, kind, path, havePath, (ClientOffsets*)off, &saved, ct);
         if (!scanOk) {
             PinLog("guard rescan failed pid=%lu", (unsigned long)pid);
             LogMsg(L"Offset validation failed. Make sure the game reached the login screen and try again.");
@@ -2093,12 +2568,12 @@ static DWORD WINAPI HarmonizeWatchThread(LPVOID unused) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     while (g_thrRunning) {
         PrunePinPids();
+        // The incremental watch only looks forward for newly appeared processes
+        // (see ProcIncrementalPoll); on old systems or errors WowProcs falls
+        // back to the full FindProcesses snapshot; detection latency is the same.
+        if (ProcIncrementalReady()) ProcIncrementalPoll(IsWowName);
         DWORD pids[16];
-        // Per-round PID snapshot comparison (see FindProcessesFast): only new
-        // PIDs query the image name, and transient lookup failures are not
-        // cached (retried next round), so newly started clients are never
-        // missed; PinOnce dedupes by active/throttle and retries failed threads.
-        int n = FindProcesses(IsWowName, pids, 16);
+        int n = WowProcs(pids, 16);
         for (int i = 0; i < n; i++) {
             PinOnce(pids[i]);
         }
@@ -2212,7 +2687,7 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor, B
     LeaveCriticalSection(&g_pinCS);
     // Only count clients that are still running; stale records must not look like multi-client.
     DWORD livePids[MAX_PROC];
-    int liveN = FindProcesses(IsWowName, livePids, MAX_PROC);
+    int liveN = WowProcs(livePids, MAX_PROC);
     if (liveN == 0) {
         g_gameRunning = FALSE;
         wcscpy(out, kWaitText);
@@ -2311,7 +2786,7 @@ static void UpdateUI(void) {
     if (now - probeAt >= 1000) {
         probeAt = now;
         DWORD pids[16];
-        g_gameRunning = FindProcesses(IsWowName, pids, 16) > 0;
+        g_gameRunning = WowProcs(pids, 16) > 0;
     }
     wchar_t statusBuf[192];
     if (!g_gameRunning) {
