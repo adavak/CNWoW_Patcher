@@ -19,8 +19,22 @@ jobs:
 
       - name: Setup w64devkit
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          Invoke-WebRequest -Uri "https://github.com/skeeto/w64devkit/releases/download/v2.9.0/w64devkit-x64-2.9.0.7z.exe" -OutFile w64devkit.exe
+          # 取 w64devkit 最新正式版，并用该 release 附件的 GitHub API digest 校验下载包。
+          $api = 'https://api.github.com/repos/skeeto/w64devkit/releases/latest'
+          $hdr = @{ 'User-Agent' = 'CNWoW-Patcher-CI' }
+          if ($env:GH_TOKEN) { $hdr['Authorization'] = "Bearer $env:GH_TOKEN" }
+          try { $rel = Invoke-RestMethod -Headers $hdr -Uri $api }
+          catch { $rel = Invoke-RestMethod -Headers @{ 'User-Agent' = 'CNWoW-Patcher-CI' } -Uri $api }
+          $asset = $rel.assets | Where-Object { $_.name -match '^w64devkit-x64-.*\.7z\.exe$' } | Select-Object -First 1
+          if (-not $asset) { throw "w64devkit x64 asset not found in $($rel.tag_name)" }
+          if (-not $asset.digest -or -not $asset.digest.StartsWith('sha256:')) { throw "w64devkit asset digest missing: $($asset.name)" }
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile w64devkit.exe
+          $want = $asset.digest.Substring(7).ToUpper()
+          $got = (Get-FileHash -LiteralPath w64devkit.exe -Algorithm SHA256).Hash
+          if ($got -ne $want) { throw "w64devkit SHA256 mismatch: $got" }
           .\w64devkit.exe -y -oC:\w64devkit
           echo "C:\w64devkit\w64devkit\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8
 
