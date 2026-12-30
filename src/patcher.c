@@ -71,7 +71,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.44.0"
+#define APP_VER  L"v1.45.0"
 
 #define IDC_START_BTN  1003
 #define IDC_STATUS_DOT 1004
@@ -394,18 +394,19 @@ typedef struct {
     const wchar_t *label;    // 界面/日志名
     const wchar_t *product;  // 战网产品 ID（agent/catalog 用）
 } ClientMeta;
+// 顺序与 ClientKind 枚举一致，直接按枚举值取对应项。
 static const ClientMeta g_metaClients[] = {
     { CK_RETAIL,        L"_retail_",        L"正式服",     L"wow" },
     { CK_FOREVER,       L"_forever_",       L"无限服",     L"wowf" },
+    { CK_CLASSIC_ERA,   L"_classic_era_",   L"经典旧世",   L"wow_classic_era" },
+    { CK_ANNIVERSARY,   L"_anniversary_",   L"周年服",     L"wow_anniversary" },
     { CK_CLASSIC_TITAN, L"_classic_titan_", L"时光服",     L"wow_classic_titan" },
     { CK_CLASSIC,       L"_classic_",       L"熊猫人怀旧", L"wow_classic" },
-    { CK_ANNIVERSARY,   L"_anniversary_",   L"周年服",     L"wow_anniversary" },
-    { CK_CLASSIC_ERA,   L"_classic_era_",   L"经典旧世",   L"wow_classic_era" },
 };
+#define META_CLIENT_COUNT ((int)(sizeof(g_metaClients) / sizeof(g_metaClients[0])))
 static const ClientMeta *MetaForKind(ClientKind k) {
-    for (int i = 0; i < (int)(sizeof(g_metaClients) / sizeof(g_metaClients[0])); i++)
-        if (g_metaClients[i].kind == k) return &g_metaClients[i];
-    return NULL;
+    if ((unsigned)k >= (unsigned)META_CLIENT_COUNT) return NULL;
+    return &g_metaClients[k];
 }
 
 // 快速进程枚举：K32EnumProcesses 只取 PID 列表（单次系统调用约 20µs），
@@ -1354,20 +1355,28 @@ static ClientOffsets g_offClassicEra   = { 0 };  // _classic_era_  永久 60
 static ClientOffsets g_offAnniversary  = { 0 };  // _anniversary_  周年服（TBC）
 static ClientOffsets g_offClassicTitan = { 0 };  // _classic_titan_ 时光服
 static ClientOffsets g_offClassic      = { 0 };  // _classic_      熊猫人怀旧
+// 客户端类型 -> ini 段名 / 偏移表（顺序与 ClientKind 枚举一致）。
+typedef struct { const wchar_t *sec; ClientOffsets *off; } IniSection;
+static const IniSection g_iniSections[] = {
+    { L"retail",        &g_offRetail },
+    { L"forever",       &g_offForever },
+    { L"classic_era",   &g_offClassicEra },
+    { L"anniversary",   &g_offAnniversary },
+    { L"classic_titan", &g_offClassicTitan },
+    { L"classic",       &g_offClassic },
+};
+#define INI_SECTION_COUNT ((int)(sizeof(g_iniSections) / sizeof(g_iniSections[0])))
+static const wchar_t *SectionForKind(ClientKind k) {
+    if ((unsigned)k >= (unsigned)INI_SECTION_COUNT) return NULL;
+    return g_iniSections[k].sec;
+}
 static BOOL OffReady(const ClientOffsets *o) {
     // region_rva 只用于日志探测，不参与写入；svc_value_off 默认 0x120，缺失不阻止生效。
     return o && o->uncensor_rva && o->svc_rva && o->sig_rva;
 }
 static const ClientOffsets *OffForKind(ClientKind k) {
-    switch (k) {
-    case CK_RETAIL: return &g_offRetail;
-    case CK_FOREVER: return &g_offForever;
-    case CK_CLASSIC_ERA: return &g_offClassicEra;
-    case CK_ANNIVERSARY: return &g_offAnniversary;
-    case CK_CLASSIC_TITAN: return &g_offClassicTitan;
-    case CK_CLASSIC: return &g_offClassic;
-    default: return NULL;
-    }
+    if ((unsigned)k >= (unsigned)INI_SECTION_COUNT) return NULL;
+    return g_iniSections[k].off;
 }
 static BYTE *FindWowModuleBaseFast(DWORD pid) {
     // 快路径：PEB->ImageBaseAddress，直接读主模块基址。
@@ -1545,22 +1554,6 @@ static void PinLogW(const wchar_t *fmt, ...) {
 // exe 内置 RCDATA 默认值（发版时由仓库同名 ini 编译进来，仅含 [settings]）。
 // 0 = 明确未配置（placeholder）；RVA 的 1..0xFFFF 视为写错，忽略该键。
 #define INI_FILE_NAME L"CN-WoW Patcher.ini"
-
-typedef struct { const wchar_t *sec; ClientOffsets *off; } IniSection;
-static const IniSection g_iniSections[] = {
-    { L"retail",        &g_offRetail },
-    { L"forever",       &g_offForever },
-    { L"classic_era",   &g_offClassicEra },
-    { L"anniversary",   &g_offAnniversary },
-    { L"classic_titan", &g_offClassicTitan },
-    { L"classic",       &g_offClassic },
-};
-#define INI_SECTION_COUNT ((int)(sizeof(g_iniSections) / sizeof(g_iniSections[0])))
-
-static const wchar_t *SectionForKind(ClientKind k) {
-    if ((unsigned)k >= (unsigned)INI_SECTION_COUNT) return NULL;
-    return g_iniSections[k].sec;
-}
 
 static wchar_t g_iniCachePath[1200];
 static wchar_t g_iniActivePath[1200];  // 缓存 ini 存在时 == g_iniCachePath；不存在时为空（用内置资源）
@@ -1874,36 +1867,69 @@ static void IniSaveLock(void) {
 }
 static void IniSaveUnlock(void) { LeaveCriticalSection(&g_iniSaveCS); }
 
-// 共用设置统一写在文件最上端的 [settings] 段；保存时顺带清掉旧格式散落在
-// 各客户端段里的 inject / inject_ver / exit_after_game。
-static BOOL IniWriteSettingsExImpl(const wchar_t *path, BOOL injectOn, BOOL exitOn, BOOL writeVer) {
-    if (!path || !path[0]) return FALSE;
-    char *data = NULL;
-    long len = 0;
+// 读取整个 ini 文件。文件不存在按空内容处理（*missing = TRUE）；读取失败返回 FALSE 并记日志。
+static BOOL IniLoadRaw(const wchar_t *path, const wchar_t *who, char **out, long *outLen, BOOL *missing) {
+    *out = NULL;
+    *outLen = 0;
+    if (missing) *missing = FALSE;
     FILE *f = _wfopen(path, L"rb");
-    if (f) {
-        fseek(f, 0, SEEK_END);
-        len = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        if (len < 0) {
-            fclose(f);
-            PinLogW(L"ini settings read fail path=%ls", path);
-            return FALSE;
+    if (!f) {
+        if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
+            if (missing) *missing = TRUE;
+            return TRUE;
         }
-        if (len > 0) {
-            data = (char*)malloc((size_t)len);
-            if (!data || fread(data, 1, (size_t)len, f) != (size_t)len) {
-                free(data);
-                fclose(f);
-                PinLogW(L"ini settings read fail path=%ls", path);
-                return FALSE;
-            }
-        }
-        fclose(f);
-    } else if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
-        PinLogW(L"ini settings read fail path=%ls", path);
+        PinLogW(L"%ls read fail path=%ls", who, path);
         return FALSE;
     }
+    BOOL ok = FALSE;
+    char *data = NULL;
+    long len = 0;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        len = ftell(f);
+        if (len >= 0 && fseek(f, 0, SEEK_SET) == 0) {
+            if (len == 0) {
+                ok = TRUE;
+            } else {
+                data = (char*)malloc((size_t)len);
+                if (data && fread(data, 1, (size_t)len, f) == (size_t)len) ok = TRUE;
+            }
+        }
+    }
+    fclose(f);
+    if (!ok) {
+        PinLogW(L"%ls read fail path=%ls", who, path);
+        free(data);
+        return FALSE;
+    }
+    *out = data;
+    *outLen = len;
+    return TRUE;
+}
+
+// 写临时文件后原子替换目标 ini；失败时清理临时文件并记日志。
+static BOOL IniAtomicWrite(const wchar_t *path, const wchar_t *who, const char *out, size_t o) {
+    wchar_t tmp[1280];
+    _snwprintf(tmp, 1280, L"%ls.%lu.tmp", path, (unsigned long)GetCurrentProcessId());
+    FILE *w = _wfopen(tmp, L"wb");
+    if (!w) {
+        PinLogW(L"%ls write fail path=%ls", who, tmp);
+        return FALSE;
+    }
+    BOOL ok = fwrite(out, 1, o, w) == o;
+    if (fclose(w) != 0) ok = FALSE;
+    if (ok && !MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING)) ok = FALSE;
+    if (!ok) {
+        DeleteFileW(tmp);
+        PinLogW(L"%ls write fail path=%ls", who, path);
+    }
+    return ok;
+}
+
+// 重写 ini 的公共开头：复制原 BOM，按原换行风格写出规范化 [settings] 段；
+// 返回写入后的偏移，同时带出 BOM 长度和换行符供后续逐行处理。
+static size_t IniEmitSettingsHeader(char *out, size_t cap, const char *data, long len,
+                                    BOOL injectOn, BOOL exitOn, BOOL writeVer,
+                                    long *outBom, const char **outNl) {
     long bom = (data && len >= 3 && (unsigned char)data[0] == 0xEF &&
                 (unsigned char)data[1] == 0xBB && (unsigned char)data[2] == 0xBF) ? 3 : 0;
     int crlf = 0;
@@ -1912,19 +1938,32 @@ static BOOL IniWriteSettingsExImpl(const wchar_t *path, BOOL injectOn, BOOL exit
     const char *nl = crlf ? "\r\n" : "\n";
     char verA[32] = "";
     WideCharToMultiByte(CP_UTF8, 0, APP_VER, -1, verA, sizeof(verA), NULL, NULL);
-
-    size_t cap = (size_t)(len > 0 ? len : 0) + 8192;
-    char *out = (char*)malloc(cap);
-    if (!out) { free(data); return FALSE; }
     size_t o = 0;
     if (bom) { memcpy(out, data, (size_t)bom); o += (size_t)bom; }
-
     o += (size_t)snprintf(out + o, cap - o, "[settings]%s", nl);
     o += (size_t)snprintf(out + o, cap - o, "inject = %d%s", injectOn ? 1 : 0, nl);
     if (writeVer) o += (size_t)snprintf(out + o, cap - o, "inject_ver = %s%s", verA, nl);
     o += (size_t)snprintf(out + o, cap - o, "exit_after_game = %d%s", exitOn ? 1 : 0, nl);
     o += (size_t)snprintf(out + o, cap - o, "app_ver = %s%s", verA, nl);
     o += (size_t)snprintf(out + o, cap - o, "%s", nl);
+    *outBom = bom;
+    *outNl = nl;
+    return o;
+}
+
+// 共用设置统一写在文件最上端的 [settings] 段；保存时顺带清掉旧格式散落在
+// 各客户端段里的 inject / inject_ver / exit_after_game。
+static BOOL IniWriteSettingsExImpl(const wchar_t *path, BOOL injectOn, BOOL exitOn, BOOL writeVer) {
+    if (!path || !path[0]) return FALSE;
+    char *data = NULL;
+    long len = 0;
+    if (!IniLoadRaw(path, L"ini settings", &data, &len, NULL)) return FALSE;
+    size_t cap = (size_t)(len > 0 ? len : 0) + 8192;
+    char *out = (char*)malloc(cap);
+    if (!out) { free(data); return FALSE; }
+    long bom = 0;
+    const char *nl = "\n";
+    size_t o = IniEmitSettingsHeader(out, cap, data, len, injectOn, exitOn, writeVer, &bom, &nl);
 
     int inSettings = 0;
     for (long i = bom; data && i < len;) {
@@ -1960,22 +1999,7 @@ static BOOL IniWriteSettingsExImpl(const wchar_t *path, BOOL injectOn, BOOL exit
         i = (le < len) ? le + 1 : le;
     }
 
-    wchar_t tmp[1280];
-    _snwprintf(tmp, 1280, L"%ls.%lu.tmp", path, (unsigned long)GetCurrentProcessId());
-    FILE *w = _wfopen(tmp, L"wb");
-    if (!w) {
-        PinLogW(L"ini settings write fail path=%ls", tmp);
-        free(data);
-        free(out);
-        return FALSE;
-    }
-    BOOL ok = fwrite(out, 1, o, w) == o;
-    if (fclose(w) != 0) ok = FALSE;
-    if (ok && !MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING)) ok = FALSE;
-    if (!ok) {
-        DeleteFileW(tmp);
-        PinLogW(L"ini settings write fail path=%ls", path);
-    }
+    BOOL ok = IniAtomicWrite(path, L"ini settings", out, o);
     free(data);
     free(out);
     return ok;
@@ -2073,52 +2097,18 @@ static void IniReconcileOnUpdate(const wchar_t *path) {
 
     char *data = NULL;
     long len = 0;
-    FILE *f = _wfopen(path, L"rb");
-    if (!f) {
-        PinLogW(L"ini reconcile read fail path=%ls", path);
-        return;
-    }
-    fseek(f, 0, SEEK_END);
-    len = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (len < 0) {
-        fclose(f);
-        PinLogW(L"ini reconcile read fail path=%ls", path);
-        return;
-    }
-    if (len > 0) {
-        data = (char*)malloc((size_t)len);
-        if (!data || fread(data, 1, (size_t)len, f) != (size_t)len) {
-            free(data);
-            fclose(f);
-            PinLogW(L"ini reconcile read fail path=%ls", path);
-            return;
-        }
-    }
-    fclose(f);
-    long bom = (data && len >= 3 && (unsigned char)data[0] == 0xEF &&
-                (unsigned char)data[1] == 0xBB && (unsigned char)data[2] == 0xBF) ? 3 : 0;
-    int crlf = 0;
-    for (long i = 0; data && i + 1 < len; i++)
-        if (data[i] == '\r' && data[i + 1] == '\n') { crlf = 1; break; }
-    const char *nl = crlf ? "\r\n" : "\n";
-    char verA[32] = "";
-    WideCharToMultiByte(CP_UTF8, 0, APP_VER, -1, verA, sizeof(verA), NULL, NULL);
-
+    BOOL missing = FALSE;
+    if (!IniLoadRaw(path, L"ini reconcile", &data, &len, &missing) || missing) return;
     size_t cap = (size_t)(len > 0 ? len : 0) + 16384;
     char *out = (char*)malloc(cap);
     if (!out) { free(data); return; }
-    size_t o = 0;
-    if (bom) { memcpy(out, data, (size_t)bom); o += (size_t)bom; }
-
-    o += (size_t)snprintf(out + o, cap - o, "[settings]%s", nl);
+    long bom = 0;
+    const char *nl = "\n";
     // inject_ver 无效（乱填/缺失）时不算有效绑定，inject 一并归零，等用户重新确认。
-    o += (size_t)snprintf(out + o, cap - o, "inject = %d%s",
-                          (haveInj && inj && injVerValid) ? 1 : 0, nl);
-    if (injVerValid) o += (size_t)snprintf(out + o, cap - o, "inject_ver = %s%s", verA, nl);
-    o += (size_t)snprintf(out + o, cap - o, "exit_after_game = %d%s", (haveExit && exitg) ? 1 : 0, nl);
-    o += (size_t)snprintf(out + o, cap - o, "app_ver = %s%s", verA, nl);
-    o += (size_t)snprintf(out + o, cap - o, "%s", nl);
+    size_t o = IniEmitSettingsHeader(out, cap, data, len,
+                                     (haveInj && inj && injVerValid) ? 1 : 0,
+                                     (haveExit && exitg) ? 1 : 0, injVerValid,
+                                     &bom, &nl);
 
     // 首个段之前的注释/空行保留在 [settings] 之后。
     for (long i = bom; data && i < len;) {
@@ -2177,22 +2167,7 @@ static void IniReconcileOnUpdate(const wchar_t *path) {
         }
     }
 
-    wchar_t tmp[1280];
-    _snwprintf(tmp, 1280, L"%ls.%lu.tmp", path, (unsigned long)GetCurrentProcessId());
-    FILE *w = _wfopen(tmp, L"wb");
-    if (!w) {
-        PinLogW(L"ini reconcile write fail path=%ls", tmp);
-        free(data);
-        free(out);
-        return;
-    }
-    BOOL ok = fwrite(out, 1, o, w) == o;
-    if (fclose(w) != 0) ok = FALSE;
-    if (ok && !MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING)) ok = FALSE;
-    if (!ok) {
-        DeleteFileW(tmp);
-        PinLogW(L"ini reconcile write fail path=%ls", path);
-    }
+    IniAtomicWrite(path, L"ini reconcile", out, o);
     free(data);
     free(out);
 }
@@ -5184,6 +5159,13 @@ static void PatchAll(void) {
 static BOOL g_inTray = FALSE;
 static void TrayShow(void) { if (Shell_NotifyIconW(NIM_ADD, &g_nid)) g_inTray = TRUE; }
 static void TrayHide(void) { if (Shell_NotifyIconW(NIM_DELETE, &g_nid)) g_inTray = FALSE; }
+// 从托盘或二次启动唤出主窗口：显示、恢复、置前并移除托盘图标。
+static void RevealMainWindow(HWND hwnd) {
+    ShowWindow(hwnd, SW_SHOW);
+    ShowWindow(hwnd, SW_RESTORE);
+    SetForegroundWindow(hwnd);
+    TrayHide();
+}
 // 托盘悬停提示带上当前状态，窗口在托盘时也能看到进展。
 static void TrayUpdateTip(const wchar_t *status) {
     wchar_t tip[ARRAYSIZE(g_nid.szTip)];
@@ -5969,6 +5951,15 @@ static void ApplyChaosSelection(int id) {
     UpdateChaosLabel();
     RecordMode();
 }
+// 在鼠标位置弹出菜单并由本函数负责销毁；flags 带 TPM_RETURNCMD 时返回所选命令。
+static int PopupMenuAtCursor(HMENU menu, HWND owner, UINT flags) {
+    POINT pt;
+    GetCursorPos(&pt);
+    SetForegroundWindow(owner);
+    int cmd = TrackPopupMenu(menu, flags, pt.x, pt.y, 0, owner, NULL);
+    DestroyMenu(menu);
+    return cmd;
+}
 static void ShowChaosMenu(void) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
@@ -5981,11 +5972,7 @@ static void ShowChaosMenu(void) {
         UINT f = MF_STRING | (g_chaosFixed == n ? MF_CHECKED : 0);
         AppendMenuW(menu, f, IDM_CHAOS_RANDOM + n, label);
     }
-    POINT pt;
-    GetCursorPos(&pt);
-    SetForegroundWindow(g_hwnd);
-    TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hwnd, NULL);
-    DestroyMenu(menu);
+    PopupMenuAtCursor(menu, g_hwnd, TPM_RIGHTBUTTON);
 }
 
 static BOOL FindBattleNetPath(wchar_t *out, int cap) {
@@ -6287,18 +6274,25 @@ static wchar_t *BuildDiagnosticText(void) {
     return out;
 }
 
+// 手动切换设置后统一写回 ini、记日志，并按保存结果弹提示。
+static void CommitSettingToggle(const char *tag, BOOL on, const wchar_t *logOn, const wchar_t *logOff,
+                                int toastOn, int toastOff) {
+    const wchar_t *ini = g_iniCachePath;
+    BOOL saved = IniWriteSettings(ini, g_injectAllowed, g_exitAfterGame);
+    PinLog("%s manual on=%d saved=%d ini=%ls", tag, (int)on, (int)saved,
+           (ini && ini[0]) ? ini : L"?");
+    LogMsg(on ? logOn : logOff);
+    if (!saved) ShowToastId(TOAST_SETTINGS_WARN);
+    else ShowToastId(on ? toastOn : toastOff);
+}
+
 static void ToggleInjectMode(void) {
     BOOL on = g_injectAllowed ? FALSE : TRUE;
     g_injectAllowed = on;
     g_injectManualOff = on ? FALSE : TRUE;
     InterlockedExchange(&g_injectRecommended, 0);  // 用户已手动选择，清掉推荐标记
-    const wchar_t *ini = g_iniCachePath;
-    BOOL saved = IniWriteSettings(ini, on, g_exitAfterGame);
-    PinLog("inject manual on=%d saved=%d ini=%ls", (int)on, (int)saved,
-           (ini && ini[0]) ? ini : L"?");
-    LogMsg(on ? L"注入模式已手动开启" : L"注入模式已手动关闭");
-    if (!saved) ShowToastId(TOAST_SETTINGS_WARN);
-    else ShowToastId(on ? TOAST_INJECT_ON : TOAST_INJECT_OFF);
+    CommitSettingToggle("inject", on, L"注入模式已手动开启", L"注入模式已手动关闭",
+                        TOAST_INJECT_ON, TOAST_INJECT_OFF);
 }
 
 static void ToggleExitAfterGame(void) {
@@ -6308,13 +6302,8 @@ static void ToggleExitAfterGame(void) {
         g_exitAt = 0;
         KillTimer(g_hwnd, TIMER_EXIT);
     }
-    const wchar_t *ini = g_iniCachePath;
-    BOOL saved = IniWriteSettings(ini, g_injectAllowed, on);
-    PinLog("exit_after_game manual on=%d saved=%d ini=%ls", (int)on, (int)saved,
-           (ini && ini[0]) ? ini : L"?");
-    LogMsg(on ? L"自动退出已开启" : L"自动退出已关闭");
-    if (!saved) ShowToastId(TOAST_SETTINGS_WARN);
-    else ShowToastId(on ? TOAST_EXIT_ON : TOAST_EXIT_OFF);
+    CommitSettingToggle("exit_after_game", on, L"自动退出已开启", L"自动退出已关闭",
+                        TOAST_EXIT_ON, TOAST_EXIT_OFF);
 }
 
 static void ShowFeedbackMenu(void) {
@@ -6331,11 +6320,7 @@ static void ShowFeedbackMenu(void) {
     AppendMenuW(menu, MF_STRING, IDM_FEEDBACK_QQ, L"QQ 群 339651215（复制群号）");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, IDM_FEEDBACK_LOG, L"打开日志目录");
-    POINT pt;
-    GetCursorPos(&pt);
-    SetForegroundWindow(g_hwnd);
-    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hwnd, NULL);
-    DestroyMenu(menu);
+    int cmd = PopupMenuAtCursor(menu, g_hwnd, TPM_RETURNCMD | TPM_RIGHTBUTTON);
     if (cmd == IDM_FEEDBACK_GITHUB) {
         ShellExecuteW(g_hwnd, L"open", L"https://github.com/adavak/CNWoW_Patcher/issues/new", NULL, NULL, SW_SHOWNORMAL);
     } else if (cmd == IDM_FEEDBACK_QQ) {
@@ -6970,21 +6955,15 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             AppendMenuW(menu, MF_STRING, 1, L"显示窗口");
             AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(menu, MF_STRING, 2, L"彻底退出");
-            POINT pt; GetCursorPos(&pt);
-            SetForegroundWindow(hwnd);
-            int r = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
-            DestroyMenu(menu);
-            if (r == 1) { ShowWindow(hwnd, SW_SHOW); SetForegroundWindow(hwnd); TrayHide(); }
-            else if (r == 2) { DestroyWindow(hwnd); }
+            int r = PopupMenuAtCursor(menu, hwnd, TPM_RETURNCMD | TPM_RIGHTBUTTON);
+            if (r == 1) RevealMainWindow(hwnd);
+            else if (r == 2) DestroyWindow(hwnd);
         } else if (LOWORD(lp) == WM_LBUTTONDBLCLK) {
-            ShowWindow(hwnd, SW_SHOW); SetForegroundWindow(hwnd); TrayHide();
+            RevealMainWindow(hwnd);
         }
         return 0;
     case WM_SHOW_EXISTING:
-        ShowWindow(hwnd, SW_SHOW);
-        ShowWindow(hwnd, SW_RESTORE);
-        SetForegroundWindow(hwnd);
-        TrayHide();
+        RevealMainWindow(hwnd);
         return 0;
     case WM_SHOW_TOAST:
         ShowToastId((int)wp);
