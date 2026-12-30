@@ -28,7 +28,7 @@
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #endif
 
-#define APP_VER  L"v1.44.0"
+#define APP_VER  L"v1.45.0"
 #define CFG_NAME L"数据库"
 #define LogMsg(...) ((void)0)
 #define PinLog(...) ((void)0)
@@ -1024,20 +1024,31 @@ static ClientOffsets g_offClassicEra   = { 0 };  // _classic_era_  永久 60
 static ClientOffsets g_offAnniversary  = { 0 };  // _anniversary_  周年服（TBC）
 static ClientOffsets g_offClassicTitan = { 0 };  // _classic_titan_ 时光服
 static ClientOffsets g_offClassic      = { 0 };  // _classic_      熊猫人怀旧
+// 客户端类型 -> 数据库记录名 / 偏移槽（顺序与 ClientKind 枚举一致）。
+typedef struct { const char *dbName; ClientOffsets *off; } ClientEntry;
+static const ClientEntry g_clients[] = {
+    { "retail",        &g_offRetail },
+    { "forever",       &g_offForever },
+    { "classic_era",   &g_offClassicEra },
+    { "anniversary",   &g_offAnniversary },
+    { "classic_titan", &g_offClassicTitan },
+    { "classic",       &g_offClassic },
+};
+#define CLIENT_COUNT ((int)(sizeof(g_clients) / sizeof(g_clients[0])))
+static const char *DbNameForKind(ClientKind k) {
+    return (unsigned)k < (unsigned)CLIENT_COUNT ? g_clients[k].dbName : NULL;
+}
+static ClientKind DbKindForName(const char *name) {
+    for (int i = 0; name && i < CLIENT_COUNT; i++)
+        if (strcmp(name, g_clients[i].dbName) == 0) return (ClientKind)i;
+    return CK_NONE;
+}
+static ClientOffsets *OffForKind(ClientKind k) {
+    return (unsigned)k < (unsigned)CLIENT_COUNT ? g_clients[k].off : NULL;
+}
 static BOOL OffReady(const ClientOffsets *o) {
     // region_rva 只用于日志探测，不参与写入；缺它不应阻止已有偏移生效。
     return o && o->uncensor_rva && o->svc_rva && o->sig_rva && o->svc_value_off;
-}
-static const ClientOffsets *OffForKind(ClientKind k) {
-    switch (k) {
-    case CK_RETAIL: return &g_offRetail;
-    case CK_FOREVER: return &g_offForever;
-    case CK_CLASSIC_ERA: return &g_offClassicEra;
-    case CK_ANNIVERSARY: return &g_offAnniversary;
-    case CK_CLASSIC_TITAN: return &g_offClassicTitan;
-    case CK_CLASSIC: return &g_offClassic;
-    default: return NULL;
-    }
 }
 static BYTE *FindWowModuleBaseFast(DWORD pid) {
     // 快路径：PEB->ImageBaseAddress，直接读主模块基址。
@@ -1111,37 +1122,6 @@ typedef struct {
 #pragma pack(pop)
 typedef char DbRecordSizeCheck[(sizeof(DbRecord) == DB_REC_SIZE) ? 1 : -1];
 
-static const char *DbNameForKind(ClientKind k) {
-    switch (k) {
-    case CK_RETAIL: return "retail";
-    case CK_FOREVER: return "forever";
-    case CK_CLASSIC_ERA: return "classic_era";
-    case CK_ANNIVERSARY: return "anniversary";
-    case CK_CLASSIC_TITAN: return "classic_titan";
-    case CK_CLASSIC: return "classic";
-    default: return NULL;
-    }
-}
-static ClientKind DbKindForName(const char *name) {
-    if (!strcmp(name, "retail")) return CK_RETAIL;
-    if (!strcmp(name, "forever")) return CK_FOREVER;
-    if (!strcmp(name, "classic_era")) return CK_CLASSIC_ERA;
-    if (!strcmp(name, "anniversary")) return CK_ANNIVERSARY;
-    if (!strcmp(name, "classic_titan")) return CK_CLASSIC_TITAN;
-    if (!strcmp(name, "classic")) return CK_CLASSIC;
-    return CK_NONE;
-}
-static ClientOffsets *DbOffSlot(ClientKind k) {
-    switch (k) {
-    case CK_RETAIL: return &g_offRetail;
-    case CK_FOREVER: return &g_offForever;
-    case CK_CLASSIC_ERA: return &g_offClassicEra;
-    case CK_ANNIVERSARY: return &g_offAnniversary;
-    case CK_CLASSIC_TITAN: return &g_offClassicTitan;
-    case CK_CLASSIC: return &g_offClassic;
-    default: return NULL;
-    }
-}
 static DWORD DbCrc32(const void *data, size_t len) {
     const BYTE *p = (const BYTE*)data;
     DWORD c = 0xFFFFFFFFu;
@@ -1319,7 +1299,7 @@ static void LoadOffsets(void) {
     DbLoadRecords();
     for (int i = 0; i < g_dbCount; i++) {
         ClientKind k = DbKindForName(g_dbRecs[i].name);
-        ClientOffsets *o = DbOffSlot(k);
+        ClientOffsets *o = OffForKind(k);
         if (!o) continue;
         o->uncensor_rva  = g_dbRecs[i].uncensor_rva;
         o->svc_rva       = g_dbRecs[i].svc_rva;
