@@ -42,7 +42,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.44.0"
+#define APP_VER  L"v1.45.0"
 
 #define IDC_START_BTN  1003
 #define IDC_STATUS_DOT 1004
@@ -202,17 +202,18 @@ typedef struct {
     const wchar_t *label;    // UI / log label
     const wchar_t *product;  // Battle.net product id (agent/catalog)
 } ClientMeta;
+// Order matches the ClientKind enum so the table can be indexed directly.
 static const ClientMeta g_metaClients[] = {
     { CK_RETAIL,        L"_retail_",        L"Retail",            L"wow" },
     { CK_FOREVER,       L"_forever_",       L"Forever",           L"wowf" },
-    { CK_CLASSIC,       L"_classic_",       L"Classic",           L"wow_classic" },
-    { CK_ANNIVERSARY,   L"_anniversary_",   L"Anniversary",       L"wow_anniversary" },
     { CK_CLASSIC_ERA,   L"_classic_era_",   L"Classic Era / SoD", L"wow_classic_era" },
+    { CK_ANNIVERSARY,   L"_anniversary_",   L"Anniversary",       L"wow_anniversary" },
+    { CK_CLASSIC,       L"_classic_",       L"Classic",           L"wow_classic" },
 };
+#define META_CLIENT_COUNT ((int)(sizeof(g_metaClients) / sizeof(g_metaClients[0])))
 static const ClientMeta *MetaForKind(ClientKind k) {
-    for (int i = 0; i < (int)(sizeof(g_metaClients) / sizeof(g_metaClients[0])); i++)
-        if (g_metaClients[i].kind == k) return &g_metaClients[i];
-    return NULL;
+    if ((unsigned)k >= (unsigned)META_CLIENT_COUNT) return NULL;
+    return &g_metaClients[k];
 }
 
 // Fast process enumeration: K32EnumProcesses returns only the PID list
@@ -392,18 +393,26 @@ static ClientOffsets g_offForever = { 0, 0, 0, 0, 0 };
 static ClientOffsets g_offClassicEra   = { 0, 0, 0, 0, 0 };  // _classic_era_  Classic Era
 static ClientOffsets g_offAnniversary  = { 0, 0, 0, 0, 0 };  // _anniversary_  Anniversary (TBC)
 static ClientOffsets g_offClassic      = { 0, 0, 0, 0, 0 };  // _classic_      Classic (MoP)
+// Client kind -> ini section name / offsets table (same order as ClientKind).
+typedef struct { const wchar_t *sec; ClientOffsets *off; } IniSection;
+static const IniSection g_iniSections[] = {
+    { L"retail",        &g_offRetail },
+    { L"forever",       &g_offForever },
+    { L"classic_era",   &g_offClassicEra },
+    { L"anniversary",   &g_offAnniversary },
+    { L"classic",       &g_offClassic },
+};
+#define INI_SECTION_COUNT ((int)(sizeof(g_iniSections) / sizeof(g_iniSections[0])))
+static const wchar_t *SectionForKind(ClientKind k) {
+    if ((unsigned)k >= (unsigned)INI_SECTION_COUNT) return NULL;
+    return g_iniSections[k].sec;
+}
 static BOOL OffReady(const ClientOffsets *o) {
     return o && o->uncensor_rva && o->svc_rva && o->sig_rva && o->svc_value_off;
 }
 static const ClientOffsets *OffForKind(ClientKind k) {
-    switch (k) {
-    case CK_RETAIL: return &g_offRetail;
-    case CK_FOREVER: return &g_offForever;
-    case CK_CLASSIC_ERA: return &g_offClassicEra;
-    case CK_ANNIVERSARY: return &g_offAnniversary;
-    case CK_CLASSIC: return &g_offClassic;
-    default: return NULL;
-    }
+    if ((unsigned)k >= (unsigned)INI_SECTION_COUNT) return NULL;
+    return g_iniSections[k].off;
 }
 static BYTE *FindWowModuleBaseFast(DWORD pid) {
     // Fast path: PEB->ImageBaseAddress, read the main module base directly.
@@ -585,21 +594,6 @@ static void PinLogW(const wchar_t *fmt, ...) {
 // client offsets; all zeros mean "not captured yet").
 // 0 = explicitly unconfigured (placeholder); RVA 1..0xFFFF is treated as a typo.
 #define INI_FILE_NAME L"WoW Harmonizer.ini"
-
-typedef struct { const wchar_t *sec; ClientOffsets *off; } IniSection;
-static const IniSection g_iniSections[] = {
-    { L"retail",        &g_offRetail },
-    { L"forever",       &g_offForever },
-    { L"classic_era",   &g_offClassicEra },
-    { L"anniversary",   &g_offAnniversary },
-    { L"classic",       &g_offClassic },
-};
-#define INI_SECTION_COUNT ((int)(sizeof(g_iniSections) / sizeof(g_iniSections[0])))
-
-static const wchar_t *SectionForKind(ClientKind k) {
-    if ((unsigned)k >= (unsigned)INI_SECTION_COUNT) return NULL;
-    return g_iniSections[k].sec;
-}
 
 static wchar_t g_iniCachePath[1200];
 static wchar_t g_iniActivePath[1200];  // == g_iniCachePath when the cache ini exists, else empty (embedded)
@@ -2118,6 +2112,13 @@ static DWORD WINAPI HarmonizeWatchThread(LPVOID unused) {
 static BOOL g_inTray = FALSE;
 static void TrayShow(void) { if (Shell_NotifyIconW(NIM_ADD, &g_nid)) g_inTray = TRUE; }
 static void TrayHide(void) { if (Shell_NotifyIconW(NIM_DELETE, &g_nid)) g_inTray = FALSE; }
+// Bring the main window back from the tray or a second launch: show, restore, focus, drop tray icon.
+static void RevealMainWindow(HWND hwnd) {
+    ShowWindow(hwnd, SW_SHOW);
+    ShowWindow(hwnd, SW_RESTORE);
+    SetForegroundWindow(hwnd);
+    TrayHide();
+}
 // Tray hover tip carries the current status so it is visible while hidden in the tray.
 static void TrayUpdateTip(const wchar_t *status) {
     wchar_t tip[ARRAYSIZE(g_nid.szTip)];
@@ -2882,17 +2883,22 @@ static void ShowIniSaveWarn(void) {
     PostToast(TOAST_INI_WARN);
 }
 
+// Pop up the menu at the cursor and destroy it here; flags with TPM_RETURNCMD return the choice.
+static int PopupMenuAtCursor(HMENU menu, HWND owner, UINT flags) {
+    POINT pt;
+    GetCursorPos(&pt);
+    SetForegroundWindow(owner);
+    int cmd = TrackPopupMenu(menu, flags, pt.x, pt.y, 0, owner, NULL);
+    DestroyMenu(menu);
+    return cmd;
+}
 static void ShowFeedbackMenu(void) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     AppendMenuW(menu, MF_STRING, IDM_FEEDBACK_GITHUB, L"New GitHub Issue");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, IDM_FEEDBACK_LOG, L"Open log folder");
-    POINT pt;
-    GetCursorPos(&pt);
-    SetForegroundWindow(g_hwnd);
-    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hwnd, NULL);
-    DestroyMenu(menu);
+    int cmd = PopupMenuAtCursor(menu, g_hwnd, TPM_RETURNCMD | TPM_RIGHTBUTTON);
     if (cmd == IDM_FEEDBACK_GITHUB) {
         ShellExecuteW(g_hwnd, L"open", L"https://github.com/adavak/CNWoW_Patcher/issues/new", NULL, NULL, SW_SHOWNORMAL);
     } else if (cmd == IDM_FEEDBACK_LOG) {
@@ -3441,21 +3447,15 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             AppendMenuW(menu, MF_STRING, 1, L"Show window");
             AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(menu, MF_STRING, 2, L"Exit completely");
-            POINT pt; GetCursorPos(&pt);
-            SetForegroundWindow(hwnd);
-            int r = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
-            DestroyMenu(menu);
-            if (r == 1) { ShowWindow(hwnd, SW_SHOW); SetForegroundWindow(hwnd); TrayHide(); }
-            else if (r == 2) { DestroyWindow(hwnd); }
+            int r = PopupMenuAtCursor(menu, hwnd, TPM_RETURNCMD | TPM_RIGHTBUTTON);
+            if (r == 1) RevealMainWindow(hwnd);
+            else if (r == 2) DestroyWindow(hwnd);
         } else if (LOWORD(lp) == WM_LBUTTONDBLCLK) {
-            ShowWindow(hwnd, SW_SHOW); SetForegroundWindow(hwnd); TrayHide();
+            RevealMainWindow(hwnd);
         }
         return 0;
     case WM_SHOW_EXISTING:
-        ShowWindow(hwnd, SW_SHOW);
-        ShowWindow(hwnd, SW_RESTORE);
-        SetForegroundWindow(hwnd);
-        TrayHide();
+        RevealMainWindow(hwnd);
         return 0;
     case WM_SHOW_TOAST:
         ShowToastId((int)wp);
