@@ -373,8 +373,9 @@ int main(void) {
         }
     }
     {
-        // 配置偏移一致性：合成最小 PE（.text/.data 两节）。注册代码窗口里第一条
-        // mov [rip+disp32],bl 的目标必须等于 uncensor_rva，且 svc_rva 须与之配对。
+        // 配置偏移一致性：合成最小 PE32+（.text/.rdata/.data 三节）。sig 位于 .text，
+        // 之前 0x400 内有一条引用 .rdata 中 "overrideArchive" 的 LEA；其后 0x200 内的
+        // mov [rip+disp32],bl 必须写到 .data 里的默认值字节，svc_rva 须与之配对。
         unsigned char *img = (unsigned char *)VirtualAlloc(
             NULL, 0x4000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         check(img != NULL, "config verify test alloc");
@@ -384,18 +385,33 @@ int main(void) {
             dos->e_magic = IMAGE_DOS_SIGNATURE;
             dos->e_lfanew = 0x100;
             *(DWORD*)(img + 0x100) = IMAGE_NT_SIGNATURE;
-            *(WORD*)(img + 0x100 + 4 + 2) = 2;
-            *(WORD*)(img + 0x100 + 4 + 16) = 0xF0;
-            IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER*)(img + 0x100 + 4 + 20 + 0xF0);
-            memcpy(sec[0].Name, ".text", 5);
+            IMAGE_FILE_HEADER *fh = (IMAGE_FILE_HEADER*)(img + 0x104);
+            fh->Machine = IMAGE_FILE_MACHINE_AMD64;
+            fh->NumberOfSections = 3;
+            fh->SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+            IMAGE_OPTIONAL_HEADER64 *opt = (IMAGE_OPTIONAL_HEADER64*)(img + 0x118);
+            opt->Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+            opt->SizeOfImage = 0x4000;
+            opt->SizeOfHeaders = 0x1000;
+            IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER*)(img + 0x118 + sizeof(IMAGE_OPTIONAL_HEADER64));
+            memcpy(sec[0].Name, ".text", 6);
             sec[0].VirtualAddress = 0x1000;
             sec[0].Misc.VirtualSize = 0x1000;
             sec[0].Characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
-            memcpy(sec[1].Name, ".data", 5);
+            memcpy(sec[1].Name, ".rdata", 7);
             sec[1].VirtualAddress = 0x2000;
             sec[1].Misc.VirtualSize = 0x1000;
-            sec[1].Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
-            DWORD sigRva = 0x1010, uncRva = 0x2100, svcRva = uncRva - 0xB8;
+            sec[1].Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+            memcpy(sec[2].Name, ".data", 6);
+            sec[2].VirtualAddress = 0x3000;
+            sec[2].Misc.VirtualSize = 0x1000;
+            sec[2].Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+            DWORD sigRva = 0x1100, uncRva = 0x3100, svcRva = uncRva - 0xB8;
+            memcpy(img + 0x2010, "overrideArchive", 16);
+            DWORD leaRva = sigRva - 0x10;
+            img[leaRva] = 0x48; img[leaRva + 1] = 0x8D; img[leaRva + 2] = 0x05;
+            int ld = (int)(0x2010 - (leaRva + 7));
+            memcpy(img + leaRva + 3, &ld, 4);
             unsigned char *sig = img + sigRva;
             sig[0] = 0x0F; sig[1] = 0x94; sig[2] = 0xC3;
             const SIZE_T st = 8;
@@ -404,20 +420,86 @@ int main(void) {
             memcpy(sig + st + 2, &disp, 4);
             HANDLE self = GetCurrentProcess();
             BOOL sigOk = FALSE;
-            check(VerifyConfiguredOffsets(self, img, sigRva, uncRva, svcRva, &sigOk) && sigOk,
+            check(VerifyConfiguredOffsets(self, img, sigRva, uncRva, svcRva, &sigOk, NULL) && sigOk,
                   "config verify accepts consistent offsets");
-            check(!VerifyConfiguredOffsets(self, img, sigRva, uncRva + 8, svcRva + 8, &sigOk) && sigOk,
+            check(!VerifyConfiguredOffsets(self, img, sigRva, uncRva + 8, svcRva + 8, &sigOk, NULL) && sigOk,
                   "config verify rejects wrong destination");
-            check(!VerifyConfiguredOffsets(self, img, sigRva, uncRva, svcRva + 8, &sigOk) && sigOk,
+            check(!VerifyConfiguredOffsets(self, img, sigRva, uncRva, svcRva + 8, &sigOk, NULL) && sigOk,
                   "config verify rejects unpaired svc");
+            img[uncRva] = 2;
+            check(!VerifyConfiguredOffsets(self, img, sigRva, uncRva, svcRva, &sigOk, NULL) && sigOk,
+                  "config verify rejects invalid default byte");
+            img[uncRva] = 0;
+            BYTE savedLea[7];
+            memcpy(savedLea, img + leaRva, 7);
+            memset(img + leaRva, 0x90, 7);
+            check(!VerifyConfiguredOffsets(self, img, sigRva, uncRva, svcRva, &sigOk, NULL) && sigOk,
+                  "config verify requires overrideArchive reference");
+            memcpy(img + leaRva, savedLea, 7);
+            PeLayout a, b;
+            check(PeLoadMem(self, img, &a), "PeLoadMem parses synthetic image");
+            b = a;
+            check(PeSameImage(&a, &b), "PeSameImage identical");
+            b.timeDateStamp ^= 1;
+            check(!PeSameImage(&a, &b), "PeSameImage rejects timestamp change");
+            b = a;
+            b.secs[0].VirtualAddress += 0x1000;
+            check(!PeSameImage(&a, &b), "PeSameImage rejects section move");
             sig[2] = 0x90;
-            check(!VerifyConfiguredOffsets(self, img, sigRva, uncRva, svcRva, &sigOk) && !sigOk,
+            check(!VerifyConfiguredOffsets(self, img, sigRva, uncRva, svcRva, &sigOk, NULL) && !sigOk,
                   "config verify rejects broken signature");
             sig[2] = 0xC3;
             VirtualFree(img, 0, MEM_RELEASE);
         }
     }
 
+    // 增量进程监视：NtGetNextProcess 可用时，自身可被发现，新启动的进程下一轮即出现。
+    if (ProcIncrementalReady()) {
+        DWORD ip[64];
+        ProcIncrementalPoll(MatchSelftestProc);
+        int in = ProcIncrementalList(ip, 64);
+        BOOL self = FALSE;
+        for (int i = 0; i < in; i++) if (ip[i] == GetCurrentProcessId()) self = TRUE;
+        check(self, "ProcIncremental finds own process");
+        ProcIncrementalPoll(MatchDummyProc);
+        wchar_t src[MAX_PATH] = L"", dst[MAX_PATH] = L"";
+        GetSystemDirectoryW(src, MAX_PATH);
+        wcscat(src, L"\\ping.exe");
+        DWORD tn = GetTempPathW(MAX_PATH, dst);
+        if (tn && tn < MAX_PATH - 40) wcscat(dst, L"cnwow_selftest_dummy.exe");
+        DeleteFileW(dst);
+        BOOL copied = dst[0] && CopyFileW(src, dst, FALSE);
+        STARTUPINFOW si;
+        PROCESS_INFORMATION pi;
+        ZeroMemory(&si, sizeof(si));
+        si.cb = sizeof(si);
+        ZeroMemory(&pi, sizeof(pi));
+        wchar_t cmd[MAX_PATH + 64];
+        swprintf(cmd, MAX_PATH + 64, L"\"%ls\" -n 10 127.0.0.1", dst);
+        BOOL spawned = copied && CreateProcessW(dst, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
+                                                NULL, NULL, &si, &pi);
+        if (spawned) CloseHandle(pi.hThread);
+        BOOL found = FALSE;
+        if (spawned) {
+            ULONGLONG end = GetTickCount64() + 1500;
+            do {
+                ProcIncrementalPoll(MatchDummyProc);
+                int dn = ProcIncrementalList(ip, 64);
+                for (int i = 0; i < dn; i++) if (ip[i] == pi.dwProcessId) found = TRUE;
+                if (found) break;
+                Sleep(10);
+            } while (GetTickCount64() < end);
+        }
+        check(spawned && found, "ProcIncremental detects new pid");
+        if (spawned) {
+            TerminateProcess(pi.hProcess, 0);
+            WaitForSingleObject(pi.hProcess, 1000);
+            CloseHandle(pi.hProcess);
+        }
+        if (copied) DeleteFileW(dst);
+    } else {
+        printf("skip: NtGetNextProcess unavailable\n");
+    }
     _wremove(wtf);
     swprintf(wtf, MAX_PATH, L"%ls\\WTF", dir);
     _wrmdir(wtf);
