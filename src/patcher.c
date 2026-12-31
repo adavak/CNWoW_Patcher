@@ -128,7 +128,6 @@ static CRITICAL_SECTION g_logCS;
 static wchar_t g_logBuf[64][160];
 static int g_logCount = 0;
 static int g_logHead = 0;
-static int g_logStart = 0;
 static volatile BOOL g_thrRunning = TRUE;
 static volatile BOOL g_chaosOn = FALSE;
 static const wchar_t *kExpansionNames[] = {
@@ -152,9 +151,9 @@ static void RecordMode(void) {
     GetSystemTimeAsFileTime(&ft);
     ULONGLONG t = ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
     EnterCriticalSection(&g_patchCS);
-    if (g_historyN >= 64) {
-        memmove(g_history, g_history + 1, sizeof(g_history[0]) * 63);
-        g_historyN = 63;
+    if (g_historyN >= (int)ARRAYSIZE(g_history)) {
+        g_historyN = (int)ARRAYSIZE(g_history) - 1;
+        memmove(g_history, g_history + 1, sizeof(g_history[0]) * g_historyN);
     }
     g_history[g_historyN].time = t;
     g_history[g_historyN].fixed = g_chaosFixed;
@@ -339,9 +338,8 @@ static void LogMsg(const wchar_t *fmt, ...) {
     va_end(ap);
     EnterCriticalSection(&g_logCS);
     memcpy(g_logBuf[g_logHead], line, sizeof(line));
-    g_logHead = (g_logHead + 1) % 64;
-    if (g_logCount < 64) g_logCount++;
-    else g_logStart = (g_logStart + 1) % 64;
+    g_logHead = (g_logHead + 1) % ARRAYSIZE(g_logBuf);
+    if (g_logCount < (int)ARRAYSIZE(g_logBuf)) g_logCount++;
     if (g_logOpen && !g_logPending)
         g_logPending = PostMessageW(g_hwndLog, WM_APP_LOG, 0, 0);
     LeaveCriticalSection(&g_logCS);
@@ -1690,28 +1688,27 @@ static BOOL AppDataDir(wchar_t *dir, DWORD cap) {
         DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
         if (!n || n >= MAX_PATH) return FALSE;
     }
-    if (_snwprintf(dir, cap, L"%ls\\CN-WoW Patcher", base) <= 0) return FALSE;
+    int n = _snwprintf(dir, cap, L"%ls\\CN-WoW Patcher", base);
+    if (n <= 0 || (DWORD)n >= cap) return FALSE;
     CreateDirectoryW(dir, NULL);
     return TRUE;
 }
-static void PinLogInit(void) {
+static BOOL TempDir(wchar_t *dir, DWORD cap) {
+    DWORD n = GetTempPathW(cap, dir);
+    return n && n < cap;
+}
+static FILE *OpenPinLog(const wchar_t *dir) {
     wchar_t path[MAX_PATH * 2];
-    wchar_t dir[MAX_PATH] = L"";
-    if (AppDataDir(dir, MAX_PATH)) {
-        _snwprintf(g_pinLogDir, MAX_PATH, L"%ls\\", dir);
-        _snwprintf(path, ARRAYSIZE(path), L"%ls\\cnwow_pin.log", dir);
-        TrimPinLog(path);
-        g_pinLog = _wfopen(path, L"a");
-    }
-    if (!g_pinLog) {
-        wchar_t tmp2[MAX_PATH] = L"";
-        if (GetTempPathW(MAX_PATH, tmp2)) {
-            wcscpy(g_pinLogDir, tmp2);
-            _snwprintf(path, ARRAYSIZE(path), L"%ls%ls", tmp2, L"cnwow_pin.log");
-            TrimPinLog(path);
-            g_pinLog = _wfopen(path, L"a");
-        }
-    }
+    const wchar_t *sep = dir[wcslen(dir) - 1] == L'\\' ? L"" : L"\\";
+    _snwprintf(path, ARRAYSIZE(path), L"%ls%lscnwow_pin.log", dir, sep);
+    TrimPinLog(path);
+    return _wfopen(path, L"a");
+}
+static void PinLogInit(void) {
+    wchar_t dir[MAX_PATH];
+    if (AppDataDir(dir, ARRAYSIZE(dir))) g_pinLog = OpenPinLog(dir);
+    if (!g_pinLog && TempDir(dir, ARRAYSIZE(dir))) g_pinLog = OpenPinLog(dir);
+    if (g_pinLog) wcscpy(g_pinLogDir, dir);
 }
 static void PinLog(const char *fmt, ...) {
     InitOnceExecuteOnce(&g_pinFileOnce, PinLogCsInit, NULL, NULL);
@@ -5981,8 +5978,9 @@ static wchar_t *BuildLogText(void) {
     g_logPending = FALSE;
     if (all) {
         wchar_t *dst = all;
+        int start = g_logCount == (int)ARRAYSIZE(g_logBuf) ? g_logHead : 0;
         for (int i = 0; i < g_logCount; i++) {
-            const wchar_t *src = g_logBuf[(g_logStart + i) % ARRAYSIZE(g_logBuf)];
+            const wchar_t *src = g_logBuf[(start + i) % ARRAYSIZE(g_logBuf)];
             size_t len = wcslen(src);
             wmemcpy(dst, src, len);
             dst += len;
@@ -6806,13 +6804,10 @@ static void ShowFeedbackMenu(void) {
     } else if (cmd == IDM_FEEDBACK_QQ) {
         ShowToastId(CopyTextToClipboard(L"339651215") ? TOAST_QQ_COPIED : TOAST_QQ_FAILED);
     } else if (cmd == IDM_FEEDBACK_LOG) {
-        if (g_pinLogDir[0]) {
-            ShellExecuteW(g_hwnd, L"open", g_pinLogDir, NULL, NULL, SW_SHOWNORMAL);
-        } else {
-            wchar_t dir[MAX_PATH] = L"";
-            DWORD n = GetTempPathW(MAX_PATH, dir);
-            if (n) ShellExecuteW(g_hwnd, L"open", dir, NULL, NULL, SW_SHOWNORMAL);
-        }
+        wchar_t dir[MAX_PATH];
+        const wchar_t *path = g_pinLogDir;
+        if (!path[0] && TempDir(dir, ARRAYSIZE(dir))) path = dir;
+        if (path[0]) ShellExecuteW(g_hwnd, L"open", path, NULL, NULL, SW_SHOWNORMAL);
     } else if (cmd == IDM_INJECT_TOGGLE) {
         ToggleInjectMode();
     } else if (cmd == IDM_EXIT_AFTER_GAME) {

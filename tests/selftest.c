@@ -24,15 +24,18 @@ static void check(int cond, const char *name) {
     }
 }
 
-// 临时文件/临时 ini 的共用操作：路径统一取 %TEMP%，写入/读回失败会让 check 失败，
-// 避免后续断言在环境异常时假通过。
-static BOOL TmpIniPath(wchar_t *out, DWORD cap, const wchar_t *leaf) {
-    out[0] = 0;
-    DWORD n = GetTempPathW(cap, out);
-    if (!n || n >= cap || n + wcslen(leaf) + 1 > cap) { out[0] = 0; return FALSE; }
-    wcscat(out, leaf);
-    DeleteFileW(out);
-    return TRUE;
+// 每次自测只使用自己创建的目录，不删除 %TEMP% 中的同名文件。
+static BOOL CreateTestDir(wchar_t *dir) {
+    wchar_t root[MAX_PATH];
+    if (!TempDir(root, ARRAYSIZE(root))) return FALSE;
+    int n = swprintf(dir, MAX_PATH, L"%lscnwow-%lu-%llu", root, GetCurrentProcessId(), GetTickCount64());
+    // 为最长的客户端子路径留出空间。
+    return n > 0 && n + ARRAYSIZE(L"\\_classic_era_\\WowClassic.exe") <= MAX_PATH &&
+           CreateDirectoryW(dir, NULL);
+}
+static BOOL TmpIniPath(wchar_t *out, const wchar_t *dir, const wchar_t *leaf) {
+    int n = swprintf(out, MAX_PATH, L"%ls\\%ls", dir, leaf);
+    return n > 0 && n < MAX_PATH;
 }
 static BOOL TmpFileWrite(const wchar_t *path, const char *text) {
     FILE *f = _wfopen(path, L"wb");
@@ -47,18 +50,14 @@ static BOOL TmpFileRead(const wchar_t *path, char *buf, size_t cap) {
     buf[0] = 0;
     FILE *f = _wfopen(path, L"rb");
     if (!f) return FALSE;
-    size_t n = fread(buf, 1, cap - 1, f);
-    fclose(f);
-    buf[n] = 0;
-    return TRUE;
+    size_t n = fread(buf, 1, cap, f);
+    BOOL ok = n && n < cap && feof(f) && !ferror(f) && !memchr(buf, 0, n);
+    if (fclose(f) != 0) ok = FALSE;
+    buf[ok ? n : 0] = 0;
+    return ok;
 }
 
-int main(void) {
-    // 自测不写真实用户日志（也不触发 TrimPinLog）。
-    g_pinLog = _wfopen(L"NUL", L"w");
-    InitializeCriticalSection(&g_logCS);
-    InitializeCriticalSection(&g_patchCS);
-    InitializeCriticalSection(&g_pinCS);
+static void TestPinState(void) {
     {
         ZeroMemory(g_pinPids, sizeof(g_pinPids));
         g_pinN = 0;
@@ -86,6 +85,9 @@ int main(void) {
         ZeroMemory(g_pinPids, sizeof(g_pinPids));
         g_pinN = 0;
     }
+}
+
+static void TestClientData(void) {
     {
         // 注入 stub：合法形态才清零各视图和字符串槽；错误形态绝不碰对象。
         unsigned char *page = (unsigned char *)VirtualAlloc(
@@ -182,12 +184,8 @@ int main(void) {
             *(unsigned int *)(obj + voff) = 0x3F800000;
             *(unsigned int *)(obj + voff + 4) = 1;
             *(unsigned int *)(obj + voff + 8) = 1;
-            FILE *oldLog = g_pinLog;
-            g_pinLog = _wfopen(L"NUL", L"w");
             BOOL ok = InjectSvcWriter(GetCurrentProcessId(), arena, svcRva, defRva,
                                       voff, TRUE, 200);
-            if (g_pinLog) fclose(g_pinLog);
-            g_pinLog = oldLog;
             Sleep(30);
             ULONGLONG p0 = *(volatile ULONGLONG *)(obj + 0x08);
             char z[2] = { '?', '?' };
@@ -332,6 +330,9 @@ int main(void) {
             VirtualFree(img, 0, MEM_RELEASE);
         }
     }
+}
+
+static void TestHelpers(void) {
     {
         g_chaosOn = FALSE;
         g_chaosFixed = 0;
@@ -366,7 +367,7 @@ int main(void) {
         check(log && g_logCount == 64 && !wcsncmp(log + 11, L"item2\r\n", 7)
               && wcslen(log) >= 8 && !wcscmp(log + wcslen(log) - 8, L"item65\r\n"), "log ring order");
         free(log);
-        g_logCount = g_logHead = g_logStart = 0;
+        g_logCount = g_logHead = 0;
     }
     unsigned char hay[] = { 1, 2, 3, 4, 5 };
     unsigned char needle[] = { 3, 4 };
@@ -394,13 +395,16 @@ int main(void) {
         g_resIni = NULL;
         g_resIniSize = 0;
     }
+}
+
+static void TestSavedOffsets(const wchar_t *dir) {
     {
         ClientOffsets so = { .uncensor_rva = 0x123456, .svc_rva = 0x123460,
                              .region_rva = 0x123470, .sig_rva = 0x123480,
                              .svc_value_off = 0x120 };
         const ClientMeta *meta = MetaForKind(CK_RETAIL);
-        wchar_t tmpIni[512];
-        check(TmpIniPath(tmpIni, ARRAYSIZE(tmpIni), L"cnwow_selftest_ini.tmp"), "temp ini path");
+        wchar_t tmpIni[MAX_PATH];
+        check(TmpIniPath(tmpIni, dir, L"ini.tmp"), "temp ini path");
         check(meta && tmpIni[0] && SaveOffsetsTo(tmpIni, L"retail", meta, &so, NULL), "save offsets writes ini");
         DWORD rv = 0;
         check(IniTryFile(tmpIni, L"retail", L"uncensor_rva", FALSE, &rv) && rv == 0x123456,
@@ -436,8 +440,8 @@ int main(void) {
         ClientOffsets fo = { .uncensor_rva = 0x123456, .svc_rva = 0x123460, .region_rva = 0x123470,
                              .sig_rva = 0x123480, .locale_db_rva = 0x63BE818, .svc_value_off = 0x120 };
         const ClientMeta *fm = MetaForKind(CK_FOREVER);
-        wchar_t tmpIni[512];
-        check(TmpIniPath(tmpIni, ARRAYSIZE(tmpIni), L"cnwow_selftest_locale.tmp"), "temp ini path");
+        wchar_t tmpIni[MAX_PATH];
+        check(TmpIniPath(tmpIni, dir, L"locale.tmp"), "temp ini path");
         check(fm && SaveOffsetsTo(tmpIni, L"forever", fm, &fo, NULL), "save non-retail section");
         wchar_t lv[64] = L"";
         check(!IniGetString(tmpIni, L"forever", L"locale_db_rva", lv, 64),
@@ -459,18 +463,18 @@ int main(void) {
         g_iniResolved = FALSE;
         DeleteFileW(tmpIni);
     }
-    {
-        // AppData 配置目录真实可建、可写：用独立探针文件走同一套落盘路径
-        // （SaveOffsetsTo / IniWriteSettings），不碰真实缓存 ini。
-        wchar_t dir[MAX_PATH] = L"";
-        check(AppDataDir(dir, MAX_PATH), "appdata dir resolves");
-        wchar_t probe[1200] = L"";
-        if (dir[0]) _snwprintf(probe, 1200, L"%ls\\selftest_probe.ini", dir);
-        DeleteFileW(probe);
+}
+
+static void TestWriteProbe(const wchar_t *dir) {
+    // 在实际配置目录保留系统分配的唯一文件名，不覆盖用户文件或其他自测的探针。
+    wchar_t base[MAX_PATH], probe[MAX_PATH];
+    BOOL ready = AppDataDir(base, ARRAYSIZE(base)) && GetTempFileNameW(base, L"cwp", 0, probe);
+    check(ready, "appdata dir resolves");
+    if (ready) {
         const ClientMeta *m = MetaForKind(CK_RETAIL);
         ClientOffsets po = { .uncensor_rva = 0x123456, .svc_rva = 0x123460,
                              .region_rva = 0x123470, .sig_rva = 0x123480, .svc_value_off = 0x120 };
-        check(m && probe[0] && SaveOffsetsTo(probe, L"retail", m, &po, NULL),
+        check(m && SaveOffsetsTo(probe, L"retail", m, &po, NULL),
               "appdata ini writable");
         DWORD pv = 0;
         check(IniTryFile(probe, L"retail", L"uncensor_rva", FALSE, &pv) && pv == 0x123456,
@@ -479,24 +483,24 @@ int main(void) {
         check(IniTryFile(probe, L"settings", L"inject", TRUE, &pv) && pv == 1,
               "appdata settings reads back");
         check(DeleteFileW(probe), "appdata probe cleaned up");
-        // 启动时可写性探测：无 ini / 已有 ini 均可写时通过，目录不存在时失败。
-        wcscpy(g_iniCachePath, probe);
-        check(IniWriteProbe(), "write probe passes for new file");
-        check(TmpFileWrite(probe, "[settings]\r\n"), "write probe ini");
-        check(IniWriteProbe(), "write probe passes for existing ini");
-        DeleteFileW(probe);
-        wchar_t bad[1200] = L"";
-        DWORD tn2 = GetTempPathW(1200, bad);
-        if (tn2 && tn2 < 1100) wcscat(bad, L"cnwow_no_such_dir_xyz\\x.ini");
-        wcscpy(g_iniCachePath, bad);
-        check(!IniWriteProbe(), "write probe fails on missing dir");
-        g_iniCachePath[0] = 0;
     }
+    // 可写性探测还会创建 .probe.tmp，在本次自测的目录内检查。
+    TmpIniPath(g_iniCachePath, dir, L"probe.ini");
+    check(IniWriteProbe(), "write probe passes for new file");
+    check(TmpFileWrite(g_iniCachePath, "[settings]\r\n"), "write probe ini");
+    check(IniWriteProbe(), "write probe passes for existing ini");
+    DeleteFileW(g_iniCachePath);
+    TmpIniPath(g_iniCachePath, dir, L"missing\\x.ini");
+    check(!IniWriteProbe(), "write probe fails on missing dir");
+    g_iniCachePath[0] = 0;
+}
+
+static void TestSettings(const wchar_t *dir) {
     {
         // 共用设置统一写到最上端 [settings]；旧格式散落在各段的键被清掉，
         // 注释与其余键保留；文件不存在时创建只含 [settings] 的最小段。
-        wchar_t tmpIni[512];
-        check(TmpIniPath(tmpIni, ARRAYSIZE(tmpIni), L"cnwow_selftest_inject.tmp"), "temp ini path");
+        wchar_t tmpIni[MAX_PATH];
+        check(TmpIniPath(tmpIni, dir, L"inject.tmp"), "temp ini path");
         const char *src = "; note\r\n[retail]\r\nuncensor_rva = 0x55\r\ninject = 1\r\ninject_ver = old\r\n\r\n[forever]\r\ninject = 1\r\n";
         check(TmpFileWrite(tmpIni, src), "write temp ini");
         check(IniWriteSettings(tmpIni, FALSE, TRUE), "settings write saves ini");
@@ -531,10 +535,13 @@ int main(void) {
               "settings write reads back minimal ini");
         DeleteFileW(tmpIni);
     }
+}
+
+static void TestReconcile(const wchar_t *dir) {
     {
         // 无 app_ver 且内置无客户端版本时：设置保留，完整段保留，缺键的段丢弃。
-        wchar_t tmpIni[512];
-        check(TmpIniPath(tmpIni, ARRAYSIZE(tmpIni), L"cnwow_selftest_reconcile.tmp"), "temp ini path");
+        wchar_t tmpIni[MAX_PATH];
+        check(TmpIniPath(tmpIni, dir, L"reconcile.tmp"), "temp ini path");
         const char *src =
             "[settings]\r\ninject = 1\r\ninject_ver = v1.0.0\r\nexit_after_game = 1\r\n\r\n"
             "[retail]\r\nversion = 12.1.7.71423\r\nsha256 = ABCDEF\r\n"
@@ -562,8 +569,8 @@ int main(void) {
     }
     {
         // 版本标记匹配时也要查缺项：缺必需键的段同样丢弃。
-        wchar_t tmpIni[512];
-        check(TmpIniPath(tmpIni, ARRAYSIZE(tmpIni), L"cnwow_selftest_reconcile2.tmp"), "temp ini path");
+        wchar_t tmpIni[MAX_PATH];
+        check(TmpIniPath(tmpIni, dir, L"reconcile2.tmp"), "temp ini path");
         char verA[32] = "";
         WideCharToMultiByte(CP_UTF8, 0, APP_VER, -1, verA, sizeof(verA), NULL, NULL);
         char src[1024];
@@ -582,8 +589,8 @@ int main(void) {
     }
     {
         // 重建段时非默认 svc_value_off 同样排在段末。
-        wchar_t tmpIni[512];
-        check(TmpIniPath(tmpIni, ARRAYSIZE(tmpIni), L"cnwow_selftest_reconcile3.tmp"), "temp ini path");
+        wchar_t tmpIni[MAX_PATH];
+        check(TmpIniPath(tmpIni, dir, L"reconcile3.tmp"), "temp ini path");
         const char *src =
             "[settings]\r\ninject = 0\r\nexit_after_game = 0\r\napp_ver = old\r\n\r\n"
             "[retail]\r\nversion = 99.0.0.0\r\nuncensor_rva = 0x123456\r\nsvc_rva = 0x123460\r\n"
@@ -601,6 +608,9 @@ int main(void) {
         }
         DeleteFileW(tmpIni);
     }
+}
+
+static void TestVersions(const wchar_t *dir) {
     {
         // 版本号严格解析：超高段、尾巴、缺段都算无效。
         int v[4] = {0};
@@ -627,8 +637,8 @@ int main(void) {
     }
     {
         // 回退到更旧客户端：段版本与内置不同（更旧）也要保留。
-        wchar_t tmpIni[512];
-        check(TmpIniPath(tmpIni, ARRAYSIZE(tmpIni), L"cnwow_selftest_rollback.tmp"), "temp ini path");
+        wchar_t tmpIni[MAX_PATH];
+        check(TmpIniPath(tmpIni, dir, L"rollback.tmp"), "temp ini path");
         const char *src =
             "[settings]\r\ninject = 0\r\nexit_after_game = 0\r\napp_ver = old\r\n\r\n"
             "[retail]\r\nversion = 12.1.5.70000\r\nuncensor_rva = 0x123456\r\nsvc_rva = 0x123460\r\n"
@@ -648,8 +658,8 @@ int main(void) {
     }
     {
         // app_ver 匹配但段内版本号溢出范围时仍属无效，整个段会被丢弃。
-        wchar_t tmpIni[512];
-        check(TmpIniPath(tmpIni, ARRAYSIZE(tmpIni), L"cnwow_selftest_badver.tmp"), "temp ini path");
+        wchar_t tmpIni[MAX_PATH];
+        check(TmpIniPath(tmpIni, dir, L"badver.tmp"), "temp ini path");
         char verA[32] = "";
         WideCharToMultiByte(CP_UTF8, 0, APP_VER, -1, verA, sizeof(verA), NULL, NULL);
         char src[1024];
@@ -667,8 +677,8 @@ int main(void) {
     }
     {
         // patcher 回退（app_ver 比当前新）：不能当旧 ini 重置客户端段。
-        wchar_t tmpIni[512];
-        check(TmpIniPath(tmpIni, ARRAYSIZE(tmpIni), L"cnwow_selftest_approll.tmp"), "temp ini path");
+        wchar_t tmpIni[MAX_PATH];
+        check(TmpIniPath(tmpIni, dir, L"approll.tmp"), "temp ini path");
         const char *src =
             "[settings]\r\ninject = 0\r\nexit_after_game = 0\r\napp_ver = v1.99.0\r\n\r\n"
             "[retail]\r\nversion = 12.1.7.71423\r\nuncensor_rva = 0x123456\r\nsvc_rva = 0x123460\r\n"
@@ -691,8 +701,8 @@ int main(void) {
     }
     {
         // 正常升级（app_ver 比当前旧）：与内置相同的客户端段按内置重置。
-        wchar_t tmpIni[512];
-        check(TmpIniPath(tmpIni, ARRAYSIZE(tmpIni), L"cnwow_selftest_appupd.tmp"), "temp ini path");
+        wchar_t tmpIni[MAX_PATH];
+        check(TmpIniPath(tmpIni, dir, L"appupd.tmp"), "temp ini path");
         const char *src =
             "[settings]\r\ninject = 0\r\nexit_after_game = 0\r\napp_ver = v1.0.0\r\n\r\n"
             "[retail]\r\nversion = 12.1.7.71423\r\nuncensor_rva = 0x123456\r\nsvc_rva = 0x123460\r\n"
@@ -711,8 +721,8 @@ int main(void) {
     }
     {
         // inject_ver 乱填：不信任 inject，重置为 0 并清掉该键。
-        wchar_t tmpIni[512];
-        check(TmpIniPath(tmpIni, ARRAYSIZE(tmpIni), L"cnwow_selftest_badinjver.tmp"), "temp ini path");
+        wchar_t tmpIni[MAX_PATH];
+        check(TmpIniPath(tmpIni, dir, L"badinjver.tmp"), "temp ini path");
         char verA[32] = "";
         WideCharToMultiByte(CP_UTF8, 0, APP_VER, -1, verA, sizeof(verA), NULL, NULL);
         char src[1024];
@@ -733,8 +743,8 @@ int main(void) {
     }
     {
         // reconcile 重建非正式服段时也不写 locale_db_rva。
-        wchar_t tmpIni[512];
-        check(TmpIniPath(tmpIni, ARRAYSIZE(tmpIni), L"cnwow_selftest_reclocale.tmp"), "temp ini path");
+        wchar_t tmpIni[MAX_PATH];
+        check(TmpIniPath(tmpIni, dir, L"reclocale.tmp"), "temp ini path");
         const char *src =
             "[settings]\r\ninject = 0\r\nexit_after_game = 0\r\napp_ver = old\r\n\r\n"
             "[forever]\r\nversion = 1.60.1.71346\r\nuncensor_rva = 0x123456\r\nsvc_rva = 0x123460\r\n"
@@ -749,8 +759,8 @@ int main(void) {
     }
     {
         // 旧缓存里非正式服段残留的 locale_db_rva：版本标记匹配时也清掉，段保留。
-        wchar_t tmpIni[512];
-        check(TmpIniPath(tmpIni, ARRAYSIZE(tmpIni), L"cnwow_selftest_reclocale2.tmp"), "temp ini path");
+        wchar_t tmpIni[MAX_PATH];
+        check(TmpIniPath(tmpIni, dir, L"reclocale2.tmp"), "temp ini path");
         char verA[32] = "";
         WideCharToMultiByte(CP_UTF8, 0, APP_VER, -1, verA, sizeof(verA), NULL, NULL);
         char src[1024];
@@ -769,8 +779,8 @@ int main(void) {
     }
     {
         // version / sha256 以字符串键保存在 ini 里；sig 通过时日志直接引用。
-        wchar_t tmpIni[512];
-        check(TmpIniPath(tmpIni, ARRAYSIZE(tmpIni), L"cnwow_selftest_build.tmp"), "temp ini path");
+        wchar_t tmpIni[MAX_PATH];
+        check(TmpIniPath(tmpIni, dir, L"build.tmp"), "temp ini path");
         check(TmpFileWrite(tmpIni, "[retail]\nversion = 12.1.7.71401\nsha256  = ABCDEF\n"
                                    "[forever]\nversion = 1.60.1.71346\n"
                                    "[classic_era]\nversion = 1.15.9.71313\nsha256 =\n"
@@ -801,7 +811,9 @@ int main(void) {
         g_iniActivePath[0] = 0;
         DeleteFileW(tmpIni);
     }
+}
 
+static void TestScanHelpers(const wchar_t *dir) {
     ClientOffsets off = { .uncensor_rva = 1, .svc_rva = 2, .sig_rva = 3, .svc_value_off = 4 };
     check(OffReady(&off) == TRUE, "OffReady ignores diagnostic region");
     ClientOffsets off2 = { .uncensor_rva = 1, .svc_rva = 2, .sig_rva = 3 };
@@ -809,9 +821,9 @@ int main(void) {
     // expan_pairs 不再内置：缺失时退回单字节扫描；手工填了仍走两字节预筛。
     g_iniResolved = TRUE;
     g_iniCachePath[0] = 0;
-    wchar_t expanIni[512];
+    wchar_t expanIni[MAX_PATH];
     {
-        check(TmpIniPath(expanIni, ARRAYSIZE(expanIni), L"cnwow_selftest_expan.tmp"), "temp ini path");
+        check(TmpIniPath(expanIni, dir, L"expan.tmp"), "temp ini path");
         wcscpy(g_iniActivePath, expanIni);
         LoadExpanPairs();
         check(!g_expanPairsValid, "expan_pairs missing falls back to byte scan");
@@ -945,13 +957,18 @@ int main(void) {
     int qr = RunScanJobs(qjobs, qidx, 2);
     check(qr == 0 && qjobs[0].result == 0 && qjobs[1].result == 0,
           "RunScanJobs queue has no underrun");
+    DeleteFileW(expanIni);
+    g_iniActivePath[0] = 0;
+    g_iniResolved = FALSE;
+}
 
-    wchar_t dir[MAX_PATH], exe[MAX_PATH], wtf[MAX_PATH];
-    GetTempPathW(MAX_PATH, dir);
-    wcscat(dir, L"cnwow_selftest");
-    CreateDirectoryW(dir, NULL);
+static void TestClientFiles(const wchar_t *dir) {
+    wchar_t exe[MAX_PATH], wtf[MAX_PATH];
     swprintf(wtf, MAX_PATH, L"%ls\\WTF", dir);
-    CreateDirectoryW(wtf, NULL);
+    if (!CreateDirectoryW(wtf, NULL)) {
+        check(FALSE, "create WTF directory");
+        return;
+    }
     swprintf(exe, MAX_PATH, L"%ls\\Wow.exe", dir);
     swprintf(wtf, MAX_PATH, L"%ls\\WTF\\Config.wtf", dir);
 
@@ -988,106 +1005,6 @@ int main(void) {
     GetExeVersion(exe2, ver, 64);
     check(wcscmp(ver, L"1.15.9.71313") == 0, "ini version comment picks classic_era row");
 
-    HMODULE base = GetModuleHandleW(NULL);
-    size_t rva = (size_t)((BYTE*)&failures - (BYTE*)base);
-    check(RvaWritable(GetCurrentProcess(), (BYTE*)base, (DWORD)rva, 4) == 1,
-          "RvaWritable finds .data");
-
-    // 进程枚举缓存：本进程可见、缓存复用稳定、新出现的 PID 当轮即可发现。
-    {
-        DWORD fp[64];
-        int fn = FindProcesses(MatchSelftestProc, fp, 64);
-        BOOL self = FALSE;
-        for (int i = 0; i < fn; i++) if (fp[i] == GetCurrentProcessId()) self = TRUE;
-        check(fn > 0 && self, "FindProcesses finds own process");
-        int fn2 = FindProcesses(MatchSelftestProc, fp, 64);
-        check(fn2 == fn, "FindProcesses cache stable");
-
-        wchar_t src[MAX_PATH] = L"", dst[MAX_PATH] = L"";
-        GetSystemDirectoryW(src, MAX_PATH);
-        wcscat(src, L"\\ping.exe");
-        DWORD tn = GetTempPathW(MAX_PATH, dst);
-        if (tn && tn < MAX_PATH - 40) wcscat(dst, L"cnwow_selftest_dummy.exe");
-        DeleteFileW(dst);
-        BOOL copied = dst[0] && CopyFileW(src, dst, FALSE);
-        STARTUPINFOW si;
-        PROCESS_INFORMATION pi;
-        ZeroMemory(&si, sizeof(si));
-        si.cb = sizeof(si);
-        ZeroMemory(&pi, sizeof(pi));
-        wchar_t cmd[MAX_PATH + 64];
-        swprintf(cmd, MAX_PATH + 64, L"\"%ls\" -n 10 127.0.0.1", dst);
-        BOOL spawned = copied && CreateProcessW(dst, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
-                                                NULL, NULL, &si, &pi);
-        if (spawned) CloseHandle(pi.hThread);
-        BOOL found = FALSE;
-        if (spawned) {
-            ULONGLONG end = GetTickCount64() + 1500;
-            do {
-                int dn = FindProcesses(MatchDummyProc, fp, 64);
-                for (int i = 0; i < dn; i++) if (fp[i] == pi.dwProcessId) found = TRUE;
-                if (found) break;
-                Sleep(10);
-            } while (GetTickCount64() < end);
-        }
-        check(spawned && found, "FindProcesses detects new pid");
-        if (spawned) {
-            TerminateProcess(pi.hProcess, 0);
-            WaitForSingleObject(pi.hProcess, 1000);
-            CloseHandle(pi.hProcess);
-        }
-        if (copied) DeleteFileW(dst);
-    }
-
-    // 增量进程监视：NtGetNextProcess 可用时，自身可被发现，新启动的进程下一轮即出现。
-    if (ProcIncrementalReady()) {
-        DWORD ip[64];
-        ProcIncrementalPoll(MatchSelftestProc);
-        int in = ProcIncrementalList(ip, 64);
-        BOOL self = FALSE;
-        for (int i = 0; i < in; i++) if (ip[i] == GetCurrentProcessId()) self = TRUE;
-        check(self, "ProcIncremental finds own process");
-        // 切到 dummy 匹配后先空跑一轮把游标推到当前尾部，再启动新进程。
-        ProcIncrementalPoll(MatchDummyProc);
-        wchar_t src[MAX_PATH] = L"", dst[MAX_PATH] = L"";
-        GetSystemDirectoryW(src, MAX_PATH);
-        wcscat(src, L"\\ping.exe");
-        DWORD tn = GetTempPathW(MAX_PATH, dst);
-        if (tn && tn < MAX_PATH - 40) wcscat(dst, L"cnwow_selftest_dummy.exe");
-        DeleteFileW(dst);
-        BOOL copied = dst[0] && CopyFileW(src, dst, FALSE);
-        STARTUPINFOW si;
-        PROCESS_INFORMATION pi;
-        ZeroMemory(&si, sizeof(si));
-        si.cb = sizeof(si);
-        ZeroMemory(&pi, sizeof(pi));
-        wchar_t cmd[MAX_PATH + 64];
-        swprintf(cmd, MAX_PATH + 64, L"\"%ls\" -n 10 127.0.0.1", dst);
-        BOOL spawned = copied && CreateProcessW(dst, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
-                                                NULL, NULL, &si, &pi);
-        if (spawned) CloseHandle(pi.hThread);
-        BOOL found = FALSE;
-        if (spawned) {
-            ULONGLONG end = GetTickCount64() + 1500;
-            do {
-                ProcIncrementalPoll(MatchDummyProc);
-                int dn = ProcIncrementalList(ip, 64);
-                for (int i = 0; i < dn; i++) if (ip[i] == pi.dwProcessId) found = TRUE;
-                if (found) break;
-                Sleep(10);
-            } while (GetTickCount64() < end);
-        }
-        check(spawned && found, "ProcIncremental detects new pid");
-        if (spawned) {
-            TerminateProcess(pi.hProcess, 0);
-            WaitForSingleObject(pi.hProcess, 1000);
-            CloseHandle(pi.hProcess);
-        }
-        if (copied) DeleteFileW(dst);
-    } else {
-        printf("skip: NtGetNextProcess unavailable\n");
-    }
-
     _wremove(wtf);
     swprintf(wtf, MAX_PATH, L"%ls\\WTF", dir);
     _wrmdir(wtf);
@@ -1096,8 +1013,110 @@ int main(void) {
     _wrmdir(sub);
     swprintf(sub, MAX_PATH, L"%ls\\_classic_era_", dir);
     _wrmdir(sub);
-    _wrmdir(dir);
-    if (expanIni[0]) DeleteFileW(expanIni);
+}
+
+static BOOL HasTestPid(const DWORD *pids, int n, DWORD pid) {
+    int count = 0;
+    for (int i = 0; i < n; i++) if (pids[i] == pid) count++;
+    return count == 1;
+}
+
+// 两种枚举方式使用同一个测试程序，每次启动新的 PID。
+static BOOL DetectNewPid(const wchar_t *exe, BOOL incremental) {
+    wchar_t cmd[MAX_PATH + 64];
+    swprintf(cmd, ARRAYSIZE(cmd), L"\"%ls\" -n 10 127.0.0.1", exe);
+    STARTUPINFOW si = {0};
+    PROCESS_INFORMATION pi;
+    si.cb = sizeof(si);
+    if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+        return FALSE;
+    CloseHandle(pi.hThread);
+    BOOL found = FALSE;
+    ULONGLONG end = GetTickCount64() + 1500;
+    do {
+        DWORD pids[64];
+        int n;
+        if (incremental) {
+            ProcIncrementalPoll(MatchDummyProc);
+            n = ProcIncrementalList(pids, ARRAYSIZE(pids));
+        } else {
+            n = FindProcesses(MatchDummyProc, pids, ARRAYSIZE(pids));
+        }
+        found = HasTestPid(pids, n, pi.dwProcessId);
+        if (found) break;
+        Sleep(10);
+    } while (GetTickCount64() < end);
+    TerminateProcess(pi.hProcess, 0);
+    WaitForSingleObject(pi.hProcess, 1000);
+    CloseHandle(pi.hProcess);
+    return found;
+}
+
+static void TestProcesses(const wchar_t *dir) {
+    HMODULE base = GetModuleHandleW(NULL);
+    size_t rva = (size_t)((BYTE*)&failures - (BYTE*)base);
+    check(RvaWritable(GetCurrentProcess(), (BYTE*)base, (DWORD)rva, 4) == 1,
+          "RvaWritable finds .data");
+
+    // 并行自测时同名进程数会变，只核对本次自测的 PID。
+    DWORD pids[64], self = GetCurrentProcessId();
+    int n = FindProcesses(MatchSelftestProc, pids, ARRAYSIZE(pids));
+    check(HasTestPid(pids, n, self), "FindProcesses finds own process");
+    n = FindProcesses(MatchSelftestProc, pids, ARRAYSIZE(pids));
+    check(HasTestPid(pids, n, self), "FindProcesses cache stable");
+
+    wchar_t src[MAX_PATH], dst[MAX_PATH];
+    UINT len = GetSystemDirectoryW(src, ARRAYSIZE(src));
+    if (!len || len + ARRAYSIZE(L"\\ping.exe") > ARRAYSIZE(src)) {
+        check(FALSE, "resolve system ping path");
+        return;
+    }
+    wcscat(src, L"\\ping.exe");
+    swprintf(dst, ARRAYSIZE(dst), L"%ls\\cnwow_selftest_dummy.exe", dir);
+    BOOL copied = CopyFileW(src, dst, TRUE);
+    check(copied && DetectNewPid(dst, FALSE), "FindProcesses detects new pid");
+    if (ProcIncrementalReady()) {
+        ProcIncrementalPoll(MatchSelftestProc);
+        n = ProcIncrementalList(pids, ARRAYSIZE(pids));
+        check(HasTestPid(pids, n, self), "ProcIncremental finds own process");
+        // 切到 dummy 匹配后先空跑一轮把游标推到当前尾部，再启动新进程。
+        ProcIncrementalPoll(MatchDummyProc);
+        check(copied && DetectNewPid(dst, TRUE), "ProcIncremental detects new pid");
+    } else {
+        printf("skip: NtGetNextProcess unavailable\n");
+    }
+    if (copied) DeleteFileW(dst);
+}
+
+int main(void) {
+    // 自测不写真实用户日志（也不触发 TrimPinLog）。
+    g_pinLog = _wfopen(L"NUL", L"w");
+    if (!g_pinLog) {
+        check(FALSE, "open NUL log");
+        return 1;
+    }
+    InitializeCriticalSection(&g_logCS);
+    InitializeCriticalSection(&g_patchCS);
+    InitializeCriticalSection(&g_pinCS);
+    TestPinState();
+    TestClientData();
+    TestHelpers();
+
+    wchar_t dir[MAX_PATH];
+    if (CreateTestDir(dir)) {
+        TestSavedOffsets(dir);
+        TestWriteProbe(dir);
+        TestSettings(dir);
+        TestReconcile(dir);
+        TestVersions(dir);
+        TestScanHelpers(dir);
+        TestClientFiles(dir);
+        TestProcesses(dir);
+        if (!RemoveDirectoryW(dir)) check(FALSE, "remove selftest directory");
+    } else {
+        check(FALSE, "create selftest directory");
+    }
+    fclose(g_pinLog);
 
     printf("%d failure(s)\n", failures);
     return failures ? 1 : 0;
