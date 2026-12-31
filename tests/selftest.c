@@ -92,6 +92,21 @@ int main(void) {
         check(IniTryFile(tmpIni, L"retail", L"uncensor_rva", FALSE, &rv) && rv == 0x123456,
               "saved ini reads back");
         DeleteFileW(tmpIni);
+        // An existing but unreadable ini must not be replaced with a partial config.
+        FILE *tf = _wfopen(tmpIni, L"wb");
+        const char *orig = "[forever]\r\nuncensor_rva = 0x777\r\n";
+        if (tf) { fputs(orig, tf); fclose(tf); }
+        HANDLE deny = CreateFileW(tmpIni, GENERIC_READ | GENERIC_WRITE, 0, NULL,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        check(deny != INVALID_HANDLE_VALUE, "lock ini against readers");
+        check(meta && tmpIni[0] && !SaveOffsetsTo(tmpIni, L"retail", meta, &so, NULL),
+              "unreadable ini is not overwritten");
+        if (deny != INVALID_HANDLE_VALUE) CloseHandle(deny);
+        char rb[256] = "";
+        FILE *rf = _wfopen(tmpIni, L"rb");
+        if (rf) { size_t n = fread(rb, 1, sizeof(rb) - 1, rf); rb[n] = 0; fclose(rf); }
+        check(strcmp(rb, orig) == 0, "unreadable ini unchanged");
+        DeleteFileW(tmpIni);
         // Start with embedded defaults, then read the saved build without restarting.
         g_iniResolved = TRUE;
         wcscpy(g_iniCachePath, tmpIni);

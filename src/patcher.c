@@ -42,7 +42,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.47.0"
+#define APP_VER  L"v1.48.0"
 
 #define IDC_START_BTN  1003
 #define IDC_STATUS_DOT 1004
@@ -1681,20 +1681,40 @@ static BOOL SaveOffsetsTo(const wchar_t *ini, const wchar_t *sec, const ClientMe
     char *data = NULL;
     size_t len = 0;
     FILE *f = _wfopen(ini, L"rb");
-    if (f) {
+    if (!f) {
+        // A missing file is fine (first save); an existing but unreadable file
+        // must not be replaced with a partial config.
+        if (GetFileAttributesW(ini) != INVALID_FILE_ATTRIBUTES) {
+            PinLogW(L"ini save read failed path=%ls", ini);
+            return FALSE;
+        }
+    } else {
         fseek(f, 0, SEEK_END);
         long sz = ftell(f);
         fseek(f, 0, SEEK_SET);
+        if (sz < 0) {
+            fclose(f);
+            PinLogW(L"ini save read failed path=%ls", ini);
+            return FALSE;
+        }
         if (sz > 0) {
             data = (char*)malloc((size_t)sz + 1);
-            if (data) { len = fread(data, 1, (size_t)sz, f); data[len] = 0; }
+            if (!data || fread(data, 1, (size_t)sz, f) != (size_t)sz) {
+                free(data);
+                fclose(f);
+                PinLogW(L"ini save read failed path=%ls", ini);
+                return FALSE;
+            }
+            len = (size_t)sz;
+            data[len] = 0;
         }
         fclose(f);
     }
-
+    size_t base = (len >= 3 && (unsigned char)data[0] == 0xEF &&
+                   (unsigned char)data[1] == 0xBB && (unsigned char)data[2] == 0xBF) ? 3 : 0;
     size_t found = (size_t)-1;
-    for (size_t i = 0; i + hl <= len; i++) {
-        if ((i == 0 || data[i - 1] == '\n') && memcmp(data + i, header, hl) == 0 &&
+    for (size_t i = base; i + hl <= len; i++) {
+        if ((i == base || data[i - 1] == '\n') && memcmp(data + i, header, hl) == 0 &&
             (i + hl == len || data[i + hl] == '\r' || data[i + hl] == '\n')) {
             found = i;
             break;
