@@ -28,7 +28,7 @@
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #endif
 
-#define APP_VER  L"v1.47.0"
+#define APP_VER  L"v1.48.0"
 #define CFG_NAME L"数据库"
 #define LogMsg(...) ((void)0)
 #define PinLog(...) ((void)0)
