@@ -475,7 +475,8 @@ int main(void) {
         DWORD pv = 0;
         check(IniTryFile(probe, L"retail", L"uncensor_rva", FALSE, &pv) && pv == 0x123456,
               "appdata ini reads back");
-        check(IniWriteSettings(probe, TRUE, FALSE), "appdata settings writable");
+        g_injectAllowed = TRUE; g_injectManualOff = FALSE; g_exitAfterGame = FALSE;
+        check(IniWriteSettings(probe), "appdata settings writable");
         check(IniTryFile(probe, L"settings", L"inject", TRUE, &pv) && pv == 1,
               "appdata settings reads back");
         check(DeleteFileW(probe), "appdata probe cleaned up");
@@ -499,7 +500,8 @@ int main(void) {
         check(TmpIniPath(tmpIni, ARRAYSIZE(tmpIni), L"cnwow_selftest_inject.tmp"), "temp ini path");
         const char *src = "; note\r\n[retail]\r\nuncensor_rva = 0x55\r\ninject = 1\r\ninject_ver = old\r\n\r\n[forever]\r\ninject = 1\r\n";
         check(TmpFileWrite(tmpIni, src), "write temp ini");
-        check(IniWriteSettings(tmpIni, FALSE, TRUE), "settings write saves ini");
+        g_injectAllowed = FALSE; g_injectManualOff = TRUE; g_exitAfterGame = TRUE;
+        check(IniWriteSettings(tmpIni), "settings write saves ini");
         DWORD iv = 1;
         wchar_t ivs[64] = L"";
         check(IniTryFile(tmpIni, L"settings", L"inject", TRUE, &iv) && iv == 0,
@@ -524,7 +526,8 @@ int main(void) {
             check(ps && pr && ps < pr, "settings section at top");
         }
         DeleteFileW(tmpIni);
-        check(IniWriteSettings(tmpIni, TRUE, TRUE), "settings write creates minimal ini");
+        g_injectAllowed = TRUE; g_injectManualOff = FALSE; g_exitAfterGame = TRUE;
+        check(IniWriteSettings(tmpIni), "settings write creates minimal ini");
         iv = 0;
         check(IniTryFile(tmpIni, L"settings", L"inject", TRUE, &iv) && iv == 1 &&
               IniTryFile(tmpIni, L"settings", L"exit_after_game", TRUE, &iv) && iv == 1,
@@ -599,6 +602,140 @@ int main(void) {
                   strncmp(po + strlen("svc_value_off = 0x140"), "\r\n\r\n", 4) == 0,
                   "reconcile writes svc_value_off at section end");
         }
+        DeleteFileW(tmpIni);
+    }
+    {
+        // 升级时 ini 允许读写但不允许删除（无法替换）：选择与段判定必须按整理结果
+        // 生效，解锁后的首次保存补完整理。
+        wchar_t tmpIni[512];
+        check(TmpIniPath(tmpIni, ARRAYSIZE(tmpIni), L"cnwow_selftest_lockup.tmp"), "temp ini path");
+        const char *src =
+            "[settings]\r\ninject = 1\r\ninject_ver = v1.0.0\r\nexit_after_game = 1\r\napp_ver = v1.0.0\r\n\r\n"
+            "[retail]\r\nversion = 12.1.7.71423\r\nuncensor_rva = 0x123456\r\nsvc_rva = 0x123460\r\n"
+            "sig_rva = 0x123470\r\n\r\n"
+            "[forever]\r\nversion = 1.60.1.71346\r\nuncensor_rva = 0x123456\r\n";
+        check(TmpFileWrite(tmpIni, src), "write locked upgrade fixture");
+        g_injectAllowed = FALSE; g_injectManualOff = FALSE; g_exitAfterGame = FALSE;
+        g_iniState = INI_STATE_OK;
+        HANDLE hold = CreateFileW(tmpIni, GENERIC_READ | GENERIC_WRITE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        check(hold != INVALID_HANDLE_VALUE, "hold ini without delete share");
+        int rc = IniReconcileOnUpdate(tmpIni);
+        check(rc == INI_REC_RETRY, "locked reconcile reports pending");
+        check(g_injectAllowed && !g_injectManualOff && g_exitAfterGame,
+              "locked upgrade keeps saved choices");
+        check(g_iniRejected[CK_FOREVER] && !g_iniRejected[CK_RETAIL],
+              "locked upgrade marks rejected section");
+        char buf[1024];
+        check(TmpFileRead(tmpIni, buf, sizeof(buf)) && strstr(buf, "app_ver = v1.0.0") != NULL,
+              "locked upgrade leaves file untouched");
+        wchar_t bv[64] = L"";
+        wcscpy(g_iniActivePath, tmpIni);
+        check(!ReadRecordedKey(CK_FOREVER, L"version", bv, 64),
+              "rejected section not read from old file");
+        g_iniActivePath[0] = 0;
+        if (hold != INVALID_HANDLE_VALUE) CloseHandle(hold);
+        g_iniState = INI_STATE_RETRY;
+        check(IniWriteSettings(tmpIni), "unlocked save finishes cleanup");
+        DWORD iv = 0;
+        check(IniTryFile(tmpIni, L"settings", L"inject", TRUE, &iv) && iv == 1 &&
+              IniTryFile(tmpIni, L"settings", L"exit_after_game", TRUE, &iv) && iv == 1,
+              "unlocked save keeps settings");
+        wchar_t sv[64] = L"";
+        check(IniGetString(tmpIni, L"retail", L"version", sv, 64) &&
+              !IniGetString(tmpIni, L"forever", L"version", sv, 64),
+              "unlocked save drops rejected section");
+        check(g_iniState == INI_STATE_OK, "cleanup clears pending state");
+        DeleteFileW(tmpIni);
+    }
+    {
+        // 启动时已有 ini 读不到：本次运行禁止保存，避免默认值覆盖原文件。
+        wchar_t tmpIni[512];
+        check(TmpIniPath(tmpIni, ARRAYSIZE(tmpIni), L"cnwow_selftest_unread.tmp"), "temp ini path");
+        const char *src =
+            "[settings]\r\ninject = 1\r\ninject_ver = v1.0.0\r\nexit_after_game = 0\r\n\r\n"
+            "[retail]\r\nversion = 12.1.7.71423\r\nuncensor_rva = 0x123456\r\nsvc_rva = 0x123460\r\n"
+            "sig_rva = 0x123470\r\n";
+        check(TmpFileWrite(tmpIni, src), "write unreadable fixture");
+        HANDLE deny = CreateFileW(tmpIni, GENERIC_READ | GENERIC_WRITE, 0, NULL,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        check(deny != INVALID_HANDLE_VALUE, "lock ini against readers");
+        g_iniResolved = TRUE;
+        wcscpy(g_iniCachePath, tmpIni);
+        wcscpy(g_iniActivePath, tmpIni);
+        g_injectAllowed = FALSE; g_injectManualOff = FALSE; g_exitAfterGame = FALSE;
+        int st = LoadOffsets();
+        check(st == INI_STATE_UNREADABLE && !g_iniActivePath[0],
+              "unreadable ini detected at startup");
+        check(!IniWriteSettings(tmpIni), "unreadable blocks settings save");
+        ClientOffsets uo = { .uncensor_rva = 0x111111, .svc_rva = 0x111120, .sig_rva = 0x111130 };
+        check(!SaveOffsets(CK_RETAIL, &uo, NULL), "unreadable blocks offset save");
+        if (deny != INVALID_HANDLE_VALUE) CloseHandle(deny);
+        check(!IniWriteSettings(tmpIni), "unreadable stays blocked after unlock");
+        char rbuf[1024];
+        check(TmpFileRead(tmpIni, rbuf, sizeof(rbuf)) &&
+              strstr(rbuf, "uncensor_rva = 0x123456") != NULL &&
+              strstr(rbuf, "0x111111") == NULL, "unreadable file unchanged");
+        g_iniState = INI_STATE_OK;
+        ZeroMemory(g_iniRejected, sizeof(g_iniRejected));
+        g_iniCachePath[0] = 0;
+        g_iniActivePath[0] = 0;
+        g_iniResolved = FALSE;
+        DeleteFileW(tmpIni);
+    }
+    {
+        // 只切换自动退出时不能把默认 inject 写成“手动关闭”记录。
+        wchar_t tmpIni[512];
+        check(TmpIniPath(tmpIni, ARRAYSIZE(tmpIni), L"cnwow_selftest_exitonly.tmp"), "temp ini path");
+        g_injectAllowed = FALSE; g_injectManualOff = FALSE; g_exitAfterGame = TRUE;
+        check(IniWriteSettings(tmpIni), "exit-only settings write");
+        DWORD ivn = 0;
+        wchar_t ivs[64] = L"";
+        check(IniTryFile(tmpIni, L"settings", L"inject", TRUE, &ivn) && ivn == 0 &&
+              IniTryFile(tmpIni, L"settings", L"exit_after_game", TRUE, &ivn) && ivn == 1,
+              "exit-only keeps inject default");
+        check(!IniGetString(tmpIni, L"settings", L"inject_ver", ivs, 64),
+              "exit-only omits inject_ver");
+        DeleteFileW(tmpIni);
+    }
+    {
+        // UTF-8 BOM 紧贴 [settings] 时 profile API 读不到首段：整理先补换行，设置保留。
+        wchar_t tmpIni[512];
+        check(TmpIniPath(tmpIni, ARRAYSIZE(tmpIni), L"cnwow_selftest_bom.tmp"), "temp ini path");
+        char verA[32] = "";
+        WideCharToMultiByte(CP_UTF8, 0, APP_VER, -1, verA, sizeof(verA), NULL, NULL);
+        char rawIni[512];
+        _snprintf(rawIni, sizeof(rawIni),
+            "\xEF\xBB\xBF" "[settings]\r\ninject = 1\r\ninject_ver = %s\r\nexit_after_game = 0\r\napp_ver = %s\r\n",
+            verA, verA);
+        check(TmpFileWrite(tmpIni, rawIni), "write bom fixture");
+        g_injectAllowed = FALSE; g_injectManualOff = FALSE; g_exitAfterGame = FALSE;
+        int rc = IniReconcileOnUpdate(tmpIni);
+        DWORD iv = 0;
+        check(rc == INI_REC_OK, "bom ini reconciled");
+        check(IniTryFile(tmpIni, L"settings", L"inject", TRUE, &iv) && iv == 1 && g_injectAllowed,
+              "bom settings readable after fix");
+        char dbuf[512];
+        check(TmpFileRead(tmpIni, dbuf, sizeof(dbuf)) &&
+              (unsigned char)dbuf[0] == 0xEF &&
+              memcmp(dbuf + 3, "\r\n[settings]", 12) == 0,
+              "bom separated from section header");
+        DeleteFileW(tmpIni);
+    }
+    {
+        // SaveOffsets 一次原子替换同时写入 [settings] 与客户端段。
+        wchar_t tmpIni[512];
+        check(TmpIniPath(tmpIni, ARRAYSIZE(tmpIni), L"cnwow_selftest_onewrite.tmp"), "temp ini path");
+        g_injectAllowed = FALSE; g_injectManualOff = FALSE; g_exitAfterGame = FALSE;
+        ClientOffsets oo = { .uncensor_rva = 0x223456, .svc_rva = 0x223460, .sig_rva = 0x223470 };
+        const ClientMeta *mm = MetaForKind(CK_RETAIL);
+        check(mm && SaveOffsetsTo(tmpIni, L"retail", mm, &oo, NULL), "combined save writes file");
+        DWORD iv = 0;
+        wchar_t sv[64] = L"";
+        check(IniTryFile(tmpIni, L"retail", L"uncensor_rva", FALSE, &iv) && iv == 0x223456 &&
+              IniGetString(tmpIni, L"settings", L"app_ver", sv, 64) &&
+              !wcscmp(sv, APP_VER), "combined save has section and settings");
         DeleteFileW(tmpIni);
     }
     {
