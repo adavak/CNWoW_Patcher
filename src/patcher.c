@@ -92,18 +92,23 @@
 #define WM_APP_LOG   (WM_APP + 3)
 #define WM_SHOW_EXISTING (WM_APP + 4)
 #define WM_SHOW_TOAST (WM_APP + 5)
+#define ANIMATION_TICK_MS 15
 #define TIMER_TOAST_SLIDE 1
 #define TIMER_TOAST_HIDE  2
+#define TOAST_SLIDE_MS 200
+#define TOAST_HIDE_MS 15000
 #define TOAST_W 580
 #define TOAST_H 104
 enum { TOAST_INI_WARN, TOAST_OFFSETS_CAPTURED, TOAST_CLIENT_UPDATED,
        TOAST_QQ_COPIED, TOAST_QQ_FAILED, TOAST_ADMIN_REQUIRED, TOAST_INJECT_HINT,
        TOAST_INJECT_ON, TOAST_INJECT_OFF, TOAST_EXIT_ON, TOAST_EXIT_OFF, TOAST_SETTINGS_WARN,
        TOAST_INI_UNWRITABLE, TOAST_INI_UNREADABLE };
+#define TIMER_UPDATE 1
 #define TIMER_SLIDE  2
 #define TIMER_CLOSE  3
 #define TIMER_BREATH 4
 #define TIMER_EXIT   5
+#define SLIDE_RETURN_MS 220
 #define SLIDE_MAX    1000
 #define SLIDE_EXIT   960
 #define SLIDE_FADE   200
@@ -5851,14 +5856,34 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor, B
     else *outColor = COL_GRAY;
     *outSettled = (pending == 0 && bad == 0 && unread == 0);
 }
+
+static BOOL CanStartCloseCountdown(void) {
+    return g_runOk && (!g_gameRunning || g_clientSettled);
+}
+
+static void StartCloseCountdown(void) {
+    g_closeWait = FALSE;
+    g_closeAt = GetTickCount64() + (ULONGLONG)CLOSE_SECONDS * 1000;
+    g_closeShown = CLOSE_SECONDS;
+    SetTimer(g_hwnd, TIMER_CLOSE, 200, NULL);
+}
+
+static void CancelCloseCountdown(void) {
+    g_closeAt = 0;
+    g_closeWait = FALSE;
+    KillTimer(g_hwnd, TIMER_CLOSE);
+}
+
+static void CancelAutoExit(void) {
+    g_exitAt = 0;
+    KillTimer(g_hwnd, TIMER_EXIT);
+}
+
 static void UpdateUI(void) {
     if (!g_hwnd) return;
     static BOOL prevGameRunning = FALSE;
     // 新一局游戏开始：上一局留下的自动退出倒计时作废，等本局验证通过后重新计时。
-    if (g_gameRunning && !prevGameRunning && g_exitAt) {
-        g_exitAt = 0;
-        KillTimer(g_hwnd, TIMER_EXIT);
-    }
+    if (g_gameRunning && !prevGameRunning && g_exitAt) CancelAutoExit();
     prevGameRunning = g_gameRunning;
     wchar_t statusBuf[256];
     if (g_gameRunning) {
@@ -5876,11 +5901,8 @@ static void UpdateUI(void) {
         SetDot(g_dotStatus, &g_statusColor, COL_GRAY);
     }
     TrayUpdateTip(statusBuf);
-    if (g_closeWait && g_runOk && (!g_gameRunning || g_clientSettled)) {
-        g_closeWait = FALSE;
-        g_closeAt = GetTickCount64() + (ULONGLONG)CLOSE_SECONDS * 1000;
-        g_closeShown = CLOSE_SECONDS;
-        SetTimer(g_hwnd, TIMER_CLOSE, 200, NULL);
+    if (g_closeWait && CanStartCloseCountdown()) {
+        StartCloseCountdown();
         InvalidateRect(g_btnStart, NULL, FALSE);
     }
     // 自动退出：从本局“游戏功能已验证”开始计时，给多开留固定窗口；到点直接退出。
@@ -6051,15 +6073,21 @@ static void SlideHandleRect(HWND h, RECT *handle) {
     handle->top = (rc.bottom - hh) / 2;
     handle->bottom = handle->top + hh;
 }
+static void StartSlideReturn(void) {
+    g_slideAnimFrom = g_slidePos;
+    g_slideAnimStart = GetTickCount64();
+    g_slideAnimating = TRUE;
+    SetTimer(g_hwnd, TIMER_SLIDE, ANIMATION_TICK_MS, NULL);
+}
 static void SlideTick(void) {
     if (!g_slideAnimating) return;
     int elapsed = (int)(GetTickCount64() - g_slideAnimStart);
-    if (elapsed >= 220) {
+    if (elapsed >= SLIDE_RETURN_MS) {
         g_slidePos = 0;
         g_slideAnimating = FALSE;
         KillTimer(g_hwnd, TIMER_SLIDE);
     } else {
-        double u = 1.0 - (double)elapsed / 220.0;
+        double u = 1.0 - (double)elapsed / SLIDE_RETURN_MS;
         g_slidePos = (int)(g_slideAnimFrom * u * u * u);
     }
     if (g_btnStart) InvalidateRect(g_btnStart, NULL, FALSE);
@@ -6070,10 +6098,8 @@ static COLORREF BlendColor(COLORREF bg, COLORREF fg, double t) {
     int b = (int)(GetBValue(bg) + (GetBValue(fg) - GetBValue(bg)) * t + 0.5);
     return RGB(r, g, b);
 }
-static void ShowChaosTip(void);
-static void HideChaosTip(void);
-static void ShowHintTip(void);
-static void HideHintTip(void);
+static void ShowTip(HWND tip, HWND anchor);
+static void HideTip(HWND tip);
 
 static LRESULT CALLBACK FwdProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     WNDPROC old = (WNDPROC)GetPropW(h, L"OLDPROC");
@@ -6081,27 +6107,19 @@ static LRESULT CALLBACK FwdProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         ShowChaosMenu();
         return 0;
     }
-    if (h == g_lblHint) {
-        if (m == WM_LBUTTONUP) {
-            HideHintTip();
-            ShowFeedbackMenu();
-            return 0;
-        }
-        if (m == WM_MOUSEMOVE) {
-            TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, h, 0 };
-            TrackMouseEvent(&tme);
-            ShowHintTip();
-        } else if (m == WM_MOUSELEAVE) {
-            HideHintTip();
-        }
+    if (h == g_lblHint && m == WM_LBUTTONUP) {
+        HideTip(g_tipHint);
+        ShowFeedbackMenu();
+        return 0;
     }
-    if (h == g_chkChaos) {
+    if (h == g_lblHint || h == g_chkChaos) {
+        HWND tip = h == g_lblHint ? g_tipHint : g_tipChaos;
         if (m == WM_MOUSEMOVE) {
             TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, h, 0 };
             TrackMouseEvent(&tme);
-            ShowChaosTip();
+            ShowTip(tip, h);
         } else if (m == WM_MOUSELEAVE) {
-            HideChaosTip();
+            HideTip(tip);
         }
     }
     if (h == g_btnStart) {
@@ -6116,9 +6134,7 @@ static LRESULT CALLBACK FwdProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     g_slideAnimating = FALSE;
                     KillTimer(g_hwnd, TIMER_SLIDE);
                 }
-                g_closeAt = 0;
-                g_closeWait = FALSE;
-                KillTimer(g_hwnd, TIMER_CLOSE);
+                CancelCloseCountdown();
                 SlideHandleRect(h, &handle);
                 g_slideGrabDx = mx - handle.left;
                 g_slideDragging = TRUE;
@@ -6150,31 +6166,18 @@ static LRESULT CALLBACK FwdProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 if (GetCapture() == h) ReleaseCapture();
                 if (g_slidePos >= SLIDE_EXIT) {
                     g_slidePos = SLIDE_MAX;
-                    if (g_runOk && (!g_gameRunning || g_clientSettled)) {
-                        g_closeAt = GetTickCount64() + (ULONGLONG)CLOSE_SECONDS * 1000;
-                        g_closeShown = CLOSE_SECONDS;
-                        SetTimer(g_hwnd, TIMER_CLOSE, 200, NULL);
-                    } else {
-                        g_closeWait = TRUE;
-                    }
+                    if (CanStartCloseCountdown()) StartCloseCountdown();
+                    else g_closeWait = TRUE;
                     InvalidateRect(h, NULL, FALSE);
                     return 0;
                 }
-                g_slideAnimFrom = g_slidePos;
-                g_slideAnimStart = GetTickCount64();
-                g_slideAnimating = TRUE;
-                SetTimer(g_hwnd, TIMER_SLIDE, 15, NULL);
+                StartSlideReturn();
                 return 0;
             }
         } else if (m == WM_CAPTURECHANGED) {
             if (g_slideDragging) {
                 g_slideDragging = FALSE;
-                if (g_slidePos > 0) {
-                    g_slideAnimFrom = g_slidePos;
-                    g_slideAnimStart = GetTickCount64();
-                    g_slideAnimating = TRUE;
-                    SetTimer(g_hwnd, TIMER_SLIDE, 15, NULL);
-                }
+                if (g_slidePos > 0) StartSlideReturn();
             }
         } else if (m == WM_MOUSELEAVE) {
             if (g_btnHover) {
@@ -6222,90 +6225,52 @@ static void RoundWindowCorners(HWND hwnd) {
     FreeLibrary(dwm);
 }
 
-static LRESULT CALLBACK ChaosTipProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    (void)wp; (void)lp;
-    if (msg == WM_PAINT) {
-        PAINTSTRUCT ps;
-        HDC hdc = BeginPaint(hwnd, &ps);
-        RECT rc;
-        GetClientRect(hwnd, &rc);
-        FillRect(hdc, &rc, g_brPanel);
-        HBRUSH border = CreateSolidBrush(RGB(0x3A, 0x3E, 0x48));
-        FrameRect(hdc, &rc, border);
-        DeleteObject(border);
-        SetBkMode(hdc, TRANSPARENT);
-        HGDIOBJ old = SelectObject(hdc, g_fontSmall);
+// rc 为空时返回提示窗尺寸，否则直接在客户区绘制。
+static SIZE TipContent(HWND tip, HDC hdc, const RECT *rc) {
+    HGDIOBJ old = SelectObject(hdc, g_fontSmall);
+    int pad = Dpi(12);
+    SIZE size = {0};
+    if (tip == g_tipChaos) {
         wchar_t name[32];
-        ChaosName(name, 32);
+        ChaosName(name, ARRAYSIZE(name));
+        BOOL warn = ChaosWarn();
         const wchar_t *state = ChaosChecked() ? kChaosTipOn : kChaosTipOff;
-        const wchar_t *line2 = ChaosWarn() ? kWotlkWarn : kChaosTipMenu;
-        SIZE a, c;
+        const wchar_t *line2 = warn ? kWotlkWarn : kChaosTipMenu;
+        SIZE a = {0}, c = {0};
         GetTextExtentPoint32W(hdc, name, (int)wcslen(name), &a);
         GetTextExtentPoint32W(hdc, line2, (int)wcslen(line2), &c);
-        int x = Dpi(12);
-        int total = a.cy + Dpi(4) + c.cy;
-        int y = (rc.bottom - total) / 2;
-        SetTextColor(hdc, COL_TEXT);
-        TextOutW(hdc, x, y, name, (int)wcslen(name));
-        SetTextColor(hdc, COL_MUTED);
-        TextOutW(hdc, x + a.cx + Dpi(8), y, state, (int)wcslen(state));
-        SetTextColor(hdc, ChaosWarn() ? COL_ORANGE : COL_MUTED);
-        TextOutW(hdc, x, y + a.cy + Dpi(4), line2, (int)wcslen(line2));
-        SelectObject(hdc, old);
-        EndPaint(hwnd, &ps);
-        return 0;
+        int gap = Dpi(8), lineGap = Dpi(4);
+        size.cy = a.cy + lineGap + c.cy;
+        if (rc) {
+            int y = (rc->bottom - size.cy) / 2;
+            SetTextColor(hdc, COL_TEXT);
+            TextOutW(hdc, pad, y, name, (int)wcslen(name));
+            SetTextColor(hdc, COL_MUTED);
+            TextOutW(hdc, pad + a.cx + gap, y, state, (int)wcslen(state));
+            SetTextColor(hdc, warn ? COL_ORANGE : COL_MUTED);
+            TextOutW(hdc, pad, y + a.cy + lineGap, line2, (int)wcslen(line2));
+        } else {
+            SIZE b = {0};
+            GetTextExtentPoint32W(hdc, state, (int)wcslen(state), &b);
+            int firstWidth = a.cx + gap + b.cx;
+            size.cx = firstWidth > c.cx ? firstWidth : c.cx;
+        }
+    } else {
+        GetTextExtentPoint32W(hdc, kHintTip, (int)wcslen(kHintTip), &size);
+        if (rc) {
+            SetTextColor(hdc, COL_TEXT);
+            TextOutW(hdc, pad, (rc->bottom - size.cy) / 2, kHintTip, (int)wcslen(kHintTip));
+        }
     }
-    if (msg == WM_ERASEBKGND) return 1;
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-static void LayoutChaosTip(void) {
-    if (!g_tipChaos) return;
-    HDC hdc = GetDC(g_tipChaos);
-    HGDIOBJ old = SelectObject(hdc, g_fontSmall);
-    wchar_t name[32];
-    ChaosName(name, 32);
-    const wchar_t *state = ChaosChecked() ? kChaosTipOn : kChaosTipOff;
-    const wchar_t *line2 = ChaosWarn() ? kWotlkWarn : kChaosTipMenu;
-    SIZE a, b, c;
-    GetTextExtentPoint32W(hdc, name, (int)wcslen(name), &a);
-    GetTextExtentPoint32W(hdc, state, (int)wcslen(state), &b);
-    GetTextExtentPoint32W(hdc, line2, (int)wcslen(line2), &c);
     SelectObject(hdc, old);
-    ReleaseDC(g_tipChaos, hdc);
-    int w1 = a.cx + Dpi(8) + b.cx;
-    int w = Dpi(12) * 2 + (w1 > c.cx ? w1 : c.cx);
-    int h = a.cy + Dpi(4) + c.cy + Dpi(12);
-    SetWindowPos(g_tipChaos, NULL, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-}
-
-static void ShowChaosTip(void) {
-    if (!g_tipChaos || !g_chkChaos) return;
-    RECT r;
-    if (!GetWindowRect(g_chkChaos, &r)) return;
-    RECT tr;
-    GetWindowRect(g_tipChaos, &tr);
-    int w = tr.right - tr.left;
-    int h = tr.bottom - tr.top;
-    int x = (r.left + r.right - w) / 2;
-    int y = r.top - h - Dpi(6);
-    MONITORINFO mi = { 0 };
-    mi.cbSize = sizeof(mi);
-    if (GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
-        if (x < mi.rcWork.left) x = mi.rcWork.left;
-        if (x + w > mi.rcWork.right) x = mi.rcWork.right - w;
-        if (y < mi.rcWork.top) y = r.bottom + Dpi(6);
+    if (!rc) {
+        size.cx += 2 * pad;
+        size.cy += pad;
     }
-    SetWindowPos(g_tipChaos, HWND_TOPMOST, x, y, 0, 0,
-        SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    return size;
 }
 
-static void HideChaosTip(void) {
-    if (g_tipChaos && IsWindowVisible(g_tipChaos)) ShowWindow(g_tipChaos, SW_HIDE);
-}
-
-static LRESULT CALLBACK HintTipProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    (void)wp; (void)lp;
+static LRESULT CALLBACK TipProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_PAINT) {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
@@ -6316,12 +6281,7 @@ static LRESULT CALLBACK HintTipProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         FrameRect(hdc, &rc, border);
         DeleteObject(border);
         SetBkMode(hdc, TRANSPARENT);
-        HGDIOBJ old = SelectObject(hdc, g_fontSmall);
-        SIZE a;
-        GetTextExtentPoint32W(hdc, kHintTip, (int)wcslen(kHintTip), &a);
-        SetTextColor(hdc, COL_TEXT);
-        TextOutW(hdc, Dpi(12), (rc.bottom - a.cy) / 2, kHintTip, (int)wcslen(kHintTip));
-        SelectObject(hdc, old);
+        TipContent(hwnd, hdc, &rc);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -6329,29 +6289,30 @@ static LRESULT CALLBACK HintTipProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-static void LayoutHintTip(void) {
-    if (!g_tipHint) return;
-    HDC hdc = GetDC(g_tipHint);
-    HGDIOBJ old = SelectObject(hdc, g_fontSmall);
-    SIZE a;
-    GetTextExtentPoint32W(hdc, kHintTip, (int)wcslen(kHintTip), &a);
-    SelectObject(hdc, old);
-    ReleaseDC(g_tipHint, hdc);
-    int w = Dpi(12) * 2 + a.cx;
-    int h = a.cy + Dpi(12);
-    SetWindowPos(g_tipHint, NULL, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+static void LayoutTip(HWND tip) {
+    HDC hdc = GetDC(tip);
+    if (!hdc) return;
+    SIZE size = TipContent(tip, hdc, NULL);
+    ReleaseDC(tip, hdc);
+    SetWindowPos(tip, NULL, 0, 0, size.cx, size.cy, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
-static void ShowHintTip(void) {
-    if (!g_tipHint || !g_lblHint) return;
-    RECT r;
-    if (!GetWindowRect(g_lblHint, &r)) return;
-    RECT tr;
-    GetWindowRect(g_tipHint, &tr);
+static void CreateTip(HWND owner, const wchar_t *className, HWND *tip) {
+    *tip = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+        className, NULL, WS_POPUP, 0, 0, 0, 0, owner, NULL, GetModuleHandleW(NULL), NULL);
+    if (*tip) {
+        LayoutTip(*tip);
+        RoundWindowCorners(*tip);
+    }
+}
+
+static void ShowTip(HWND tip, HWND anchor) {
+    RECT r, tr;
+    if (!tip || !anchor || !GetWindowRect(anchor, &r) || !GetWindowRect(tip, &tr)) return;
     int w = tr.right - tr.left;
     int h = tr.bottom - tr.top;
-    // 提示中心对准图标中心（图标贴控件左缘，宽度为 Dpi(20)）。
-    int x = r.left + Dpi(10) - w / 2;
+    // 齿轮贴控件左缘，提示对准图标中心；混乱模式对准整个控件中心。
+    int x = tip == g_tipHint ? r.left + Dpi(10) - w / 2 : (r.left + r.right - w) / 2;
     int y = r.top - h - Dpi(6);
     MONITORINFO mi = { 0 };
     mi.cbSize = sizeof(mi);
@@ -6360,17 +6321,16 @@ static void ShowHintTip(void) {
         if (x + w > mi.rcWork.right) x = mi.rcWork.right - w;
         if (y < mi.rcWork.top) y = r.bottom + Dpi(6);
     }
-    SetWindowPos(g_tipHint, HWND_TOPMOST, x, y, 0, 0,
-        SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(tip, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
-static void HideHintTip(void) {
-    if (g_tipHint && IsWindowVisible(g_tipHint)) ShowWindow(g_tipHint, SW_HIDE);
+static void HideTip(HWND tip) {
+    if (tip && IsWindowVisible(tip)) ShowWindow(tip, SW_HIDE);
 }
 
 static void UpdateChaosLabel(void) {
     if (g_tipChaos) {
-        LayoutChaosTip();
+        LayoutTip(g_tipChaos);
         InvalidateRect(g_tipChaos, NULL, TRUE);
     }
     InvalidateRect(g_chkChaos, NULL, FALSE);
@@ -6512,11 +6472,11 @@ static LRESULT CALLBACK ToastProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_TIMER:
         if (w == TIMER_TOAST_SLIDE) {
             int elapsed = (int)(GetTickCount64() - g_toastStartTick);
-            if (elapsed >= 200) {
+            if (elapsed >= TOAST_SLIDE_MS) {
                 KillTimer(h, TIMER_TOAST_SLIDE);
                 SetWindowPos(h, NULL, g_toastX, g_toastTargetY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             } else {
-                double u = (double)elapsed / 200.0;
+                double u = (double)elapsed / TOAST_SLIDE_MS;
                 int y = g_toastTargetY + (int)((g_toastStartY - g_toastTargetY) * (1.0 - u) * (1.0 - u));
                 SetWindowPos(h, NULL, g_toastX, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
@@ -6613,8 +6573,8 @@ static void ShowToastId(int id) {
     SetWindowPos(g_toast, HWND_TOPMOST, g_toastX, g_toastStartY, Dpi(TOAST_W), Dpi(TOAST_H),
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(g_toast, NULL, FALSE);
-    SetTimer(g_toast, TIMER_TOAST_SLIDE, 15, NULL);
-    SetTimer(g_toast, TIMER_TOAST_HIDE, 15000, NULL);
+    SetTimer(g_toast, TIMER_TOAST_SLIDE, ANIMATION_TICK_MS, NULL);
+    SetTimer(g_toast, TIMER_TOAST_HIDE, TOAST_HIDE_MS, NULL);
 }
 static void PostToast(int id) {
     if (g_hwnd) PostMessageW(g_hwnd, WM_SHOW_TOAST, (WPARAM)id, 0);
@@ -6738,10 +6698,7 @@ static void ToggleInjectMode(void) {
 static void ToggleExitAfterGame(void) {
     BOOL on = g_exitAfterGame ? FALSE : TRUE;
     g_exitAfterGame = on;
-    if (!on) {
-        g_exitAt = 0;
-        KillTimer(g_hwnd, TIMER_EXIT);
-    }
+    if (!on) CancelAutoExit();
     CommitSettingToggle("exit_after_game", on, L"自动退出已开启", L"自动退出已关闭",
                         TOAST_EXIT_ON, TOAST_EXIT_OFF);
 }
@@ -6839,9 +6796,8 @@ static void DrawGearIcon(HDC hdc, int x, int y, int s, COLORREF color) {
     Polygon(hdc, pts, teeth * 4);
 
     HBRUSH hole = CreateSolidBrush(COL_BG);
-    HPEN np = CreatePen(PS_NULL, 0, 0);
     SelectObject(hdc, hole);
-    SelectObject(hdc, np);
+    SelectObject(hdc, GetStockObject(NULL_PEN));
     int rh = (int)(rHole + 0.5);
     Ellipse(hdc, cx - rh, cy - rh, cx + rh, cy + rh);
 
@@ -6857,7 +6813,6 @@ static void DrawGearIcon(HDC hdc, int x, int y, int s, COLORREF color) {
     DeleteObject(body);
     DeleteObject(edge);
     DeleteObject(hole);
-    DeleteObject(np);
     DeleteObject(ring);
 }
 
@@ -6865,9 +6820,8 @@ static void DrawChaosSwitch(HDC hdc, const RECT *r) {
     int tw = Dpi(36), th = Dpi(20);
     int tx = r->left, ty = r->top + (r->bottom - r->top - th) / 2;
     HBRUSH track = CreateSolidBrush(g_chaosOn ? COL_ACCENT : RGB(0x3A, 0x40, 0x4D));
-    HPEN np = CreatePen(PS_NULL, 0, 0);
     HGDIOBJ ob = SelectObject(hdc, track);
-    HGDIOBJ op = SelectObject(hdc, np);
+    HGDIOBJ op = SelectObject(hdc, GetStockObject(NULL_PEN));
     RoundRect(hdc, tx, ty, tx + tw, ty + th, th, th);
     int kd = Dpi(16);
     int kx = g_chaosOn ? tx + tw - kd - Dpi(2) : tx + Dpi(2);
@@ -6879,12 +6833,79 @@ static void DrawChaosSwitch(HDC hdc, const RECT *r) {
     SelectObject(hdc, op);
     DeleteObject(track);
     DeleteObject(knob);
-    DeleteObject(np);
     int is = Dpi(20);
     int ix = tx + tw + Dpi(10);
     int iy = r->top + (r->bottom - r->top - is) / 2;
     COLORREF ic = (ChaosChecked() && g_chaosFixed >= 1 && g_chaosFixed <= EXPANSION_COUNT) ? COL_GOLD : COL_TEXT;
     DrawChaosIcon(hdc, ix, iy, is, ic);
+}
+
+static void DrawControlIcon(HDC hdc, const RECT *r, UINT id) {
+    FillRect(hdc, r, g_brBG);
+    if (id == IDC_STATUS_DOT) {
+        HBRUSH br = CreateSolidBrush(g_statusColor);
+        HGDIOBJ ob = SelectObject(hdc, br);
+        HGDIOBJ op = SelectObject(hdc, GetStockObject(NULL_PEN));
+        Ellipse(hdc, r->left, r->top, r->right, r->bottom);
+        SelectObject(hdc, ob);
+        SelectObject(hdc, op);
+        DeleteObject(br);
+    } else if (id == IDC_CHAOS) {
+        DrawChaosSwitch(hdc, r);
+    } else {
+        // 任一设置偏离默认值时，齿轮由白色变为金色。
+        COLORREF color = (g_injectAllowed || g_exitAfterGame) ? COL_GOLD : COL_TEXT;
+        int s = Dpi(20);
+        DrawGearIcon(hdc, r->left, r->top + (r->bottom - r->top - s) / 2, s, color);
+    }
+}
+
+static BOOL BlitSupersampled(HDC hdc, const RECT *r, HDC mem, const RECT *src) {
+    int oldMode = SetStretchBltMode(hdc, HALFTONE);
+    POINT oldOrg;
+    BOOL haveOrg = SetBrushOrgEx(hdc, 0, 0, &oldOrg);
+    BOOL ok = StretchBlt(hdc, r->left, r->top, r->right - r->left, r->bottom - r->top,
+                         mem, src->left, src->top, src->right - src->left, src->bottom - src->top, SRCCOPY);
+    if (oldMode) SetStretchBltMode(hdc, oldMode);
+    if (haveOrg) SetBrushOrgEx(hdc, oldOrg.x, oldOrg.y, NULL);
+    return ok;
+}
+
+// 4x 超采样后缩回。离屏缓冲不可用或缩放失败时直接在目标 DC 上绘制。
+static void DrawSupersampledIcon(const DRAWITEMSTRUCT *di) {
+    const int SS = 4;
+    HDC hdc = di->hDC;
+    RECT r = di->rcItem;
+    int w = r.right - r.left, h = r.bottom - r.top;
+    if (w < 1 || h < 1) return;
+    BOOL painted = FALSE;
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = mem ? CreateCompatibleBitmap(hdc, w * SS, h * SS) : NULL;
+    HGDIOBJ oldBmp = bmp ? SelectObject(mem, bmp) : NULL;
+    if (oldBmp) {
+        // 状态点直接用位图像素坐标，开关和齿轮保留控件的逻辑坐标。
+        RECT src = { 0, 0, w * SS, h * SS };
+        if (di->CtlID != IDC_STATUS_DOT) {
+            SetMapMode(mem, MM_ANISOTROPIC);
+            SetWindowExtEx(mem, w, h, NULL);
+            SetViewportExtEx(mem, w * SS, h * SS, NULL);
+            SetWindowOrgEx(mem, r.left, r.top, NULL);
+            SetViewportOrgEx(mem, 0, 0, NULL);
+            src = r;
+        }
+        SetBkMode(mem, TRANSPARENT);
+        DrawControlIcon(mem, &src, di->CtlID);
+        painted = BlitSupersampled(hdc, &r, mem, &src);
+        SelectObject(mem, oldBmp);
+    }
+    if (bmp) DeleteObject(bmp);
+    if (mem) DeleteDC(mem);
+    if (!painted) {
+        int saved = SaveDC(hdc);
+        SetBkMode(hdc, TRANSPARENT);
+        DrawControlIcon(hdc, &r, di->CtlID);
+        if (saved) RestoreDC(hdc, saved);
+    }
 }
 
 // 只画滑动按钮上的呼吸手柄（4x 超采样）：超采样缓冲复用，不重建整块按钮离屏位图。
@@ -6931,20 +6952,17 @@ static void DrawBreathHandle(HDC hdc, HWND btn, COLORREF bg, double breath) {
         SelectObject(hmem, oldBrush);
         SelectObject(hmem, oldPen);
         DeleteObject(handleBr);
-        int oldMode = SetStretchBltMode(hdc, HALFTONE);
-        SetBrushOrgEx(hdc, 0, 0, NULL);
-        StretchBlt(hdc, handle.left, handle.top, hw, hh, hmem, 0, 0, hw * SS, hh * SS, SRCCOPY);
-        if (oldMode) SetStretchBltMode(hdc, oldMode);
+        BOOL painted = BlitSupersampled(hdc, &handle, hmem, &hr);
         SelectObject(hmem, oldHB);
-    } else {
-        HBRUSH handleBr = CreateSolidBrush(hc);
-        HGDIOBJ oldBrush = SelectObject(hdc, handleBr);
-        HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(NULL_PEN));
-        RoundRect(hdc, handle.left, handle.top, handle.right, handle.bottom, Dpi(8), Dpi(8));
-        SelectObject(hdc, oldBrush);
-        SelectObject(hdc, oldPen);
-        DeleteObject(handleBr);
+        if (painted) return;
     }
+    HBRUSH handleBr = CreateSolidBrush(hc);
+    HGDIOBJ oldBrush = SelectObject(hdc, handleBr);
+    HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(NULL_PEN));
+    RoundRect(hdc, handle.left, handle.top, handle.right, handle.bottom, Dpi(8), Dpi(8));
+    SelectObject(hdc, oldBrush);
+    SelectObject(hdc, oldPen);
+    DeleteObject(handleBr);
 }
 
 static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -6989,26 +7007,14 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Subclass(g_chkChaos);
         Subclass(g_btnStart);
 
-        g_tipChaos = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-            L"CNWoWChaosTip", NULL, WS_POPUP, 0, 0, 0, 0,
-            hwnd, NULL, GetModuleHandleW(NULL), NULL);
-        if (g_tipChaos) {
-            LayoutChaosTip();
-            RoundWindowCorners(g_tipChaos);
-        }
+        CreateTip(hwnd, L"CNWoWChaosTip", &g_tipChaos);
 
         g_lblHint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_OWNERDRAW | SS_NOTIFY,
             bx, Dpi(292), Dpi(33), Dpi(33), hwnd, (HMENU)IDC_HINT_LBL, NULL, NULL);
         SendMessageW(g_lblHint, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         Subclass(g_lblHint);
 
-        g_tipHint = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-            L"CNWoWHintTip", NULL, WS_POPUP, 0, 0, 0, 0,
-            hwnd, NULL, GetModuleHandleW(NULL), NULL);
-        if (g_tipHint) {
-            LayoutHintTip();
-            RoundWindowCorners(g_tipHint);
-        }
+        CreateTip(hwnd, L"CNWoWHintTip", &g_tipHint);
 
         memset(&g_nid, 0, sizeof(g_nid));
         g_nid.cbSize = sizeof(g_nid);
@@ -7033,7 +7039,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         CreateThread(NULL, 0, UncensorWatchThread, NULL, 0, NULL);
         g_breathStart = GetTickCount64();
         SetTimer(hwnd, TIMER_BREATH, 50, NULL);
-        SetTimer(hwnd, 1, 1000, NULL);
+        SetTimer(hwnd, TIMER_UPDATE, 1000, NULL);
         return 0;
     }
     case WM_ERASEBKGND:
@@ -7133,129 +7139,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DeleteDC(mem);
             return TRUE;
         }
-        if (di->CtlType == ODT_BUTTON && di->CtlID == IDC_CHAOS) {
-            HDC hdc = di->hDC;
-            RECT r = di->rcItem;
-            int bw = r.right - r.left, bh = r.bottom - r.top;
-            if (bw < 1 || bh < 1) return TRUE;
-
-            // 4x 超采样后缩回：GDI 本身不抗锯齿，圆角和斜线直接画会有锯齿。
-            const int SS = 4;
-            HDC mem = CreateCompatibleDC(hdc);
-            HBITMAP bmp = mem ? CreateCompatibleBitmap(hdc, bw * SS, bh * SS) : NULL;
-            if (mem && bmp) {
-                HGDIOBJ oldBmp = SelectObject(mem, bmp);
-                SetMapMode(mem, MM_ANISOTROPIC);
-                SetWindowExtEx(mem, bw, bh, NULL);
-                SetViewportExtEx(mem, bw * SS, bh * SS, NULL);
-                SetWindowOrgEx(mem, r.left, r.top, NULL);
-                SetViewportOrgEx(mem, 0, 0, NULL);
-                SetBkMode(mem, TRANSPARENT);
-                HBRUSH bg = CreateSolidBrush(COL_BG);
-                FillRect(mem, &r, bg);
-                DeleteObject(bg);
-                DrawChaosSwitch(mem, &r);
-                int oldMode = SetStretchBltMode(hdc, HALFTONE);
-                SetBrushOrgEx(hdc, 0, 0, NULL);
-                StretchBlt(hdc, r.left, r.top, bw, bh, mem, r.left, r.top, bw, bh, SRCCOPY);
-                if (oldMode) SetStretchBltMode(hdc, oldMode);
-                SelectObject(mem, oldBmp);
-            } else {
-                HBRUSH bg = CreateSolidBrush(COL_BG);
-                FillRect(hdc, &r, bg);
-                DeleteObject(bg);
-                SetBkMode(hdc, TRANSPARENT);
-                DrawChaosSwitch(hdc, &r);
-            }
-            if (bmp) DeleteObject(bmp);
-            if (mem) DeleteDC(mem);
-            return TRUE;
-        }
-        if (di->CtlType == ODT_STATIC && di->CtlID == IDC_HINT_LBL) {
-            HDC hdc = di->hDC;
-            RECT r = di->rcItem;
-            int bw = r.right - r.left, bh = r.bottom - r.top;
-            if (bw < 1 || bh < 1) return TRUE;
-            const int SS = 4;
-            // 与混乱图标一致：默认白色，任一项设置偏离默认才显示金色。
-            COLORREF gc = (g_injectAllowed || g_exitAfterGame) ? COL_GOLD : COL_TEXT;
-            HDC mem = CreateCompatibleDC(hdc);
-            HBITMAP bmp = mem ? CreateCompatibleBitmap(hdc, bw * SS, bh * SS) : NULL;
-            if (mem && bmp) {
-                HGDIOBJ oldBmp = SelectObject(mem, bmp);
-                SetMapMode(mem, MM_ANISOTROPIC);
-                SetWindowExtEx(mem, bw, bh, NULL);
-                SetViewportExtEx(mem, bw * SS, bh * SS, NULL);
-                SetWindowOrgEx(mem, r.left, r.top, NULL);
-                SetViewportOrgEx(mem, 0, 0, NULL);
-                SetBkMode(mem, TRANSPARENT);
-                HBRUSH bg = CreateSolidBrush(COL_BG);
-                FillRect(mem, &r, bg);
-                DeleteObject(bg);
-                int gs = Dpi(20);  // 与 DrawChaosSwitch 的混乱图标同尺寸
-                DrawGearIcon(mem, r.left, r.top + (bh - gs) / 2, gs, gc);
-                int oldMode = SetStretchBltMode(hdc, HALFTONE);
-                SetBrushOrgEx(hdc, 0, 0, NULL);
-                StretchBlt(hdc, r.left, r.top, bw, bh, mem, r.left, r.top, bw, bh, SRCCOPY);
-                if (oldMode) SetStretchBltMode(hdc, oldMode);
-                SelectObject(mem, oldBmp);
-            } else {
-                HBRUSH bg = CreateSolidBrush(COL_BG);
-                FillRect(hdc, &r, bg);
-                DeleteObject(bg);
-                SetBkMode(hdc, TRANSPARENT);
-                int gs = Dpi(20);  // 与 DrawChaosSwitch 的混乱图标同尺寸
-                DrawGearIcon(hdc, r.left, r.top + (bh - gs) / 2, gs, gc);
-            }
-            if (bmp) DeleteObject(bmp);
-            if (mem) DeleteDC(mem);
-            return TRUE;
-        }
-        if (di->CtlType == ODT_STATIC && di->CtlID == IDC_STATUS_DOT) {
-            HDC hdc = di->hDC;
-            RECT r = di->rcItem;
-            int bw = r.right - r.left, bh = r.bottom - r.top;
-            if (bw < 1 || bh < 1) return TRUE;
-            COLORREF c = g_statusColor;
-            const int SS = 4;
-            HDC mem = CreateCompatibleDC(hdc);
-            HBITMAP bmp = mem ? CreateCompatibleBitmap(hdc, bw * SS, bh * SS) : NULL;
-            if (mem && bmp) {
-                HGDIOBJ oldBmp = SelectObject(mem, bmp);
-                RECT mr = { 0, 0, bw * SS, bh * SS };
-                HBRUSH bg = CreateSolidBrush(COL_BG);
-                FillRect(mem, &mr, bg);
-                DeleteObject(bg);
-                HBRUSH br = CreateSolidBrush(c);
-                HPEN pen = CreatePen(PS_NULL, 0, 0);
-                HGDIOBJ ob = SelectObject(mem, br);
-                HGDIOBJ op = SelectObject(mem, pen);
-                Ellipse(mem, 0, 0, bw * SS, bh * SS);
-                SelectObject(mem, ob);
-                SelectObject(mem, op);
-                DeleteObject(br);
-                DeleteObject(pen);
-                int oldMode = SetStretchBltMode(hdc, HALFTONE);
-                SetBrushOrgEx(hdc, 0, 0, NULL);
-                StretchBlt(hdc, r.left, r.top, bw, bh, mem, 0, 0, bw * SS, bh * SS, SRCCOPY);
-                if (oldMode) SetStretchBltMode(hdc, oldMode);
-                SelectObject(mem, oldBmp);
-            } else {
-                HBRUSH bg = CreateSolidBrush(COL_BG);
-                FillRect(hdc, &r, bg);
-                DeleteObject(bg);
-                HBRUSH br = CreateSolidBrush(c);
-                HPEN pen = CreatePen(PS_NULL, 0, 0);
-                HGDIOBJ ob = SelectObject(hdc, br);
-                HGDIOBJ op = SelectObject(hdc, pen);
-                Ellipse(hdc, r.left, r.top, r.right, r.bottom);
-                SelectObject(hdc, ob);
-                SelectObject(hdc, op);
-                DeleteObject(br);
-                DeleteObject(pen);
-            }
-            if (bmp) DeleteObject(bmp);
-            if (mem) DeleteDC(mem);
+        if ((di->CtlType == ODT_BUTTON && di->CtlID == IDC_CHAOS) ||
+            (di->CtlType == ODT_STATIC && (di->CtlID == IDC_HINT_LBL || di->CtlID == IDC_STATUS_DOT))) {
+            DrawSupersampledIcon(di);
             return TRUE;
         }
         break;
@@ -7287,8 +7173,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (wp == TIMER_EXIT) {
             if (!g_exitAfterGame || !g_exitAt) {
-                g_exitAt = 0;
-                KillTimer(g_hwnd, TIMER_EXIT);
+                CancelAutoExit();
                 return 0;
             }
             if (GetTickCount64() >= g_exitAt) {
@@ -7333,13 +7218,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COMMAND:
         if (LOWORD(wp) == IDC_START_BTN) {
             if (g_closeAt || g_closeWait) {
-                g_closeAt = 0;
-                g_closeWait = FALSE;
-                KillTimer(g_hwnd, TIMER_CLOSE);
-                g_slideAnimFrom = g_slidePos;
-                g_slideAnimStart = GetTickCount64();
-                g_slideAnimating = TRUE;
-                SetTimer(g_hwnd, TIMER_SLIDE, 15, NULL);
+                CancelCloseCountdown();
+                StartSlideReturn();
             } else {
                 OpenBattleNet();
             }
@@ -7460,6 +7340,18 @@ static LRESULT CALLBACK LogWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+static void RegisterWindowClass(HINSTANCE hInst, const wchar_t *name, WNDPROC proc,
+                                UINT style, HBRUSH background) {
+    WNDCLASSW wc = {0};
+    wc.style = style;
+    wc.lpfnWndProc = proc;
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = background;
+    wc.lpszClassName = name;
+    RegisterClassW(&wc);
+}
+
 // ============================================================================
 // [13] 程序入口
 // ============================================================================
@@ -7508,43 +7400,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPWSTR lpCmdLine, int 
     PinLog("ini write probe ok=%d ready=%d path=%ls", (int)iniWritable, (int)(iniStatus == INI_READY),
            g_iniCachePath[0] ? g_iniCachePath : L"?");
 
-    WNDCLASSW wc = {0};
-    wc.lpfnWndProc = MainWndProc;
-    wc.hInstance = hInst;
-    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-    wc.lpszClassName = L"CNWoWPatcherMain";
-    RegisterClassW(&wc);
-
-    WNDCLASSW wc2 = {0};
-    wc2.lpfnWndProc = LogWndProc;
-    wc2.hInstance = hInst;
-    wc2.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    wc2.lpszClassName = L"CNWoWPatcherLog";
-    RegisterClassW(&wc2);
-
-    WNDCLASSW wc3 = {0};
-    wc3.lpfnWndProc = ToastProc;
-    wc3.hInstance = hInst;
-    wc3.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    wc3.lpszClassName = L"CNWoWToast";
-    RegisterClassW(&wc3);
-
-    WNDCLASSW wc4 = {0};
-    wc4.style = CS_DROPSHADOW;
-    wc4.lpfnWndProc = ChaosTipProc;
-    wc4.hInstance = hInst;
-    wc4.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    wc4.lpszClassName = L"CNWoWChaosTip";
-    RegisterClassW(&wc4);
-
-    WNDCLASSW wc5 = {0};
-    wc5.style = CS_DROPSHADOW;
-    wc5.lpfnWndProc = HintTipProc;
-    wc5.hInstance = hInst;
-    wc5.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    wc5.lpszClassName = L"CNWoWHintTip";
-    RegisterClassW(&wc5);
+    RegisterWindowClass(hInst, L"CNWoWPatcherMain", MainWndProc, 0, (HBRUSH)(COLOR_WINDOW + 1));
+    RegisterWindowClass(hInst, L"CNWoWPatcherLog", LogWndProc, 0, NULL);
+    RegisterWindowClass(hInst, L"CNWoWToast", ToastProc, 0, NULL);
+    RegisterWindowClass(hInst, L"CNWoWChaosTip", TipProc, CS_DROPSHADOW, NULL);
+    RegisterWindowClass(hInst, L"CNWoWHintTip", TipProc, CS_DROPSHADOW, NULL);
 
     HWND hwnd = CreateWindowExW(0, L"CNWoWPatcherMain", L"CN-WoW Patcher - Adavak " APP_VER,
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
