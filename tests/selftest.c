@@ -1,8 +1,21 @@
 // 纯函数/扫描辅助函数的最小自测。直接包含主源文件，
 // 这样不用拆开单文件构建也能访问 static 函数。
+#include <stdio.h>
+#include <wchar.h>
+
+// 只在自测中统计计算 SHA256 时打开测试文件的次数。
+static const wchar_t *trackedExe;
+static int exeOpens;
+static FILE *SelftestOpen(const wchar_t *path, const wchar_t *mode) {
+    if (trackedExe && !wcscmp(path, trackedExe)) exeOpens++;
+    return _wfopen(path, mode);
+}
+
+#define _wfopen SelftestOpen
 #define wWinMain wWinMain_unused
 #include "../src/patcher.c"
 #undef wWinMain
+#undef _wfopen
 
 #include <direct.h>
 
@@ -407,9 +420,9 @@ static void TestSavedOffsets(const wchar_t *dir) {
         check(TmpIniPath(tmpIni, dir, L"ini.tmp"), "temp ini path");
         check(meta && tmpIni[0] && SaveOffsetsTo(tmpIni, L"retail", meta, &so, NULL), "save offsets writes ini");
         DWORD rv = 0;
-        check(IniTryFile(tmpIni, L"retail", L"uncensor_rva", FALSE, &rv) && rv == 0x123456,
+        check(IniTryU32(tmpIni, L"retail", L"uncensor_rva", FALSE, &rv) && rv == 0x123456,
               "saved ini reads back");
-        check(!IniTryFile(tmpIni, L"retail", L"svc_value_off", TRUE, &rv),
+        check(!IniTryU32(tmpIni, L"retail", L"svc_value_off", TRUE, &rv),
               "saved ini omits default svc_value_off");
         {
             char rbuf[1024];
@@ -433,6 +446,16 @@ static void TestSavedOffsets(const wchar_t *dir) {
                   strncmp(po + strlen("svc_value_off = 0x140"), "\r\n\r\n", 4) == 0,
                   "non-default svc_value_off at section end");
         }
+        // 更新目标段时去掉同名旧段，保留缩进的相邻段和相似段名。
+        const char *mixed = "\xEF\xBB\xBF \t[ ReTaIl ] \nregion_rva=0x20000\n"
+                            " \t[forever]\nversion=1.2.3.4\n[RETAIL]\nregion_rva=0x30000\n"
+                            "[retail_extra]\nkeep=1";
+        char buf[1024];
+        check(TmpFileWrite(tmpIni, mixed) && SaveOffsetsTo(tmpIni, L"retail", meta, &so, NULL) &&
+              TmpFileRead(tmpIni, buf, sizeof(buf)) && !strstr(buf, "region_rva=0x") &&
+              !strchr(buf, '\r') && IniTryU32(tmpIni, L"retail", L"region_rva", FALSE, &rv) &&
+              rv == so.region_rva && strstr(buf, " \t[forever]\nversion=1.2.3.4\n[retail_extra]\nkeep=1"),
+              "replace mixed-case sections without losing neighbors or LF");
         DeleteFileW(tmpIni);
     }
     {
@@ -453,9 +476,16 @@ static void TestSavedOffsets(const wchar_t *dir) {
         wchar_t exe[MAX_PATH] = L"", expected[64], actual[64], hash[80];
         GetModuleFileNameW(GetModuleHandleW(L"kernel32.dll"), exe, MAX_PATH);
         GetExeVersion(exe, expected, ARRAYSIZE(expected));
+        trackedExe = exe;
         check(expected[0] && SaveOffsets(CK_FOREVER, &fo, exe), "first cache save");
-        check(ReadRecordedBuild(CK_FOREVER, actual, 64, hash, 80) && !wcscmp(actual, expected),
-              "read newly saved version without restart");
+        trackedExe = NULL;
+        check(exeOpens > 0, "normal save opens client for hashing");
+        check(ReadRecordedBuild(CK_FOREVER, actual, 64, hash, 80) && !wcscmp(actual, expected) &&
+              wcslen(hash) == 64 && wcsspn(hash, L"0123456789ABCDEFabcdef") == 64,
+              "read newly saved version and hash without restart");
+        check(IniGetString(tmpIni, L"settings", L"app_ver", lv, 64) && !wcscmp(lv, APP_VER) &&
+              !IniGetString(tmpIni, L"settings", L"inject_ver", lv, 64),
+              "first save includes settings without binding default choice");
         check(!g_iniActivePath[0] && !g_savedIniPath[CK_RETAIL], "other sections retain startup source");
         g_iniCachePath[0] = 0;
         check(!SaveOffsets(CK_FOREVER, &fo, exe), "save fails when cache path unavailable");
@@ -477,10 +507,12 @@ static void TestWriteProbe(const wchar_t *dir) {
         check(m && SaveOffsetsTo(probe, L"retail", m, &po, NULL),
               "appdata ini writable");
         DWORD pv = 0;
-        check(IniTryFile(probe, L"retail", L"uncensor_rva", FALSE, &pv) && pv == 0x123456,
+        check(IniTryU32(probe, L"retail", L"uncensor_rva", FALSE, &pv) && pv == 0x123456,
               "appdata ini reads back");
-        check(IniWriteSettings(probe, TRUE, FALSE), "appdata settings writable");
-        check(IniTryFile(probe, L"settings", L"inject", TRUE, &pv) && pv == 1,
+        g_injectAllowed = TRUE;
+        check(IniWriteSettings(probe), "appdata settings writable");
+        g_injectAllowed = FALSE;
+        check(IniTryU32(probe, L"settings", L"inject", TRUE, &pv) && pv == 1,
               "appdata settings reads back");
         check(DeleteFileW(probe), "appdata probe cleaned up");
     }
@@ -503,19 +535,20 @@ static void TestSettings(const wchar_t *dir) {
         check(TmpIniPath(tmpIni, dir, L"inject.tmp"), "temp ini path");
         const char *src = "; note\r\n[retail]\r\nuncensor_rva = 0x55\r\ninject = 1\r\ninject_ver = old\r\n\r\n[forever]\r\ninject = 1\r\n";
         check(TmpFileWrite(tmpIni, src), "write temp ini");
-        check(IniWriteSettings(tmpIni, FALSE, TRUE), "settings write saves ini");
+        g_injectManualOff = g_exitAfterGame = TRUE;
+        check(IniWriteSettings(tmpIni), "settings write saves ini");
         DWORD iv = 1;
         wchar_t ivs[64] = L"";
-        check(IniTryFile(tmpIni, L"settings", L"inject", TRUE, &iv) && iv == 0,
+        check(IniTryU32(tmpIni, L"settings", L"inject", TRUE, &iv) && iv == 0,
               "settings write inject in [settings]");
-        check(IniTryFile(tmpIni, L"settings", L"exit_after_game", TRUE, &iv) && iv == 1,
+        check(IniTryU32(tmpIni, L"settings", L"exit_after_game", TRUE, &iv) && iv == 1,
               "settings write exit in [settings]");
         check(IniGetString(tmpIni, L"settings", L"inject_ver", ivs, 64) &&
               wcscmp(ivs, APP_VER) == 0, "settings write version in [settings]");
         wchar_t lv[64] = L"";
-        check(!IniTryFile(tmpIni, L"retail", L"inject", TRUE, &iv) &&
+        check(!IniTryU32(tmpIni, L"retail", L"inject", TRUE, &iv) &&
               !IniGetString(tmpIni, L"retail", L"inject_ver", lv, 64) &&
-              !IniTryFile(tmpIni, L"forever", L"inject", TRUE, &iv),
+              !IniTryU32(tmpIni, L"forever", L"inject", TRUE, &iv),
               "settings write removes legacy keys");
         {
             char buf[512];
@@ -525,14 +558,119 @@ static void TestSettings(const wchar_t *dir) {
             check(strstr(buf, "; note\r\n") != NULL &&
                   strstr(buf, "uncensor_rva = 0x55\r\n") != NULL,
                   "settings write keeps other lines");
-            check(ps && pr && ps < pr, "settings section at top");
+            check(ps == buf && pr && ps < pr, "settings section before preamble and client");
         }
         DeleteFileW(tmpIni);
-        check(IniWriteSettings(tmpIni, TRUE, TRUE), "settings write creates minimal ini");
+        g_injectManualOff = FALSE;
+        g_injectAllowed = TRUE;
+        check(IniWriteSettings(tmpIni), "settings write creates minimal ini");
+        g_injectAllowed = g_exitAfterGame = FALSE;
         iv = 0;
-        check(IniTryFile(tmpIni, L"settings", L"inject", TRUE, &iv) && iv == 1 &&
-              IniTryFile(tmpIni, L"settings", L"exit_after_game", TRUE, &iv) && iv == 1,
+        check(IniTryU32(tmpIni, L"settings", L"inject", TRUE, &iv) && iv == 1 &&
+              IniTryU32(tmpIni, L"settings", L"exit_after_game", TRUE, &iv) && iv == 1,
               "settings write reads back minimal ini");
+        DeleteFileW(tmpIni);
+    }
+    {
+        wchar_t tmpIni[MAX_PATH];
+        check(TmpIniPath(tmpIni, dir, L"bom.tmp"), "temp ini path");
+        const char *src = "\xEF\xBB\xBF[settings]\nexit_after_game=1\n; first\n# second\n";
+        const char *prefix = "\xEF\xBB\xBF\n[settings]\n";
+        char before[256], after[256];
+        DWORD v;
+        check(TmpFileWrite(tmpIni, src) && IniReconcileOnUpdate(tmpIni) == INI_READY &&
+              IniTryU32(tmpIni, L"settings", L"exit_after_game", TRUE, &v) && v == 1,
+              "startup recovers settings attached to UTF-8 BOM");
+        check(TmpFileRead(tmpIni, before, sizeof(before)) && !strncmp(before, prefix, strlen(prefix)) &&
+              strstr(before, "; first\n# second\n") && !strchr(before, '\r') &&
+              IniWriteSettings(tmpIni) && TmpFileRead(tmpIni, after, sizeof(after)) && !strcmp(before, after),
+              "BOM, comments and LF stay stable across saves");
+        DeleteFileW(tmpIni);
+    }
+    {
+        // 文件允许读写但不允许替换。升级后只保存自动退出，不能丢失原来的选择。
+        wchar_t tmpIni[MAX_PATH], ver[64];
+        check(TmpIniPath(tmpIni, dir, L"locked.tmp"), "temp ini path");
+        g_iniResolved = TRUE;
+        wcscpy(g_iniCachePath, tmpIni);
+        wcscpy(g_iniActivePath, tmpIni);
+        ClientOffsets old = g_offRetail;
+        ClientOffsets so = { .uncensor_rva = 0x123456, .svc_rva = 0x123460, .sig_rva = 0x123480 };
+        for (int choice = 0; choice < 3; choice++) {
+            char src[512], buf[512];
+            snprintf(src, sizeof(src), "[settings]\napp_ver=v1.44.0\ninject=%d\n%sexit_after_game=0\n"
+                     "[retail]\nversion=bad\nsig_rva=0x30000\nexpan_pairs=0x0600,0x403F\n",
+                     choice == 2, choice ? "inject_ver=v1.44.0\n" : "");
+            check(TmpFileWrite(tmpIni, src), "write locked upgrade fixture");
+            HANDLE h = CreateFileW(tmpIni, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            check(h != INVALID_HANDLE_VALUE, "block INI replacement");
+            if (h == INVALID_HANDLE_VALUE) break;
+            g_injectAllowed = g_injectManualOff = g_exitAfterGame = FALSE;
+            check(IniWriteProbe() && LoadOffsets() == INI_RETRY &&
+                  g_injectAllowed == (choice == 2) && g_injectManualOff == (choice == 1),
+                  "blocked upgrade loads saved choice and reports failure");
+            LoadExpanPairs();
+            check(!g_expanPairsValid && g_offRetail.sig_rva == old.sig_rva &&
+                  !ReadRecordedKey(CK_RETAIL, L"version", ver, 64), "ignore rejected section while locked");
+            check(!SaveOffsets(CK_RETAIL, &so, NULL) && !g_savedIniPath[CK_RETAIL],
+                  "failed automatic save does not publish new source");
+            CloseHandle(h);
+            check(TmpFileRead(tmpIni, buf, sizeof(buf)) && !strcmp(src, buf), "original bytes intact");
+            g_exitAfterGame = TRUE;
+            check(IniWriteSettings(tmpIni) && !IniGetString(tmpIni, L"retail", L"version", ver, 64),
+                  "next save finishes pending cleanup");
+            g_injectAllowed = g_injectManualOff = g_exitAfterGame = FALSE;
+            check(LoadOffsets() == INI_READY && g_exitAfterGame && g_injectAllowed == (choice == 2) &&
+                  g_injectManualOff == (choice == 1), "exit setting preserves choice after restart");
+        }
+        // 整理失败后用户还原了完整备份。保存设置或其它客户端时都应保留已修复的段。
+        const char *restored = "[settings]\napp_ver=v1.44.0\nexit_after_game=0\n[retail]\nversion=12.1.7.71423\n"
+                               "uncensor_rva=0x123456\nsvc_rva=0x123460\nsig_rva=0x123480\n";
+        for (int automatic = 0; automatic < 2; automatic++) {
+            check(TmpFileWrite(tmpIni, "[retail]\nversion=12.1.7.71423\n"), "write incomplete section");
+            HANDLE h = CreateFileW(tmpIni, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            check(h != INVALID_HANDLE_VALUE, "block cleanup before restoring backup");
+            if (h == INVALID_HANDLE_VALUE) break;
+            check(LoadOffsets() == INI_RETRY && g_iniRejected[CK_RETAIL],
+                  "incomplete section pending cleanup");
+            CloseHandle(h);
+            check(TmpFileWrite(tmpIni, restored), "restore valid backup");
+            g_exitAfterGame = TRUE;
+            BOOL saved = automatic ? SaveOffsets(CK_FOREVER, &so, NULL) : IniWriteSettings(tmpIni);
+            DWORD v;
+            check(saved && IniSectionComplete(tmpIni, L"retail") &&
+                  IniTryU32(tmpIni, L"settings", L"exit_after_game", TRUE, &v) && v == 1,
+                  automatic ? "client save keeps restored section" : "settings save keeps restored section");
+            g_savedIniPath[CK_FOREVER] = NULL;
+        }
+        // 完全读不到旧设置时，即使随后解锁也不能用默认值覆盖原文件。
+        g_injectAllowed = g_injectManualOff = g_exitAfterGame = FALSE;
+        const char *locked = "[settings]\nexit_after_game=1\n";
+        check(TmpFileWrite(tmpIni, locked), "write unreadable fixture");
+        HANDLE h = CreateFileW(tmpIni, GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        check(h != INVALID_HANDLE_VALUE, "block INI reads");
+        if (h != INVALID_HANDLE_VALUE) {
+            check(LoadOffsets() == INI_UNREADABLE && !g_iniActivePath[0] && !g_exitAfterGame,
+                  "unreadable cache uses embedded defaults");
+            CloseHandle(h);
+            wchar_t exe[MAX_PATH] = L"";
+            GetModuleFileNameW(GetModuleHandleW(L"kernel32.dll"), exe, ARRAYSIZE(exe));
+            trackedExe = exe;
+            exeOpens = 0;
+            check(exe[0] && !SaveOffsets(CK_RETAIL, &so, exe) && !exeOpens && !g_savedIniPath[CK_RETAIL],
+                  "unreadable cache skips client hashing and automatic save");
+            trackedExe = NULL;
+            char buf[128];
+            check(!IniWriteSettings(tmpIni) && TmpFileRead(tmpIni, buf, sizeof(buf)) && !strcmp(buf, locked),
+                  "cannot overwrite unreadable settings with defaults");
+            wcscpy(g_iniActivePath, tmpIni);
+            check(LoadOffsets() == INI_READY && g_exitAfterGame, "restart recovers original settings");
+        }
+        g_iniResolved = FALSE;
+        g_iniCachePath[0] = g_iniActivePath[0] = 0;
+        g_injectAllowed = g_injectManualOff = g_exitAfterGame = FALSE;
         DeleteFileW(tmpIni);
     }
 }
@@ -551,9 +689,9 @@ static void TestReconcile(const wchar_t *dir) {
         IniReconcileOnUpdate(tmpIni);
         DWORD iv = 0;
         wchar_t sv[64] = L"";
-        check(IniTryFile(tmpIni, L"settings", L"inject", TRUE, &iv) && iv == 1,
+        check(IniTryU32(tmpIni, L"settings", L"inject", TRUE, &iv) && iv == 1,
               "reconcile keeps inject");
-        check(IniTryFile(tmpIni, L"settings", L"exit_after_game", TRUE, &iv) && iv == 1,
+        check(IniTryU32(tmpIni, L"settings", L"exit_after_game", TRUE, &iv) && iv == 1,
               "reconcile keeps exit");
         check(IniGetString(tmpIni, L"settings", L"inject_ver", sv, 64) &&
               wcscmp(sv, APP_VER) == 0, "reconcile updates inject_ver");
@@ -561,7 +699,7 @@ static void TestReconcile(const wchar_t *dir) {
               wcscmp(sv, APP_VER) == 0, "reconcile writes app_ver");
         check(IniGetString(tmpIni, L"retail", L"version", sv, 64) &&
               wcscmp(sv, L"12.1.7.71423") == 0 &&
-              IniTryFile(tmpIni, L"retail", L"sig_rva", FALSE, &iv) && iv == 0x123470,
+              IniTryU32(tmpIni, L"retail", L"sig_rva", FALSE, &iv) && iv == 0x123470,
               "reconcile keeps complete section");
         check(!IniGetString(tmpIni, L"forever", L"version", sv, 64),
               "reconcile drops incomplete section");
@@ -585,6 +723,10 @@ static void TestReconcile(const wchar_t *dir) {
               "reconcile drops incomplete section with current marker");
         check(IniGetString(tmpIni, L"settings", L"app_ver", sv, 64) &&
               wcscmp(sv, APP_VER) == 0, "reconcile keeps app_ver");
+        snprintf(src, sizeof(src), "[settings]\napp_ver=%s\n[forever]\nregion_rva=0x12000\n", verA);
+        check(TmpFileWrite(tmpIni, src) && IniReconcileOnUpdate(tmpIni) == INI_READY &&
+              !IniGetString(tmpIni, L"forever", L"region_rva", sv, 64),
+              "drop partial section without version or primary key");
         DeleteFileW(tmpIni);
     }
     {
@@ -735,7 +877,7 @@ static void TestVersions(const wchar_t *dir) {
         IniReconcileOnUpdate(tmpIni);
         DWORD iv = 1;
         wchar_t sv[64] = L"";
-        check(IniTryFile(tmpIni, L"settings", L"inject", TRUE, &iv) && iv == 0,
+        check(IniTryU32(tmpIni, L"settings", L"inject", TRUE, &iv) && iv == 0,
               "reconcile zeroes inject on bad inject_ver");
         check(!IniGetString(tmpIni, L"settings", L"inject_ver", sv, 64),
               "reconcile drops bad inject_ver");

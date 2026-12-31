@@ -99,7 +99,7 @@
 enum { TOAST_INI_WARN, TOAST_OFFSETS_CAPTURED, TOAST_CLIENT_UPDATED,
        TOAST_QQ_COPIED, TOAST_QQ_FAILED, TOAST_ADMIN_REQUIRED, TOAST_INJECT_HINT,
        TOAST_INJECT_ON, TOAST_INJECT_OFF, TOAST_EXIT_ON, TOAST_EXIT_OFF, TOAST_SETTINGS_WARN,
-       TOAST_INI_UNWRITABLE };
+       TOAST_INI_UNWRITABLE, TOAST_INI_UNREADABLE };
 #define TIMER_SLIDE  2
 #define TIMER_CLOSE  3
 #define TIMER_BREATH 4
@@ -1760,6 +1760,10 @@ static wchar_t g_iniCachePath[1200];
 static wchar_t g_iniActivePath[1200];  // 缓存 ini 存在时 == g_iniCachePath；不存在时为空（用内置资源）
 // 按客户端类型记录最近写入成功的 ini，不改其它段的读取来源。
 static PVOID volatile g_savedIniPath[CK_NONE];
+// 整理失败时，已判定无效的段仍在磁盘上，本次启动不能再读它们。
+static BOOL g_iniRejected[INI_SECTION_COUNT];
+typedef enum { INI_READY, INI_UNREADABLE, INI_RETRY } IniStatus;
+static IniStatus g_iniStatus = INI_READY;
 static volatile BOOL g_injectAllowed = FALSE;
 static volatile BOOL g_injectManualOff = FALSE;  // 用户手动关闭注入后，不再弹出开启建议
 static volatile BOOL g_exitAfterGame = FALSE;    // 游戏正常运行后定时退出本程序
@@ -1857,17 +1861,7 @@ static BOOL ParseIniU32(const wchar_t *buf, BOOL small, DWORD *out) {
     *out = (DWORD)v;
     return TRUE;
 }
-static BOOL IniTryFile(const wchar_t *ini, const wchar_t *section, const wchar_t *key, BOOL small, DWORD *out) {
-    wchar_t buf[64] = L"";
-    GetPrivateProfileStringW(section, key, L"", buf, 64, ini);
-    if (!buf[0]) return FALSE;
-    if (!ParseIniU32(buf, small, out)) {
-        PinLogW(L"ini ignore %ls/%ls=%ls", section, key, buf);
-        return FALSE;
-    }
-    return TRUE;
-}
-// 读字符串键：ini 为空表示内置资源。用于 version / sha256。
+// 读字符串键：ini 为空表示内置资源。
 static BOOL IniGetString(const wchar_t *ini, const wchar_t *section, const wchar_t *key,
                          wchar_t *out, DWORD cap) {
     if (out && cap) out[0] = 0;
@@ -1881,9 +1875,9 @@ static BOOL ReadRecordedKey(ClientKind kind, const wchar_t *key, wchar_t *out, D
     const wchar_t *sec = SectionForKind(kind);
     if (!sec || !out || !cap) return FALSE;
     const wchar_t *ini = InterlockedCompareExchangePointer(&g_savedIniPath[kind], NULL, NULL);
-    if (!ini) ini = g_iniActivePath;
+    if (!ini && !g_iniRejected[kind]) ini = g_iniActivePath;
     BOOL ok = FALSE;
-    if (ini[0]) ok = IniGetString(ini, sec, key, out, cap);
+    if (ini && ini[0]) ok = IniGetString(ini, sec, key, out, cap);
     if (!ok) ok = IniGetString(NULL, sec, key, out, cap);
     return ok;
 }
@@ -1893,14 +1887,23 @@ static BOOL ReadRecordedBuild(ClientKind kind, wchar_t *ver, DWORD vcap, wchar_t
     if (!sha || !scap) return FALSE;
     return ReadRecordedKey(kind, L"version", ver, vcap) && ReadRecordedKey(kind, L"sha256", sha, scap);
 }
-static BOOL IniTryRes(const wchar_t *section, const wchar_t *key, BOOL small, DWORD *out) {
-    wchar_t buf[64] = L"";
-    if (!ResIniWide(section, key, buf, 64)) return FALSE;
-    if (!ParseIniU32(buf, small, out)) {
-        PinLog("res ini ignore %ls/%ls=%ls", section, key, buf);
-        return FALSE;
-    }
-    return TRUE;
+static BOOL IniTryU32(const wchar_t *ini, const wchar_t *section, const wchar_t *key, BOOL small, DWORD *out) {
+    wchar_t buf[64];
+    if (!IniGetString(ini, section, key, buf, ARRAYSIZE(buf))) return FALSE;
+    if (ParseIniU32(buf, small, out)) return TRUE;
+    PinLogW(L"%lsini ignore %ls/%ls=%ls", ini ? L"" : L"res ", section, key, buf);
+    return FALSE;
+}
+
+// 只覆盖读取成功的字段。启动时先读内置配置，再用外部 ini 覆盖。
+static void IniReadOffsets(const wchar_t *ini, const wchar_t *sec, ClientOffsets *o) {
+    IniTryU32(ini, sec, L"uncensor_rva", FALSE, &o->uncensor_rva);
+    IniTryU32(ini, sec, L"sig_rva", FALSE, &o->sig_rva);
+    IniTryU32(ini, sec, L"region_rva", FALSE, &o->region_rva);
+    IniTryU32(ini, sec, L"svc_rva", FALSE, &o->svc_rva);
+    IniTryU32(ini, sec, L"svc_value_off", TRUE, &o->svc_value_off);
+    IniTryU32(ini, sec, L"locale_db_rva", FALSE, &o->locale_db_rva);
+    IniTryU32(ini, sec, L"violence_rva", FALSE, &o->violence_rva);
 }
 
 static ULONGLONG IniFileTime(const wchar_t *path) {
@@ -2020,6 +2023,17 @@ static int CmpAppVersion(const int a[3], const int b[3]) {
     return 0;
 }
 
+// app_ver 缺失或无效时按旧版处理。启动整理和保存重试都以当前文件为准。
+static BOOL IniReadAppMarker(const wchar_t *path, wchar_t appVer[64], int curApp[3], int *cmp) {
+    int recApp[3];
+    *cmp = -1;
+    if (!ParseAppVersion(APP_VER, curApp) ||
+        !IniGetString(path, L"settings", L"app_ver", appVer, 64) ||
+        !ParseAppVersion(appVer, recApp)) return FALSE;
+    *cmp = CmpAppVersion(recApp, curApp);
+    return TRUE;
+}
+
 // 判定客户端段是否保留：缓存 version 必须合法；内置有合法版本时要求版本号不同
 // （回退到旧客户端的情况也算不同），内置没有有效版本（如自测环境）时只要合法就保留。
 static BOOL IniSectionVersionKeep(const wchar_t *ini, const wchar_t *sec) {
@@ -2039,11 +2053,16 @@ static BOOL IniSectionComplete(const wchar_t *ini, const wchar_t *sec) {
     int v4[4];
     if (!IniGetString(ini, sec, L"version", ver, 64) || !ParseClientVersion(ver, v4)) return FALSE;
     DWORD v = 0;
-    if (!IniTryFile(ini, sec, L"uncensor_rva", FALSE, &v) || !v) return FALSE;
-    if (!IniTryFile(ini, sec, L"svc_rva", FALSE, &v) || !v) return FALSE;
-    if (!IniTryFile(ini, sec, L"sig_rva", FALSE, &v) || !v) return FALSE;
-    if (IniTryFile(ini, sec, L"svc_value_off", TRUE, &v) && !v) return FALSE;  // 缺失按默认 0x120
+    if (!IniTryU32(ini, sec, L"uncensor_rva", FALSE, &v) || !v) return FALSE;
+    if (!IniTryU32(ini, sec, L"svc_rva", FALSE, &v) || !v) return FALSE;
+    if (!IniTryU32(ini, sec, L"sig_rva", FALSE, &v) || !v) return FALSE;
+    if (IniTryU32(ini, sec, L"svc_value_off", TRUE, &v) && !v) return FALSE;  // 缺失按默认 0x120
     return TRUE;
+}
+
+static BOOL IniSectionKeep(const wchar_t *path, const wchar_t *sec, int markerCmp, BOOL *complete) {
+    *complete = IniSectionComplete(path, sec);
+    return *complete && (markerCmp >= 0 || IniSectionVersionKeep(path, sec));
 }
 
 static void W2U8(const wchar_t *w, char *out, int cap) {
@@ -2126,140 +2145,236 @@ static BOOL IniAtomicWrite(const wchar_t *path, const wchar_t *who, const char *
     return ok;
 }
 
-// 重写 ini 的公共开头：复制原 BOM，按原换行风格写出规范化 [settings] 段；
-// 返回写入后的偏移，同时带出 BOM 长度和换行符供后续逐行处理。
+// 只要原文件出现过 CRLF 就沿用，否则新增行用 LF。
+static const char *IniNewline(const char *data, long len) {
+    if (!len) return "\r\n";
+    for (long i = 0; i + 1 < len; i++)
+        if (data[i] == '\r' && data[i + 1] == '\n') return "\r\n";
+    return "\n";
+}
+
+static long IniBomSize(const char *data, long len) {
+    return len >= 3 && memcmp(data, "\xEF\xBB\xBF", 3) == 0 ? 3 : 0;
+}
+
+// 按原始字节保留整行，匹配段名时忽略大小写、行首缩进及方括号内的空格。
+typedef struct { const char *text; size_t len; long next; } IniLine;
+static IniLine IniLineAt(const char *data, long len, long start) {
+    long end = start;
+    while (end < len && data[end] != '\n') end++;
+    long next = end < len ? end + 1 : end;
+    if (end > start && data[end - 1] == '\r') end--;
+    while (start < end && (data[start] == ' ' || data[start] == '\t')) start++;
+    return (IniLine){ data + start, (size_t)(end - start), next };
+}
+
+static BOOL IniSectionIs(IniLine line, const char *name) {
+    if (!line.len || line.text[0] != '[') return FALSE;
+    const char *p = line.text + 1, *end = line.text + line.len;
+    const char *close = (const char*)memchr(p, ']', (size_t)(end - p));
+    if (close) end = close;
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    while (end > p && (end[-1] == ' ' || end[-1] == '\t')) end--;
+    size_t n = (size_t)(end - p);
+    return n == strlen(name) && _strnicmp(p, name, n) == 0;
+}
+
+static BOOL IniLegacySetting(IniLine line) {
+    const char *p = line.text;
+    size_t n = 0;
+    while (n < line.len && p[n] != '=' && p[n] != ' ' && p[n] != '\t') n++;
+    return (n == 6 && _strnicmp(p, "inject", n) == 0) ||
+           (n == 10 && _strnicmp(p, "inject_ver", n) == 0) ||
+           (n == 15 && _strnicmp(p, "exit_after_game", n) == 0);
+}
+
+// [settings] 仍写在最前面。保留原文件头和设置段内的独立注释。
 static size_t IniEmitSettingsHeader(char *out, size_t cap, const char *data, long len,
                                     BOOL injectOn, BOOL exitOn, BOOL writeVer,
-                                    long *outBom, const char **outNl) {
-    long bom = (data && len >= 3 && (unsigned char)data[0] == 0xEF &&
-                (unsigned char)data[1] == 0xBB && (unsigned char)data[2] == 0xBF) ? 3 : 0;
-    int crlf = 0;
-    for (long i = 0; data && i + 1 < len; i++)
-        if (data[i] == '\r' && data[i + 1] == '\n') { crlf = 1; break; }
-    const char *nl = crlf ? "\r\n" : "\n";
+                                    const char *nl) {
+    long bom = IniBomSize(data, len);
+    size_t o = (size_t)bom;
+    if (bom) memcpy(out, data, o);
     char verA[32] = "";
-    WideCharToMultiByte(CP_UTF8, 0, APP_VER, -1, verA, sizeof(verA), NULL, NULL);
-    size_t o = 0;
-    if (bom) { memcpy(out, data, (size_t)bom); o += (size_t)bom; }
-    o += (size_t)snprintf(out + o, cap - o, "[settings]%s", nl);
+    W2U8(APP_VER, verA, sizeof(verA));
+    // BOM 和段头分行，否则 Windows 读不到首段。
+    o += (size_t)snprintf(out + o, cap - o, "%s[settings]%s", bom ? nl : "", nl);
     o += (size_t)snprintf(out + o, cap - o, "inject = %d%s", injectOn ? 1 : 0, nl);
     if (writeVer) o += (size_t)snprintf(out + o, cap - o, "inject_ver = %s%s", verA, nl);
     o += (size_t)snprintf(out + o, cap - o, "exit_after_game = %d%s", exitOn ? 1 : 0, nl);
     o += (size_t)snprintf(out + o, cap - o, "app_ver = %s%s", verA, nl);
     o += (size_t)snprintf(out + o, cap - o, "%s", nl);
-    *outBom = bom;
-    *outNl = nl;
+
+    BOOL preamble = TRUE, settings = FALSE;
+    for (long i = bom; i < len;) {
+        IniLine line = IniLineAt(data, len, i);
+        if (line.len && line.text[0] == '[') {
+            preamble = FALSE;
+            settings = IniSectionIs(line, "settings");
+        }
+        BOOL comment = line.len && (line.text[0] == ';' || line.text[0] == '#');
+        if ((preamble && line.len && !IniLegacySetting(line)) || (settings && comment)) {
+            size_t n = (size_t)(line.next - i);
+            memcpy(out + o, data + i, n);
+            o += n;
+        }
+        i = line.next;
+    }
+    if (out[o - 1] != '\n') {
+        memcpy(out + o, nl, strlen(nl));
+        o += strlen(nl);
+    }
     return o;
 }
 
-// 共用设置统一写在文件最上端的 [settings] 段；保存时顺带清掉旧格式散落在
-// 各客户端段里的 inject / inject_ver / exit_after_game。
-static BOOL IniWriteSettingsExImpl(const wchar_t *path, BOOL injectOn, BOOL exitOn, BOOL writeVer) {
-    if (!path || !path[0]) return FALSE;
+// 自动保存的客户端段默认用 CRLF，更新 LF 文件时沿用原来的换行。
+static size_t IniEmitClient(char *out, const char *block, const char *nl) {
+    if (nl[0] == '\r') {
+        size_t n = strlen(block);
+        memcpy(out, block, n);
+        return n;
+    }
+    size_t n = 0;
+    for (; *block; block++)
+        if (*block != '\r') out[n++] = *block;
+    return n;
+}
+
+// 整理失败后用户可能已修复或还原文件。只复查上次拒绝的段，不重新加载设置。
+static BOOL IniRejectedSection(const wchar_t *path, IniLine line) {
+    if (g_iniStatus != INI_RETRY) return FALSE;
+    for (int i = 0; i < INI_SECTION_COUNT; i++) {
+        if (!g_iniRejected[i]) continue;
+        const wchar_t *sec = g_iniSections[i].sec;
+        char name[32];
+        W2U8(sec, name, sizeof(name));
+        if (!IniSectionIs(line, name)) continue;
+        wchar_t appVer[64];
+        int curApp[3], cmp;
+        BOOL complete;
+        IniReadAppMarker(path, appVer, curApp, &cmp);
+        return !IniSectionKeep(path, sec, cmp, &complete);
+    }
+    return FALSE;
+}
+
+// 由调用方持有写锁。设置和本次更新的客户端段一起写入。
+static BOOL IniSaveCurrent(const wchar_t *path, const char *section, const char *block) {
+    if (!path || !path[0] || g_iniStatus == INI_UNREADABLE) return FALSE;
     char *data = NULL;
     long len = 0;
-    if (!IniLoadRaw(path, L"ini settings", &data, &len, NULL)) return FALSE;
-    size_t cap = (size_t)(len > 0 ? len : 0) + 8192;
+    if (!IniLoadRaw(path, L"ini save", &data, &len, NULL)) return FALSE;
+    size_t cap = (size_t)len + 8192;
     char *out = (char*)malloc(cap);
     if (!out) { free(data); return FALSE; }
-    long bom = 0;
-    const char *nl = "\n";
-    size_t o = IniEmitSettingsHeader(out, cap, data, len, injectOn, exitOn, writeVer, &bom, &nl);
 
-    int inSettings = 0;
-    for (long i = bom; data && i < len;) {
-        long ls = i, le = i;
-        while (le < len && data[le] != '\n') le++;
-        long cs = ls, ce = le;
-        if (ce > cs && data[ce - 1] == '\r') ce--;
-        long t = cs;
-        while (t < ce && (data[t] == ' ' || data[t] == '\t')) t++;
-
-        if (t < ce && data[t] == '[') {
-            long xe = t + 1;
-            while (xe < ce && data[xe] != ']') xe++;
-            inSettings = (xe - t - 1 == 8 && _strnicmp(data + t + 1, "settings", 8) == 0);
-        }
-        if (inSettings) { i = (le < len) ? le + 1 : le; continue; }
-        if (t < ce && data[t] != ';' && data[t] != '#') {
-            long kl = ce - t;
-            const char *k = data + t;
-            if ((kl >= 10 && _strnicmp(k, "inject_ver", 10) == 0 &&
-                 (kl == 10 || k[10] == '=' || k[10] == ' ' || k[10] == '\t')) ||
-                (kl >= 6 && _strnicmp(k, "inject", 6) == 0 &&
-                 (kl == 6 || k[6] == '=' || k[6] == ' ' || k[6] == '\t')) ||
-                (kl >= 15 && _strnicmp(k, "exit_after_game", 15) == 0 &&
-                 (kl == 15 || k[15] == '=' || k[15] == ' ' || k[15] == '\t'))) {
-                i = (le < len) ? le + 1 : le;
-                continue;
+    // 只切换自动退出或自动保存时，不把默认关闭记成用户手动关闭。
+    BOOL injectOn = g_injectAllowed;
+    const char *nl = IniNewline(data, len);
+    size_t o = IniEmitSettingsHeader(out, cap, data, len, injectOn, g_exitAfterGame,
+                                     injectOn || g_injectManualOff, nl);
+    BOOL skip = TRUE;
+    for (long i = IniBomSize(data, len); i < len;) {
+        long start = i;
+        IniLine line = IniLineAt(data, len, i);
+        i = line.next;
+        if (line.len && line.text[0] == '[') {
+            if (section && IniSectionIs(line, section)) {
+                // 在首个匹配位置更新，清除旧版追加的同名段。
+                if (block) {
+                    o += IniEmitClient(out + o, block, nl);
+                    block = NULL;
+                }
+                skip = TRUE;
+            } else {
+                skip = IniSectionIs(line, "settings") || IniRejectedSection(path, line);
             }
         }
-        size_t n = (size_t)(le - ls);
-        if (le < len) n++;
-        if (o + n <= cap) { memcpy(out + o, data + ls, n); o += n; }
-        i = (le < len) ? le + 1 : le;
+        if (skip || IniLegacySetting(line)) continue;
+        size_t n = (size_t)(i - start);
+        memcpy(out + o, data + start, n);
+        o += n;
     }
-
-    BOOL ok = IniAtomicWrite(path, L"ini settings", out, o);
+    if (block) {
+        if (out[o - 1] != '\n') {
+            memcpy(out + o, nl, strlen(nl));
+            o += strlen(nl);
+        }
+        o += IniEmitClient(out + o, block, nl);
+    }
+    BOOL ok = IniAtomicWrite(path, L"ini save", out, o);
+    if (ok) g_iniStatus = INI_READY;
     free(data);
     free(out);
     return ok;
 }
 
-static BOOL IniWriteSettingsEx(const wchar_t *path, BOOL injectOn, BOOL exitOn, BOOL writeVer) {
+static BOOL IniWriteSettings(const wchar_t *path) {
     IniSaveLock();
-    BOOL ok = IniWriteSettingsExImpl(path, injectOn, exitOn, writeVer);
+    BOOL ok = IniSaveCurrent(path, NULL, NULL);
     IniSaveUnlock();
     return ok;
-}
-
-static BOOL IniWriteSettings(const wchar_t *path, BOOL injectOn, BOOL exitOn) {
-    return IniWriteSettingsEx(path, injectOn, exitOn, TRUE);
 }
 
 // 每次启动都整理 ini：客户端段必须完整才保留——app_ver 为当前版本或更新
 // （用户回退旧 exe）时直接保留，其余情况要求版本不同于内置配置；有段被丢弃
 // 就重写文件，并把 [settings] 的 app_ver 刷新为当前版本。
-static void IniReconcileOnUpdate(const wchar_t *path) {
-    if (!path || !path[0]) return;
-    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return;
+static IniStatus IniReconcileOnUpdate(const wchar_t *path) {
+    char *data = NULL;
+    long len = 0;
+    BOOL missing = FALSE;
+    if (!IniLoadRaw(path, L"ini reconcile", &data, &len, &missing) || missing) return INI_UNREADABLE;
+    long bom = IniBomSize(data, len);
+    const char *nl = IniNewline(data, len);
+    // 系统 API 读不到紧贴 UTF-8 BOM 的首段。先分隔段头，不能用默认设置覆盖旧文件。
+    if (bom && len > bom) {
+        IniLine first = IniLineAt(data, len, bom);
+        if (first.len && first.text[0] == '[') {
+            size_t n = strlen(nl);
+            char *fixed = (char*)malloc((size_t)len + n);
+            if (!fixed) { free(data); return INI_UNREADABLE; }
+            memcpy(fixed, data, bom);
+            memcpy(fixed + bom, nl, n);
+            memcpy(fixed + bom + n, data + bom, (size_t)(len - bom));
+            BOOL ok = IniAtomicWrite(path, L"ini reconcile", fixed, (size_t)len + n);
+            free(fixed);
+            if (!ok) { free(data); return INI_UNREADABLE; }
+        }
+    }
 
     wchar_t appVer[64] = L"", injVer[64] = L"";
     DWORD inj = 0, exitg = 0;
-    BOOL haveInj = IniTryFile(path, L"settings", L"inject", TRUE, &inj);
-    BOOL haveExit = IniTryFile(path, L"settings", L"exit_after_game", TRUE, &exitg);
+    BOOL haveInj = IniTryU32(path, L"settings", L"inject", TRUE, &inj);
+    BOOL haveExit = IniTryU32(path, L"settings", L"exit_after_game", TRUE, &exitg);
     BOOL haveInjVer = IniGetString(path, L"settings", L"inject_ver", injVer, 64);
 
     // app_ver / inject_ver 都必须能解析成 patcher 版本。记录版本比当前新 =
     // 用户回退了 exe：别当成“旧 ini”，完整客户端段照常保留。
-    int curApp[3] = {0}, recApp[3] = {0}, recInj[3] = {0};
-    BOOL curValid = ParseAppVersion(APP_VER, curApp);
-    BOOL markerOk = FALSE, markerNewer = FALSE;
-    if (curValid && IniGetString(path, L"settings", L"app_ver", appVer, 64) &&
-        ParseAppVersion(appVer, recApp)) {
-        int cmp = CmpAppVersion(recApp, curApp);
-        markerOk = (cmp == 0);
-        markerNewer = (cmp > 0);
-    }
-    BOOL injVerValid = haveInjVer && ParseAppVersion(injVer, recInj);
-    BOOL markerTrust = markerOk || markerNewer;
+    int curApp[3] = {0}, recInj[3] = {0}, cmp;
+    BOOL markerValid = IniReadAppMarker(path, appVer, curApp, &cmp);
+    BOOL markerOk = cmp == 0, markerNewer = cmp > 0;
+    BOOL injVerValid = haveInj && haveInjVer && ParseAppVersion(injVer, recInj) &&
+                       (!markerOk || CmpAppVersion(recInj, curApp) == 0);
 
-    BOOL keep[INI_SECTION_COUNT], presentSec[INI_SECTION_COUNT], complete[INI_SECTION_COUNT];
+    // 升级或回退时沿用有效选择。即使文件暂时无法替换，也按同一结果加载。
+    if (injVerValid) {
+        g_injectAllowed = inj != 0;
+        g_injectManualOff = inj == 0;
+    }
+    if (haveExit) g_exitAfterGame = exitg != 0;
+
+    BOOL keep[INI_SECTION_COUNT], complete[INI_SECTION_COUNT] = {0};
     // 非当前版本（升级或回退）都改写一次，规范化 app_ver / inject_ver；
-    // 回退时靠 markerTrust 决定客户端段是否保留。inject_ver 无效的旧记录也强制清掉。
+    // 回退时完整客户端段照常保留。inject_ver 无效的旧记录也强制清掉。
     BOOL rewrite = !markerOk || (haveInjVer && !injVerValid);
     for (int i = 0; i < INI_SECTION_COUNT; i++) {
         const wchar_t *sec = g_iniSections[i].sec;
-        wchar_t tmp[64] = L"";
-        BOOL present = IniGetString(path, sec, L"version", tmp, 64);
-        if (!present) {
-            DWORD dv = 0;
-            present = IniTryFile(path, sec, L"uncensor_rva", FALSE, &dv);
-        }
-        presentSec[i] = present;
-        complete[i] = present && IniSectionComplete(path, sec);
-        keep[i] = complete[i] && (markerTrust || IniSectionVersionKeep(path, sec));
-        if (present && !keep[i]) rewrite = TRUE;
+        // 只判断有无内容。即使缺少 version 和 uncensor_rva，也不能漏掉残缺的段。
+        wchar_t keys[8];
+        BOOL present = GetPrivateProfileSectionW(sec, keys, ARRAYSIZE(keys), path) != 0;
+        keep[i] = present && IniSectionKeep(path, sec, cmp, &complete[i]);
+        g_iniRejected[i] = present && !keep[i];
+        if (g_iniRejected[i]) rewrite = TRUE;
         // 旧缓存里非正式服段残留的 locale_db_rva 顺手清掉（段本身保留）。
         wchar_t locTmp[64] = L"";
         if (present && wcscmp(sec, L"retail") != 0 &&
@@ -2267,7 +2382,7 @@ static void IniReconcileOnUpdate(const wchar_t *path) {
             rewrite = TRUE;
     }
 
-    if (!rewrite) return;
+    if (!rewrite) { free(data); return INI_READY; }
     // 只有改写或丢段时才留决策日志，避免每次启动多一行。
     {
         char appU[64] = "", keepU[96] = "";
@@ -2282,7 +2397,7 @@ static void IniReconcileOnUpdate(const wchar_t *path) {
             kn += (size_t)n;
         }
         const char *mark = !appVer[0] ? "none" :
-                           !ParseAppVersion(appVer, recApp) ? "bad" :
+                           !markerValid ? "bad" :
                            markerOk ? "ok" : markerNewer ? "rollback" : "update";
         PinLog("ini reconcile marker=%s app=%s cur=%ls inj=%s rewrite=%d keep=%s",
                mark, appU[0] ? appU : "?", APP_VER,
@@ -2290,39 +2405,17 @@ static void IniReconcileOnUpdate(const wchar_t *path) {
                (int)rewrite, keepU[0] ? keepU : "-");
     }
     for (int i = 0; i < INI_SECTION_COUNT; i++) {
-        if (!presentSec[i] || keep[i]) continue;
+        if (!g_iniRejected[i]) continue;
         char secU[32] = "";
         W2U8(g_iniSections[i].sec, secU, sizeof(secU));
         PinLog("ini drop section=%s reason=%s", secU, complete[i] ? "samever" : "incomplete");
     }
 
-    char *data = NULL;
-    long len = 0;
-    BOOL missing = FALSE;
-    if (!IniLoadRaw(path, L"ini reconcile", &data, &len, &missing) || missing) return;
-    size_t cap = (size_t)(len > 0 ? len : 0) + 16384;
+    size_t cap = (size_t)len + 16384;
     char *out = (char*)malloc(cap);
-    if (!out) { free(data); return; }
-    long bom = 0;
-    const char *nl = "\n";
-    // inject_ver 无效（乱填/缺失）时不算有效绑定，inject 一并归零，等用户重新确认。
-    size_t o = IniEmitSettingsHeader(out, cap, data, len,
-                                     (haveInj && inj && injVerValid) ? 1 : 0,
-                                     (haveExit && exitg) ? 1 : 0, injVerValid,
-                                     &bom, &nl);
-
-    // 首个段之前的注释/空行保留在 [settings] 之后。
-    for (long i = bom; data && i < len;) {
-        long ls = i, le = i;
-        while (le < len && data[le] != '\n') le++;
-        long t = ls;
-        while (t < le && (data[t] == ' ' || data[t] == '\t')) t++;
-        if (t < le && data[t] == '[') break;
-        size_t n = (size_t)(le - ls);
-        if (le < len) n++;
-        if (o + n <= cap) { memcpy(out + o, data + ls, n); o += n; }
-        i = (le < len) ? le + 1 : le;
-    }
+    if (!out) { free(data); return INI_RETRY; }
+    size_t o = IniEmitSettingsHeader(out, cap, data, len, inj && injVerValid, exitg != 0,
+                                     injVerValid, nl);
 
     for (int i = 0; i < INI_SECTION_COUNT && o + 1536 < cap; i++) {
         if (!keep[i]) continue;
@@ -2337,14 +2430,8 @@ static void IniReconcileOnUpdate(const wchar_t *path) {
         W2U8(ver, verU, sizeof(verU));
         if (hasSha) W2U8(sha, shaU, sizeof(shaU));
         if (hasExp) W2U8(expan, expanU, sizeof(expanU));
-        DWORD u = 0, sv = 0, rg = 0, sg = 0, vi = 0, loc = 0, voff = 0;
-        IniTryFile(path, sec, L"uncensor_rva", FALSE, &u);
-        IniTryFile(path, sec, L"svc_rva", FALSE, &sv);
-        IniTryFile(path, sec, L"region_rva", FALSE, &rg);
-        IniTryFile(path, sec, L"sig_rva", FALSE, &sg);
-        IniTryFile(path, sec, L"violence_rva", FALSE, &vi);
-        IniTryFile(path, sec, L"locale_db_rva", FALSE, &loc);
-        IniTryFile(path, sec, L"svc_value_off", TRUE, &voff);
+        ClientOffsets off = {0};
+        IniReadOffsets(path, sec, &off);
         char block[1536];
         int bo = 0;
         bo += snprintf(block + bo, sizeof(block) - bo, "[%s]%s", secU, nl);
@@ -2353,38 +2440,37 @@ static void IniReconcileOnUpdate(const wchar_t *path) {
         if (hasExp) bo += snprintf(block + bo, sizeof(block) - bo, "expan_pairs = %s%s", expanU, nl);
         bo += snprintf(block + bo, sizeof(block) - bo,
                        "uncensor_rva = 0x%lX%ssig_rva      = 0x%lX%sregion_rva   = 0x%lX%ssvc_rva      = 0x%lX%s",
-                       (unsigned long)u, nl, (unsigned long)sg, nl, (unsigned long)rg, nl, (unsigned long)sv, nl);
+                       (unsigned long)off.uncensor_rva, nl, (unsigned long)off.sig_rva, nl,
+                       (unsigned long)off.region_rva, nl, (unsigned long)off.svc_rva, nl);
         // 载入界面锚点只用于正式服。
         if (wcscmp(sec, L"retail") == 0)
             bo += snprintf(block + bo, sizeof(block) - bo,
-                           "locale_db_rva = 0x%lX%s", (unsigned long)loc, nl);
+                           "locale_db_rva = 0x%lX%s", (unsigned long)off.locale_db_rva, nl);
         bo += snprintf(block + bo, sizeof(block) - bo,
-                       "violence_rva = 0x%lX%s", (unsigned long)vi, nl);
-        if (voff && voff != DEFAULT_SVC_VALUE_OFF)
-            bo += snprintf(block + bo, sizeof(block) - bo, "svc_value_off = 0x%lX%s", (unsigned long)voff, nl);
+                       "violence_rva = 0x%lX%s", (unsigned long)off.violence_rva, nl);
+        if (off.svc_value_off && off.svc_value_off != DEFAULT_SVC_VALUE_OFF)
+            bo += snprintf(block + bo, sizeof(block) - bo,
+                           "svc_value_off = 0x%lX%s", (unsigned long)off.svc_value_off, nl);
         bo += snprintf(block + bo, sizeof(block) - bo, "%s", nl);
         if (bo > 0 && (size_t)bo < sizeof(block) && o + (size_t)bo <= cap) {
             memcpy(out + o, block, (size_t)bo); o += (size_t)bo;
         }
     }
 
-    IniAtomicWrite(path, L"ini reconcile", out, o);
+    BOOL ok = IniAtomicWrite(path, L"ini reconcile", out, o);
+    if (ok) ZeroMemory(g_iniRejected, sizeof(g_iniRejected));
     free(data);
     free(out);
+    return ok ? INI_READY : INI_RETRY;
 }
 
-static void ApplyIniOffsetsRes(void) {
+static void ApplyIniOffsets(const wchar_t *ini) {
     for (int i = 0; i < INI_SECTION_COUNT; i++) {
-        ClientOffsets *o = g_iniSections[i].off;
-        DWORD v;
-        if (IniTryRes(g_iniSections[i].sec, L"uncensor_rva", FALSE, &v)) o->uncensor_rva = v;
-        if (IniTryRes(g_iniSections[i].sec, L"sig_rva", FALSE, &v)) o->sig_rva = v;
-        if (IniTryRes(g_iniSections[i].sec, L"region_rva", FALSE, &v)) o->region_rva = v;
-        if (IniTryRes(g_iniSections[i].sec, L"svc_rva", FALSE, &v)) o->svc_rva = v;
-        if (IniTryRes(g_iniSections[i].sec, L"svc_value_off", TRUE, &v)) o->svc_value_off = v;
-        if (IniTryRes(g_iniSections[i].sec, L"locale_db_rva", FALSE, &v)) o->locale_db_rva = v;
-        if (IniTryRes(g_iniSections[i].sec, L"violence_rva", FALSE, &v)) o->violence_rva = v;
+        if (ini && g_iniRejected[i]) continue;
+        IniReadOffsets(ini, g_iniSections[i].sec, g_iniSections[i].off);
     }
+}
+static void LoadEmbeddedSettings(void) {
     // 共用设置统一在 [settings]；inject 只信任与当前 patcher 版本匹配的记录。
     DWORD v = 0;
     wchar_t iv[64] = L"";
@@ -2392,47 +2478,22 @@ static void ApplyIniOffsetsRes(void) {
     if (IniGetString(NULL, L"settings", L"inject_ver", iv, 64) &&
         ParseAppVersion(iv, recInj) && ParseAppVersion(APP_VER, curApp) &&
         CmpAppVersion(recInj, curApp) == 0 &&
-        IniTryRes(L"settings", L"inject", TRUE, &v)) {
+        IniTryU32(NULL, L"settings", L"inject", TRUE, &v)) {
         g_injectAllowed = v ? TRUE : FALSE;
         g_injectManualOff = v ? FALSE : TRUE;
     }
-    if (IniTryRes(L"settings", L"exit_after_game", TRUE, &v))
-        g_exitAfterGame = v ? TRUE : FALSE;
-}
-static void ApplyIniOffsetsFile(const wchar_t *ini) {
-    for (int i = 0; i < INI_SECTION_COUNT; i++) {
-        ClientOffsets *o = g_iniSections[i].off;
-        DWORD v;
-        if (IniTryFile(ini, g_iniSections[i].sec, L"uncensor_rva", FALSE, &v)) o->uncensor_rva = v;
-        if (IniTryFile(ini, g_iniSections[i].sec, L"sig_rva", FALSE, &v)) o->sig_rva = v;
-        if (IniTryFile(ini, g_iniSections[i].sec, L"region_rva", FALSE, &v)) o->region_rva = v;
-        if (IniTryFile(ini, g_iniSections[i].sec, L"svc_rva", FALSE, &v)) o->svc_rva = v;
-        if (IniTryFile(ini, g_iniSections[i].sec, L"svc_value_off", TRUE, &v)) o->svc_value_off = v;
-        if (IniTryFile(ini, g_iniSections[i].sec, L"locale_db_rva", FALSE, &v)) o->locale_db_rva = v;
-        if (IniTryFile(ini, g_iniSections[i].sec, L"violence_rva", FALSE, &v)) o->violence_rva = v;
-    }
-    // 共用设置只读 [settings]；不再兼容旧版散落在各客户端段的写法。
-    DWORD v = 0;
-    wchar_t iv[64] = L"";
-    int curApp[3] = {0}, recInj[3] = {0};
-    if (IniGetString(ini, L"settings", L"inject_ver", iv, 64) &&
-        ParseAppVersion(iv, recInj) && ParseAppVersion(APP_VER, curApp) &&
-        CmpAppVersion(recInj, curApp) == 0 &&
-        IniTryFile(ini, L"settings", L"inject", TRUE, &v)) {
-        g_injectAllowed = v ? TRUE : FALSE;
-        g_injectManualOff = v ? FALSE : TRUE;
-    }
-    if (IniTryFile(ini, L"settings", L"exit_after_game", TRUE, &v))
+    if (IniTryU32(NULL, L"settings", L"exit_after_game", TRUE, &v))
         g_exitAfterGame = v ? TRUE : FALSE;
 }
 
-static void LoadOffsets(void) {
+static IniStatus LoadOffsets(void) {
     ResolveIniSources();
-    // 启动先整理缓存 ini：保留有效的 [settings] 与完整客户端段，再叠加内置默认。
-    if (g_iniActivePath[0]) IniReconcileOnUpdate(g_iniActivePath);
-    // 先铺内置默认，再用实际 ini 覆盖（只覆盖出现的键）。
-    ApplyIniOffsetsRes();
-    if (g_iniActivePath[0]) ApplyIniOffsetsFile(g_iniActivePath);
+    ApplyIniOffsets(NULL);
+    LoadEmbeddedSettings();
+    ZeroMemory(g_iniRejected, sizeof(g_iniRejected));
+    g_iniStatus = g_iniActivePath[0] ? IniReconcileOnUpdate(g_iniActivePath) : INI_READY;
+    if (g_iniStatus == INI_UNREADABLE) g_iniActivePath[0] = 0;
+    if (g_iniActivePath[0]) ApplyIniOffsets(g_iniActivePath);
     PinLog("ini loaded retail(u=0x%lX svc=0x%lX region=0x%lX sig=0x%lX loc=0x%lX viol=0x%lX) "
            "forever(u=0x%lX svc=0x%lX region=0x%lX sig=0x%lX viol=0x%lX)",
            (unsigned long)g_offRetail.uncensor_rva, (unsigned long)g_offRetail.svc_rva,
@@ -2444,7 +2505,7 @@ static void LoadOffsets(void) {
     PinLog("ini clients classic_era=%d anniversary=%d classic_titan=%d classic=%d (1=已配置)",
            OffReady(&g_offClassicEra), OffReady(&g_offAnniversary),
            OffReady(&g_offClassicTitan), OffReady(&g_offClassic));
-    // [settings] 里的 inject 只在与当前 patcher 版本匹配时生效（ApplyIniOffsets* 已过滤）。
+    return g_iniStatus;
 }
 
 static BOOL ScanHex(wchar_t c, int *v) {
@@ -2457,14 +2518,7 @@ static BOOL ScanHex(wchar_t c, int *v) {
 static void LoadExpanPairs(void) {
     ResolveIniSources();
     wchar_t buf[128] = L"";
-    BOOL got = FALSE;
-    if (g_iniActivePath[0]) {
-        GetPrivateProfileStringW(L"retail", L"expan_pairs", L"", buf, 128, g_iniActivePath);
-        got = buf[0] != 0;
-    }
-    // 缓存没有时回退内置资源；当前内置不提供 expan_pairs，
-    // 缺失时退回单字节扫描。
-    if (!got) ResIniWide(L"retail", L"expan_pairs", buf, 128);
+    ReadRecordedKey(CK_RETAIL, L"expan_pairs", buf, ARRAYSIZE(buf));
     unsigned vals[4];
     int n = 0;
     const wchar_t *p = buf;
@@ -3183,7 +3237,7 @@ done:
 
 static BOOL SaveOffsetsTo(const wchar_t *ini, const wchar_t *sec, const ClientMeta *meta,
                           const ClientOffsets *o, const wchar_t *exePath) {
-    if (!ini || !ini[0] || !sec || !meta) return FALSE;
+    if (!ini || !ini[0] || !sec || !meta || g_iniStatus == INI_UNREADABLE) return FALSE;
 
     wchar_t ver[64] = L"?";
     wchar_t sha[80] = L"?";
@@ -3218,96 +3272,10 @@ static BOOL SaveOffsetsTo(const wchar_t *ini, const wchar_t *sec, const ClientMe
     char block[4096];
     int bl = WideCharToMultiByte(CP_UTF8, 0, blockW, -1, block, sizeof(block), NULL, NULL);
     if (bl <= 1) return FALSE;
-    bl--;  // 去掉结尾 NUL
 
-    char header[64];
-    _snprintf(header, sizeof(header), "[%ls]", sec);
-    size_t hl = strlen(header);
-
-    char *data = NULL;
-    size_t len = 0;
-    FILE *f = _wfopen(ini, L"rb");
-    if (f) {
-        fseek(f, 0, SEEK_END);
-        long sz = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        if (sz < 0) {
-            fclose(f);
-            PinLogW(L"ini save read failed path=%ls", ini);
-            return FALSE;
-        }
-        if (sz > 0) {
-            data = (char*)malloc((size_t)sz + 1);
-            if (!data || fread(data, 1, (size_t)sz, f) != (size_t)sz) {
-                free(data);
-                fclose(f);
-                PinLogW(L"ini save read failed path=%ls", ini);
-                return FALSE;
-            }
-            len = (size_t)sz;
-            data[len] = 0;
-        }
-        fclose(f);
-    } else if (GetFileAttributesW(ini) != INVALID_FILE_ATTRIBUTES) {
-        PinLogW(L"ini save read failed path=%ls", ini);
-        return FALSE;
-    }
-
-    size_t found = (size_t)-1;
-    for (size_t i = 0; i + hl <= len; i++) {
-        if ((i == 0 || data[i - 1] == '\n') && memcmp(data + i, header, hl) == 0 &&
-            (i + hl == len || data[i + hl] == '\r' || data[i + hl] == '\n')) {
-            found = i;
-            break;
-        }
-    }
-    size_t blockEnd = len;
-    if (found != (size_t)-1) {
-        blockEnd = found + hl;
-        while (blockEnd < len && data[blockEnd] != '\n') blockEnd++;
-        if (blockEnd < len) blockEnd++;
-        for (size_t i = blockEnd; i < len; i++) {
-            if ((i == 0 || data[i - 1] == '\n') && data[i] == '[') {
-                blockEnd = i;
-                break;
-            }
-            blockEnd = i + 1;
-        }
-    }
-
-    wchar_t tmp[1280];
-    // 临时文件名带 PID：多开时各进程写各自的 tmp，避免互相覆盖/搬走半成品。
-    _snwprintf(tmp, 1280, L"%ls.%lu.tmp", ini, (unsigned long)GetCurrentProcessId());
-    FILE *w = _wfopen(tmp, L"wb");
-    if (!w) {
-        PinLogW(L"ini save open failed path=%ls", tmp);
-        free(data);
-        return FALSE;
-    }
-    BOOL ok = TRUE;
-    if (found != (size_t)-1) {
-        if (fwrite(data, 1, found, w) != found) ok = FALSE;
-        if (ok && fwrite(block, 1, (size_t)bl, w) != (size_t)bl) ok = FALSE;
-        if (ok && fwrite(data + blockEnd, 1, len - blockEnd, w) != len - blockEnd) ok = FALSE;
-    } else {
-        if (data && len) {
-            if (fwrite(data, 1, len, w) != len) ok = FALSE;
-            if (ok && data[len - 1] != '\n') fputc('\n', w);
-            if (ok) fputc('\n', w);
-        }
-        if (ok && fwrite(block, 1, (size_t)bl, w) != (size_t)bl) ok = FALSE;
-    }
-    if (fclose(w) != 0) ok = FALSE;
-    if (ok) {
-        if (!MoveFileExW(tmp, ini, MOVEFILE_REPLACE_EXISTING)) {
-            PinLogW(L"ini save replace failed path=%ls", ini);
-            ok = FALSE;
-        }
-    } else {
-        PinLogW(L"ini save write failed path=%ls", tmp);
-    }
-    if (!ok) DeleteFileW(tmp);
-    free(data);
+    char name[32];
+    W2U8(sec, name, sizeof(name));
+    BOOL ok = IniSaveCurrent(ini, name, block);
     if (ok) PinLogW(L"ini saved section=%ls ver=%ls", sec, ver);
     return ok;
 }
@@ -3318,20 +3286,10 @@ static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
     if (!sec || !meta) return FALSE;
     ResolveIniSources();
     IniSaveLock();
-    BOOL saved = FALSE;
-    BOOL explicitChoice = g_injectAllowed || g_injectManualOff;
-    if (g_iniCachePath[0] && SaveOffsetsTo(g_iniCachePath, sec, meta, o, exePath)) {
-        saved = TRUE;
-        // 共用设置/版本标记固定在文件最上端 [settings]。
-        IniWriteSettingsEx(g_iniCachePath, g_injectAllowed, g_exitAfterGame, explicitChoice);
-    }
-    if (!saved) {
-        IniSaveUnlock();
-        return FALSE;
-    }
-    InterlockedExchangePointer(&g_savedIniPath[k], g_iniCachePath);
+    BOOL saved = SaveOffsetsTo(g_iniCachePath, sec, meta, o, exePath);
+    if (saved) InterlockedExchangePointer(&g_savedIniPath[k], g_iniCachePath);
     IniSaveUnlock();
-    return TRUE;
+    return saved;
 }
 
 // 重扫并写回 ini；成功返回 TRUE。
@@ -6627,6 +6585,10 @@ static void ShowToastId(int id) {
         g_toastTitle = L"配置文件不可写";
         g_toastBody = L"无法创建或写入配置（%LOCALAPPDATA%\\CN-WoW Patcher）。请检查权限或杀软拦截，否则抓到的偏移无法保存。";
         break;
+    case TOAST_INI_UNREADABLE:
+        g_toastTitle = L"无法读取配置，本次不会保存更改";
+        g_toastBody = L"请解除文件占用或恢复权限，再从托盘菜单选择「彻底退出」，重新启动本程序。";
+        break;
     }
     if (!g_toast) {
         g_toast = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
@@ -6756,7 +6718,7 @@ static wchar_t *BuildDiagnosticText(void) {
 static void CommitSettingToggle(const char *tag, BOOL on, const wchar_t *logOn, const wchar_t *logOff,
                                 int toastOn, int toastOff) {
     const wchar_t *ini = g_iniCachePath;
-    BOOL saved = IniWriteSettings(ini, g_injectAllowed, g_exitAfterGame);
+    BOOL saved = IniWriteSettings(ini);
     PinLog("%s manual on=%d saved=%d ini=%ls", tag, (int)on, (int)saved,
            (ini && ini[0]) ? ini : L"?");
     LogMsg(on ? logOn : logOff);
@@ -7540,10 +7502,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPWSTR lpCmdLine, int 
     g_dpi = 96;
     EnableDarkMode();
     InterlockedExchange(&g_expansionRng, (LONG)((GetTickCount64() ^ GetCurrentProcessId()) & 0xFFFFFFFF));
-    LoadOffsets();
+    IniStatus iniStatus = LoadOffsets();
     LoadExpanPairs();
     BOOL iniWritable = IniWriteProbe();
-    PinLog("ini write probe ok=%d path=%ls", (int)iniWritable,
+    PinLog("ini write probe ok=%d ready=%d path=%ls", (int)iniWritable, (int)(iniStatus == INI_READY),
            g_iniCachePath[0] ? g_iniCachePath : L"?");
 
     WNDCLASSW wc = {0};
@@ -7590,7 +7552,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPWSTR lpCmdLine, int 
     if (!hwnd) return 0;
     SetDarkTitle(hwnd);
     ShowWindow(hwnd, SW_SHOW);
-    if (!iniWritable) {
+    if (iniStatus == INI_UNREADABLE) {
+        LogMsg(L"无法读取 %ls，解除占用或恢复权限后请重启本程序", g_iniCachePath);
+        PostToast(TOAST_INI_UNREADABLE);
+    } else if (!iniWritable || iniStatus != INI_READY) {
         LogMsg(L"配置不可写：无法创建或写入 %ls",
                g_iniCachePath[0] ? g_iniCachePath : L"%LOCALAPPDATA%\\CN-WoW Patcher");
         PostToast(TOAST_INI_UNWRITABLE);
